@@ -122,7 +122,7 @@ When any of `memory_type`, `scopes`, `title`, `summary`, `content`, `why`, or `h
 
 ### Legacy and identity differ
 
-The only known schema difference is the extra `content_version` column in the identity `memories` table. `memory_scopes` has the same columns in both. Because the column sets differ, use explicit column lists when copying rows between the two. `select *` fails on `memories`.
+The known difference is the extra `content_version` column in the identity `memories` table. A trigger on the identity table was also recorded, but its text was not dumped, so other differences are possible. `memory_scopes` has the same columns in both. Because the column sets differ, use explicit column lists when copying rows between the two. `select *` fails on `memories`.
 
 ## Memory levels and settings
 
@@ -186,7 +186,7 @@ What to do about it:
 
 Placeholders: `<pod>`, `<namespace>`, `<container>` (the container that mounts `/workspace`), `<target-hash>` (the identity directory in the pod), `<source-hash>` (the identity directory on the machine that holds the memories to carry), `<ts>` (a timestamp).
 
-The two identities usually differ. Find each with `ls ~/.kiro/identities/` on its own machine. If a machine lists several, the right one is the directory whose `memories/memories.db` has the memories you see in that agent (`/memories` → `list`).
+The source and target identities may be the same or differ. In the measured test both machines used the same account and had the same hash. Find each with `ls ~/.kiro/identities/` on its own machine. If a machine lists several, the right one is the directory whose `memories/memories.db` has the memories you see in that agent (`/memories` → `list`).
 
 The target is the **identity** database. Merge into it. Do not replace the legacy file.
 
