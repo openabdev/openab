@@ -30,7 +30,7 @@ Each fact below is labeled:
 - `<hash>` is a 64-character hex directory name. It identifies the logged-in identity. Find it with `ls ~/.kiro/identities/`.
 - In an openab-pty pod, `HOME` is `/workspace`, so the paths are `/workspace/.kiro/memories/memories.db` and `/workspace/.kiro/identities/<target-hash>/memories/memories.db`. The `openab-pty` and `openab` containers of a pod share `/workspace`.
 - The agent processes ran as user `agent` with `HOME=/workspace` and no `XDG_*` or `KIRO_*` path overrides. The database files are owned `agent:agent`, mode `0600`.
-- A search for `memories.db*` in the pod found only the legacy file, the backup copy made during the experiment, and the identity database. There is no other store.
+- A search for `memories.db*` in the pod found only the legacy file, the backup copy made during the experiment, and the identity database. No other `memories.db*` file was found in the tested pod.
 - Each new session logs `session.new.timing` with `identity` and `memory` phases. Memory is loaded when a session starts.
 
 **Documented.** [Memory in Kiro CLI requires V3](https://kiro.dev/docs/cli/v3.md).
