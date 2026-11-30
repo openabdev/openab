@@ -126,7 +126,6 @@ fn warn_force_evicting_hung(key: &str, session_id: Option<&str>, age_secs: u64, 
     );
 }
 
-/// Returns true when `candidate_last_active` is a better eviction target than `current_oldest`.
 /// Name of the env var that tells an agent process which thread (pool key) it serves.
 const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
 
@@ -139,16 +138,20 @@ const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
 /// move to a per-prompt mechanism.
 ///
 /// Tools the agent launches (for example a per-chat memory MCP server) can scope themselves to
-/// the conversation from it, instead of trusting a thread id supplied by the model. It is an
-/// identifier, not a credential. The key format is a public contract; see
-/// `docs/config-reference.md`. It is always set by openab and overrides any value in
-/// `[agent].env`.
+/// the conversation from it, instead of trusting a thread id supplied by the model. It is always
+/// set by openab and overrides any value in `[agent].env`.
+///
+/// For ACP conversations the key embeds the session's `acp_<uuid>` channel id, which is enough to
+/// resume the session (see [`crate::redact`]), so `docs/config-reference.md` tells consumers to
+/// store a hash of it rather than the raw value. The documented guarantee is equality and
+/// stability, not the exact format.
 fn agent_spawn_env(base: &HashMap<String, String>, thread_id: &str) -> HashMap<String, String> {
     let mut env = base.clone();
     env.insert(THREAD_KEY_ENV.to_string(), thread_id.to_string());
     env
 }
 
+/// Returns true when `candidate_last_active` is a better eviction target than `current_oldest`.
 fn better_candidate(current_oldest: Option<Instant>, candidate_last_active: Instant) -> bool {
     match current_oldest {
         Some(oldest) => candidate_last_active < oldest,
@@ -1814,5 +1817,33 @@ mod config_option_tests {
         let dir2 = tempfile::tempdir().unwrap();
         let lenient = pool_with_prompt(dir2.path(), reply, false, None, false, true);
         assert!(lenient.get_or_create("t", None).await.is_ok());
+    }
+
+    /// The spawned agent process itself sees `OPENAB_THREAD_KEY`, set to its pool key, even when
+    /// `[agent].env` tries to set it. This goes through `get_or_create`, so it covers whichever
+    /// `spawn_env` branch the build compiles: CI runs `acp::pool::` both with default features and
+    /// with `acp-mcp`.
+    #[tokio::test]
+    async fn spawned_agent_sees_its_thread_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = dir.path().join("thread_key");
+        // Record the variable before the mock agent starts answering ACP.
+        let script = format!(
+            "printf '%s' \"$OPENAB_THREAD_KEY\" > '{}'\n{}",
+            seen.display(),
+            mock_agent::script("", false)
+        );
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script),
+            working_dir: "/tmp".into(),
+            env: HashMap::from([(super::THREAD_KEY_ENV.to_string(), "spoofed".to_string())]),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: None,
+        };
+        let p = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().join("state"));
+        p.get_or_create("discord:42", None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), "discord:42");
     }
 }

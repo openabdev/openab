@@ -348,20 +348,22 @@ openab sets `OPENAB_THREAD_KEY` in every agent process it spawns. The value is t
 
 Tools the agent launches, such as a per-chat memory MCP server, can use it to scope their data to the conversation without trusting an id supplied by the model.
 
-**Format.** This format is a stable contract, because consumers may persist the key in long-lived data. Changing it is a breaking change.
+**Guarantee.** The same conversation always gets the same value, across agent restarts and openab upgrades, and two conversations never share one. Consumers may persist it, for example as the scope id of stored data. A change that gives an existing conversation a different value is a breaking change. New sources, with new formats, are not.
+
+Treat the value as opaque: compare it for equality, but don't parse it. The exact format is not part of the guarantee. For reference, it is currently:
 
 | Source | Key |
 |---|---|
 | Discord | `discord:<channel_id>` (a Discord thread is a channel) |
 | Gateway platforms (Telegram, Slack, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
 | Ambient sessions | `ambient:<platform>:<channel_id>` |
-| ACP clients | `acp:<session_id>` |
-
-Treat the value as opaque: compare it for equality, but don't parse it.
+| ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
 
 **One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
 
-**Identifier, not credential.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
+**Trust model.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
+
+**ACP keys are session-bearing.** For ACP conversations the value embeds the session's uuid, and that is enough to resume the session. openab hashes it in every log line for this reason. A tool must not log the raw value, forward it, or store it in plaintext. To persist a scope, store a hash of the value instead, for example its SHA-256. The hash is just as stable, so it meets the same guarantee. Doing this for every source keeps a tool from having to tell ACP keys apart.
 
 ### Authentication
 
