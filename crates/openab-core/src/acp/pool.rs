@@ -127,6 +127,22 @@ fn warn_force_evicting_hung(key: &str, session_id: Option<&str>, age_secs: u64, 
 }
 
 /// Returns true when `candidate_last_active` is a better eviction target than `current_oldest`.
+/// Name of the env var that tells an agent process which thread (pool key) it serves.
+const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
+
+/// Environment for a newly spawned agent process: the configured `[agent].env`, plus
+/// [`THREAD_KEY_ENV`] set to the pool key the process serves.
+///
+/// Each pool key gets its own agent process, so the variable is stable for the life of that
+/// process. Tools the agent launches (for example a per-chat memory MCP server) can scope
+/// themselves to the conversation from it, instead of trusting a thread id supplied by the
+/// model. It is always set by openab and overrides any value in `[agent].env`.
+fn agent_spawn_env(base: &HashMap<String, String>, thread_id: &str) -> HashMap<String, String> {
+    let mut env = base.clone();
+    env.insert(THREAD_KEY_ENV.to_string(), thread_id.to_string());
+    env
+}
+
 fn better_candidate(current_oldest: Option<Instant>, candidate_last_active: Instant) -> bool {
     match current_oldest {
         Some(oldest) => candidate_last_active < oldest,
@@ -580,7 +596,7 @@ impl SessionPool {
         // initialization does not block all unrelated sessions.
         #[cfg(feature = "acp-mcp")]
         let spawn_env: std::collections::HashMap<String, String> = {
-            let mut env = self.config.env.clone();
+            let mut env = agent_spawn_env(&self.config.env, thread_id);
             if let Some(tok) = &session_token {
                 // The static facade MCP entry references ${OPENAB_SESSION_TOKEN};
                 // the value lives only in this agent process's environment.
@@ -589,7 +605,7 @@ impl SessionPool {
             env
         };
         #[cfg(not(feature = "acp-mcp"))]
-        let spawn_env = self.config.env.clone();
+        let spawn_env = agent_spawn_env(&self.config.env, thread_id);
         let mut new_conn = AcpConnection::spawn(
             &self.config.command,
             &self.config.args,
@@ -1122,14 +1138,41 @@ impl SessionPool {
 #[cfg(test)]
 mod tests {
     use super::{
-        better_candidate, classify_hung, classify_idle, get_or_insert_gate, purge_session_entries,
-        remove_if_same_handle, PoolState,
+        agent_spawn_env, better_candidate, classify_hung, classify_idle, get_or_insert_gate,
+        purge_session_entries, remove_if_same_handle, PoolState, THREAD_KEY_ENV,
     };
     use crate::acp::connection::SessionActivity;
     use std::collections::HashMap;
     use std::sync::Arc;
     use tokio::sync::Mutex;
     use tokio::time::Instant;
+
+    #[test]
+    fn agent_spawn_env_adds_thread_key_and_keeps_configured_env() {
+        let mut base = HashMap::new();
+        base.insert("FOO".to_string(), "bar".to_string());
+        let env = agent_spawn_env(&base, "discord:42");
+        assert_eq!(
+            env.get(THREAD_KEY_ENV).map(String::as_str),
+            Some("discord:42")
+        );
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        assert!(
+            !base.contains_key(THREAD_KEY_ENV),
+            "configured env must not be mutated"
+        );
+    }
+
+    #[test]
+    fn agent_spawn_env_overrides_a_configured_thread_key() {
+        let mut base = HashMap::new();
+        base.insert(THREAD_KEY_ENV.to_string(), "spoofed".to_string());
+        let env = agent_spawn_env(&base, "discord:7");
+        assert_eq!(
+            env.get(THREAD_KEY_ENV).map(String::as_str),
+            Some("discord:7")
+        );
+    }
 
     /// Registrar double that records every mint, so a test can assert one never happened.
     #[cfg(feature = "acp-mcp")]

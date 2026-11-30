@@ -342,6 +342,8 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
 
+> **Thread key:** openab also sets `OPENAB_THREAD_KEY` to the pool key of the conversation the agent process serves (for example `discord:<channel_id>`). Each conversation gets its own agent process, so tools the agent launches — such as a per-chat memory MCP server — can scope themselves to that conversation without trusting an id supplied by the model. openab always sets this value; a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+
 ### Authentication
 
 Each image sets `OPENAB_AGENT_AUTH_COMMAND` with the correct auth command. To authenticate any agent:
