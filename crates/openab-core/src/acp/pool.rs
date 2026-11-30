@@ -133,10 +133,16 @@ const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
 /// Environment for a newly spawned agent process: the configured `[agent].env`, plus
 /// [`THREAD_KEY_ENV`] set to the pool key the process serves.
 ///
-/// Each pool key gets its own agent process, so the variable is stable for the life of that
-/// process. Tools the agent launches (for example a per-chat memory MCP server) can scope
-/// themselves to the conversation from it, instead of trusting a thread id supplied by the
-/// model. It is always set by openab and overrides any value in `[agent].env`.
+/// Invariant: a process is inserted into `active` only under the key it was spawned for and is
+/// never re-keyed, so one process serves exactly one conversation and a value fixed at spawn
+/// time stays correct. If the pool ever multiplexes conversations onto one process, this must
+/// move to a per-prompt mechanism.
+///
+/// Tools the agent launches (for example a per-chat memory MCP server) can scope themselves to
+/// the conversation from it, instead of trusting a thread id supplied by the model. It is an
+/// identifier, not a credential. The key format is a public contract; see
+/// `docs/config-reference.md`. It is always set by openab and overrides any value in
+/// `[agent].env`.
 fn agent_spawn_env(base: &HashMap<String, String>, thread_id: &str) -> HashMap<String, String> {
     let mut env = base.clone();
     env.insert(THREAD_KEY_ENV.to_string(), thread_id.to_string());

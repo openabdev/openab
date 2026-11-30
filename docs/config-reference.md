@@ -342,7 +342,26 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
 
-> **Thread key:** openab also sets `OPENAB_THREAD_KEY` to the pool key of the conversation the agent process serves (for example `discord:<channel_id>`). Each conversation gets its own agent process, so tools the agent launches — such as a per-chat memory MCP server — can scope themselves to that conversation without trusting an id supplied by the model. openab always sets this value; a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+### `OPENAB_THREAD_KEY`
+
+openab sets `OPENAB_THREAD_KEY` in every agent process it spawns. The value is the pool key of the one conversation that process serves. openab always sets it: a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+
+Tools the agent launches, such as a per-chat memory MCP server, can use it to scope their data to the conversation without trusting an id supplied by the model.
+
+**Format.** This format is a stable contract, because consumers may persist the key in long-lived data. Changing it is a breaking change.
+
+| Source | Key |
+|---|---|
+| Discord | `discord:<channel_id>` (a Discord thread is a channel) |
+| Gateway platforms (Telegram, Slack, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Ambient sessions | `ambient:<platform>:<channel_id>` |
+| ACP clients | `acp:<session_id>` |
+
+Treat the value as opaque: compare it for equality, but don't parse it.
+
+**One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
+
+**Identifier, not credential.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
 
 ### Authentication
 
