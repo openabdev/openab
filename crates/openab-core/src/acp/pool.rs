@@ -129,8 +129,10 @@ fn warn_force_evicting_hung(key: &str, session_id: Option<&str>, age_secs: u64, 
 /// Name of the env var that tells an agent process which thread (pool key) it serves.
 const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
 
-/// Environment for a newly spawned agent process: the configured `[agent].env`, plus
-/// [`THREAD_KEY_ENV`] set to the pool key the process serves.
+/// openab's own variables for a newly spawned agent process: [`THREAD_KEY_ENV`] set to the pool
+/// key the process serves. `AcpConnection::spawn` applies them after `[agent].env` and
+/// `inherit_env`, so a configured value cannot override them, and leaves them out of its
+/// operator-env warning.
 ///
 /// Invariant: a process is inserted into `active` only under the key it was spawned for and is
 /// never re-keyed, so one process serves exactly one conversation and a value fixed at spawn
@@ -138,17 +140,14 @@ const THREAD_KEY_ENV: &str = "OPENAB_THREAD_KEY";
 /// move to a per-prompt mechanism.
 ///
 /// Tools the agent launches (for example a per-chat memory MCP server) can scope themselves to
-/// the conversation from it, instead of trusting a thread id supplied by the model. It is always
-/// set by openab and overrides any value in `[agent].env`.
+/// the conversation from it, instead of trusting a thread id supplied by the model.
 ///
-/// For ACP conversations the key embeds the session's `acp_<uuid>` channel id, which is enough to
-/// resume the session (see [`crate::redact`]), so `docs/config-reference.md` tells consumers to
-/// store a hash of it rather than the raw value. The documented guarantee is equality and
-/// stability, not the exact format.
-fn agent_spawn_env(base: &HashMap<String, String>, thread_id: &str) -> HashMap<String, String> {
-    let mut env = base.clone();
-    env.insert(THREAD_KEY_ENV.to_string(), thread_id.to_string());
-    env
+/// The value is the raw pool key, and `docs/config-reference.md` commits to that: the value for a
+/// given pool key will not change form. For ACP conversations the key embeds the session's
+/// `acp_<uuid>` channel id, which is enough to resume the session (see [`crate::redact`]), so the
+/// docs tell consumers to store a hash of it rather than the raw value.
+fn agent_runtime_env(thread_id: &str) -> HashMap<String, String> {
+    HashMap::from([(THREAD_KEY_ENV.to_string(), thread_id.to_string())])
 }
 
 /// Returns true when `candidate_last_active` is a better eviction target than `current_oldest`.
@@ -603,24 +602,21 @@ impl SessionPool {
 
         // Build the replacement connection outside the state lock so one stuck
         // initialization does not block all unrelated sessions.
+        #[cfg_attr(not(feature = "acp-mcp"), allow(unused_mut))]
+        let mut runtime_env = agent_runtime_env(thread_id);
         #[cfg(feature = "acp-mcp")]
-        let spawn_env: std::collections::HashMap<String, String> = {
-            let mut env = agent_spawn_env(&self.config.env, thread_id);
-            if let Some(tok) = &session_token {
-                // The static facade MCP entry references ${OPENAB_SESSION_TOKEN};
-                // the value lives only in this agent process's environment.
-                env.insert("OPENAB_SESSION_TOKEN".to_string(), tok.clone());
-            }
-            env
-        };
-        #[cfg(not(feature = "acp-mcp"))]
-        let spawn_env = agent_spawn_env(&self.config.env, thread_id);
+        if let Some(tok) = &session_token {
+            // The static facade MCP entry references ${OPENAB_SESSION_TOKEN};
+            // the value lives only in this agent process's environment.
+            runtime_env.insert("OPENAB_SESSION_TOKEN".to_string(), tok.clone());
+        }
         let mut new_conn = AcpConnection::spawn(
             &self.config.command,
             &self.config.args,
             &effective_workdir,
-            &spawn_env,
+            &self.config.env,
             &self.config.inherit_env,
+            &runtime_env,
         )
         .await?;
 
@@ -1147,7 +1143,7 @@ impl SessionPool {
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_spawn_env, better_candidate, classify_hung, classify_idle, get_or_insert_gate,
+        agent_runtime_env, better_candidate, classify_hung, classify_idle, get_or_insert_gate,
         purge_session_entries, remove_if_same_handle, PoolState, THREAD_KEY_ENV,
     };
     use crate::acp::connection::SessionActivity;
@@ -1157,29 +1153,11 @@ mod tests {
     use tokio::time::Instant;
 
     #[test]
-    fn agent_spawn_env_adds_thread_key_and_keeps_configured_env() {
-        let mut base = HashMap::new();
-        base.insert("FOO".to_string(), "bar".to_string());
-        let env = agent_spawn_env(&base, "discord:42");
+    fn agent_runtime_env_is_only_the_thread_key() {
+        let env = agent_runtime_env("discord:42");
         assert_eq!(
-            env.get(THREAD_KEY_ENV).map(String::as_str),
-            Some("discord:42")
-        );
-        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
-        assert!(
-            !base.contains_key(THREAD_KEY_ENV),
-            "configured env must not be mutated"
-        );
-    }
-
-    #[test]
-    fn agent_spawn_env_overrides_a_configured_thread_key() {
-        let mut base = HashMap::new();
-        base.insert(THREAD_KEY_ENV.to_string(), "spoofed".to_string());
-        let env = agent_spawn_env(&base, "discord:7");
-        assert_eq!(
-            env.get(THREAD_KEY_ENV).map(String::as_str),
-            Some("discord:7")
+            env,
+            HashMap::from([(THREAD_KEY_ENV.to_string(), "discord:42".to_string())])
         );
     }
 
@@ -1820,9 +1798,9 @@ mod config_option_tests {
     }
 
     /// The spawned agent process itself sees `OPENAB_THREAD_KEY`, set to its pool key, even when
-    /// `[agent].env` tries to set it. This goes through `get_or_create`, so it covers whichever
-    /// `spawn_env` branch the build compiles: CI runs `acp::pool::` both with default features and
-    /// with `acp-mcp`.
+    /// `[agent].env` tries to set it. This goes through `get_or_create`, so it covers the real
+    /// spawn path under whichever features the build has: CI runs `acp::pool::` both with default
+    /// features and with `acp-mcp`.
     #[tokio::test]
     async fn spawned_agent_sees_its_thread_key() {
         let dir = tempfile::tempdir().unwrap();
