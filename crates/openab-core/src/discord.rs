@@ -1,6 +1,8 @@
 use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
-use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
+use crate::adapter::{
+    AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext, TypingGuard,
+};
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
 use crate::config::{AllowBots, AllowUsers, SttConfig};
 use crate::dispatch::DispatchTarget;
@@ -36,6 +38,15 @@ const PARTICIPATION_CACHE_MAX: usize = 1000;
 
 /// Discord StringSelectMenu hard limit on options.
 const SELECT_MENU_PAGE_SIZE: usize = 25;
+
+/// How often the native typing status is re-sent while a turn is running.
+/// Discord's typing status lasts ~10 s, so 8 s keeps it visible without gaps.
+const DISCORD_TYPING_REFRESH: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Cap on one typing request. Serenity's HTTP client has no per-request
+/// timeout, so a hung connection would otherwise stall the refresh loop past
+/// the point where the status expires.
+const DISCORD_TYPING_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Discord caps select menu option labels and descriptions at 100
 /// characters; anything longer makes the entire interaction response fail
@@ -156,6 +167,45 @@ impl ChatAdapter for DiscordAdapter {
 
     fn use_streaming(&self, other_bot_present: bool) -> bool {
         !other_bot_present
+    }
+
+    /// Discord shows a native typing status while the agent works, so the wait
+    /// phase needs no placeholder message: the stream creates its message on
+    /// the first tool line or text.
+    fn lazy_stream_message(&self) -> bool {
+        true
+    }
+
+    /// Native Discord typing status (`POST /channels/{id}/typing`), refreshed
+    /// every `DISCORD_TYPING_REFRESH` until the guard is dropped at turn end.
+    /// Best-effort: a failed or slow request never ends the indicator for the
+    /// rest of the turn, it only skips that refresh.
+    fn start_typing(&self, channel: &ChannelRef) -> Option<TypingGuard> {
+        let channel_id: u64 = Self::resolve_channel(channel).parse().ok()?;
+        let http = self.http.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(
+                    DISCORD_TYPING_REQUEST_TIMEOUT,
+                    http.broadcast_typing(ChannelId::new(channel_id)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::debug!(
+                        error = ?e,
+                        channel_id,
+                        "discord typing indicator request failed; retrying"
+                    ),
+                    Err(_) => tracing::debug!(
+                        channel_id,
+                        "discord typing indicator request timed out; retrying"
+                    ),
+                }
+                tokio::time::sleep(DISCORD_TYPING_REFRESH).await;
+            }
+        });
+        Some(TypingGuard::new(task))
     }
 
     async fn create_thread(
@@ -3285,6 +3335,39 @@ mod tests {
     use super::*;
     use crate::acp::protocol::ConfigOptionValue;
     use crate::bot_turns::{TurnResult, HARD_BOT_TURN_LIMIT, BOT_TURN_LIMIT_WARNING_PREFIX};
+
+    // --- native typing indicator + lazy stream message ---
+
+    /// GIVEN: a Discord adapter
+    /// THEN:  it streams lazily (no "…" placeholder) and starts a typing
+    ///        indicator for a resolvable channel, preferring the thread id.
+    ///        The guard is dropped without yielding, so the spawned task never
+    ///        runs and no request leaves the test.
+    #[tokio::test]
+    async fn typing_indicator_and_lazy_stream_flags() {
+        let adapter = super::DiscordAdapter::new(Arc::new(super::Http::new("")));
+        assert!(adapter.lazy_stream_message());
+
+        let bad = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "not-a-number".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert!(adapter.start_typing(&bad).is_none());
+
+        let thread = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "1".into(),
+            thread_id: Some("2".into()),
+            parent_id: Some("1".into()),
+            origin_event_id: None,
+        };
+        let guard = adapter.start_typing(&thread);
+        assert!(guard.is_some());
+        drop(guard);
+    }
 
     // --- truncate_for_discord (select menu option 100-char cap) ---
 

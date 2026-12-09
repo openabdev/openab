@@ -339,6 +339,24 @@ pub struct SenderContext {
 
 // --- ChatAdapter trait ---
 
+/// Handle for a platform-native "agent is working" indicator (e.g. Discord's
+/// typing status). Dropping it stops the indicator.
+pub struct TypingGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl TypingGuard {
+    pub fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(task))
+    }
+}
+
+impl Drop for TypingGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 #[async_trait]
 pub trait ChatAdapter: Send + Sync + 'static {
     /// Platform name for logging and session key namespacing.
@@ -469,6 +487,21 @@ pub trait ChatAdapter: Send + Sync + 'static {
     /// return false to suppress the placeholder.
     fn show_streaming_placeholder(&self) -> bool {
         true
+    }
+
+    /// Start a platform-native typing indicator for `channel` (e.g. Discord's
+    /// `POST /channels/{id}/typing`). The adapter keeps it refreshed until the
+    /// returned guard is dropped, which covers one turn. Default: no indicator.
+    fn start_typing(&self, _channel: &ChannelRef) -> Option<TypingGuard> {
+        None
+    }
+
+    /// Whether post+edit streaming creates its message lazily — on the first
+    /// content that arrives — instead of sending the "…" placeholder up front.
+    /// Platforms with a native typing indicator use this so the wait phase
+    /// shows "typing" rather than a placeholder message. Default: false.
+    fn lazy_stream_message(&self) -> bool {
+        false
     }
 }
 
@@ -782,6 +815,12 @@ impl AdapterRouter {
                     let reset = conn.session_reset;
                     conn.session_reset = false;
 
+                    // Platform-native "agent is working" indicator (e.g. Discord
+                    // typing) for this turn. Created here, not before the pool
+                    // lock, so a queued message only shows it once its own turn
+                    // starts. Dropped when the turn ends or is cancelled.
+                    let _typing = adapter.start_typing(&thread_channel);
+
                     let (mut rx, request_id) = conn.session_prompt(content_blocks).await?;
                     // This prompt cancelled the previous turn's tail (see
                     // `session_prompt`). Let its final post, if any, land before this reply.
@@ -820,33 +859,56 @@ impl AdapterRouter {
                     let mut native_last_flush = tokio::time::Instant::now();
                     const NATIVE_FLUSH_MS: u128 = 400;
 
-                    // Streaming edit: send placeholder, spawn edit loop
-                    let (buf_tx, placeholder_msg, edit_handle) = if streaming && !native {
-                        let initial = if reset {
-                            "⚠️ _Session expired, starting fresh..._\n\n…".to_string()
+                    // Streaming edit: send placeholder, spawn edit loop.
+                    // `placeholder_slot` carries the message the loop writes to:
+                    // filled up front for eager streaming, filled by the loop on
+                    // the first content for lazy streaming.
+                    let (buf_tx, placeholder_slot, edit_handle) = if streaming && !native {
+                        let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
+                        if adapter.lazy_stream_message() {
+                            // Lazy: no placeholder. The wait phase shows the
+                            // platform's typing indicator; the turn loop creates
+                            // the message on the first tool line or text.
+                            let (tx, rx) = tokio::sync::watch::channel(String::new());
+                            let edit_handle = spawn_lazy_cosmetic_edit_loop(
+                                adapter.clone(),
+                                rx,
+                                message_limit,
+                                slot.clone(),
+                            );
+                            (Some(tx), Some(slot), Some(edit_handle))
                         } else {
-                            "…".to_string()
-                        };
-                        let msg = if adapter.show_streaming_placeholder() {
-                            adapter.send_message(&thread_channel, &initial).await?
-                        } else {
-                            // Dummy ref for edit loop — gateway uses drafts, doesn't need real msg_id
-                            MessageRef {
-                                message_id: "draft".to_string(),
-                                channel: thread_channel.clone(),
-                            }
-                        };
-                        let (tx, rx) = tokio::sync::watch::channel(initial);
-                        let edit_handle = spawn_cosmetic_edit_loop(
-                            adapter.clone(),
-                            msg.clone(),
-                            rx,
-                            message_limit,
-                        );
-                        (Some(tx), Some(msg), Some(edit_handle))
+                            let initial = if reset {
+                                "⚠️ _Session expired, starting fresh..._\n\n…".to_string()
+                            } else {
+                                "…".to_string()
+                            };
+                            let msg = if adapter.show_streaming_placeholder() {
+                                adapter.send_message(&thread_channel, &initial).await?
+                            } else {
+                                // Dummy ref for edit loop — gateway uses drafts, doesn't need real msg_id
+                                MessageRef {
+                                    message_id: "draft".to_string(),
+                                    channel: thread_channel.clone(),
+                                }
+                            };
+                            let (tx, rx) = tokio::sync::watch::channel(initial);
+                            let edit_handle = spawn_cosmetic_edit_loop(
+                                adapter.clone(),
+                                msg.clone(),
+                                rx,
+                                message_limit,
+                            );
+                            *slot.lock().unwrap() = Some(msg);
+                            (Some(tx), Some(slot), Some(edit_handle))
+                        }
                     } else {
                         (None, None, None)
                     };
+                    // Lazy streams create their message from the turn loop (see
+                    // `publish_stream_update`); one failed attempt is final.
+                    let lazy_stream = placeholder_slot.is_some() && adapter.lazy_stream_message();
+                    let mut lazy_create_failed = false;
 
                     // (#732) Liveness-aware recv loop. Filters stale id-bearing
                     // messages and abandons cleanly on dead agent / hard ceiling
@@ -957,13 +1019,23 @@ impl AdapterRouter {
                                             }
                                         }
                                     } else if let Some(tx) = &buf_tx {
-                                        let _ = tx.send(display_for(
-                                            platform_is_acp,
-                                            &tool_lines,
-                                            &text_buf,
-                                            true,
-                                            tool_display,
-                                        ));
+                                        publish_stream_update(
+                                            &adapter,
+                                            &thread_channel,
+                                            tx,
+                                            placeholder_slot.as_ref(),
+                                            lazy_stream,
+                                            message_limit,
+                                            &mut lazy_create_failed,
+                                            display_for(
+                                                platform_is_acp,
+                                                &tool_lines,
+                                                &text_buf,
+                                                true,
+                                                tool_display,
+                                            ),
+                                        )
+                                        .await;
                                     }
                                 }
                                 AcpEvent::Thinking => {
@@ -1007,13 +1079,23 @@ impl AdapterRouter {
                                     }
                                     // Post+edit live update (no-op under native streaming: buf_tx is None).
                                     if let Some(tx) = &buf_tx {
-                                        let _ = tx.send(display_for(
-                                            platform_is_acp,
-                                            &tool_lines,
-                                            &text_buf,
-                                            true,
-                                            tool_display,
-                                        ));
+                                        publish_stream_update(
+                                            &adapter,
+                                            &thread_channel,
+                                            tx,
+                                            placeholder_slot.as_ref(),
+                                            lazy_stream,
+                                            message_limit,
+                                            &mut lazy_create_failed,
+                                            display_for(
+                                                platform_is_acp,
+                                                &tool_lines,
+                                                &text_buf,
+                                                true,
+                                                tool_display,
+                                            ),
+                                        )
+                                        .await;
                                     }
                                 }
                                 AcpEvent::ToolDone { id, title, status } => {
@@ -1053,13 +1135,23 @@ impl AdapterRouter {
                                         });
                                     }
                                     if let Some(tx) = &buf_tx {
-                                        let _ = tx.send(display_for(
-                                            platform_is_acp,
-                                            &tool_lines,
-                                            &text_buf,
-                                            true,
-                                            tool_display,
-                                        ));
+                                        publish_stream_update(
+                                            &adapter,
+                                            &thread_channel,
+                                            tx,
+                                            placeholder_slot.as_ref(),
+                                            lazy_stream,
+                                            message_limit,
+                                            &mut lazy_create_failed,
+                                            display_for(
+                                                platform_is_acp,
+                                                &tool_lines,
+                                                &text_buf,
+                                                true,
+                                                tool_display,
+                                            ),
+                                        )
+                                        .await;
                                     }
                                 }
                                 AcpEvent::ConfigUpdate { options } => {
@@ -1198,6 +1290,11 @@ impl AdapterRouter {
                     if assistant_status {
                         let _ = adapter.set_status(&thread_channel, "").await;
                     }
+                    // Lazy streams publish their message through the slot once
+                    // the first content arrives; `None` means nothing was ever
+                    // created, so the send-once branch below delivers the turn.
+                    let placeholder_msg: Option<MessageRef> =
+                        placeholder_slot.and_then(|slot| slot.lock().unwrap().take());
                     if native {
                         if let Some(msg) = &native_msg {
                             if !native_pending.is_empty() {
@@ -1483,6 +1580,130 @@ fn spawn_cosmetic_edit_loop(
                                      final content will be delivered at turn end"
                                 );
                                 break;
+                            }
+                        }
+                    }
+                }
+            }
+            if buf_rx.has_changed().is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Where the post+edit stream keeps the message it writes to. Eager streaming
+/// fills it before the loop starts; lazy streaming fills it from the turn loop
+/// on the first content ([`publish_stream_update`]). Finalize takes it back out
+/// to write the authoritative reply.
+type LazyMessageSlot = Arc<std::sync::Mutex<Option<MessageRef>>>;
+
+/// Tail-truncate live stream content so it fits the platform's message limit.
+fn stream_display(content: &str, limit: usize) -> String {
+    if content.chars().count() > limit - 100 {
+        format!("…{}", format::truncate_chars_tail(content, limit - 100))
+    } else {
+        content.to_string()
+    }
+}
+
+/// Publish one live update of the post+edit stream. Eager streams already have
+/// a message, so the content only goes to the edit loop. Lazy streams create
+/// their message here, from the turn loop rather than the cosmetic task:
+/// finalize may abort that task mid-request, and a message created there would
+/// be unknown to finalize and left behind next to the final answer. A created
+/// message is not forwarded — it already shows this content. A failed creation
+/// is not retried; finalize delivers the turn as new messages instead.
+#[allow(clippy::too_many_arguments)]
+async fn publish_stream_update(
+    adapter: &Arc<dyn ChatAdapter>,
+    channel: &ChannelRef,
+    tx: &tokio::sync::watch::Sender<String>,
+    slot: Option<&LazyMessageSlot>,
+    lazy: bool,
+    limit: usize,
+    create_failed: &mut bool,
+    content: String,
+) {
+    if lazy && !*create_failed && !content.is_empty() {
+        if let Some(slot) = slot {
+            if slot.lock().unwrap().is_none() {
+                match adapter
+                    .send_message(channel, &stream_display(&content, limit))
+                    .await
+                {
+                    Ok(msg) => {
+                        *slot.lock().unwrap() = Some(msg);
+                        return;
+                    }
+                    Err(e) => {
+                        *create_failed = true;
+                        tracing::warn!(
+                            error = ?e,
+                            platform = %channel.platform,
+                            "lazy stream message creation failed; \
+                             final content will be delivered at turn end"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let _ = tx.send(content);
+}
+
+/// Spawn the lazy post+edit streaming loop. Same cadence and failure handling as
+/// [`spawn_cosmetic_edit_loop`], but the message is looked up in `slot` on every
+/// tick instead of being known up front: ticks before the turn loop has created
+/// it are skipped.
+fn spawn_lazy_cosmetic_edit_loop(
+    edit_adapter: Arc<dyn ChatAdapter>,
+    rx: tokio::sync::watch::Receiver<String>,
+    limit: usize,
+    slot: LazyMessageSlot,
+) -> tokio::task::JoinHandle<()> {
+    let mut buf_rx = rx.clone();
+    let mut close_rx = rx;
+    tokio::spawn(async move {
+        let mut last = String::new();
+        let mut consecutive_failures: u32 = 0;
+        const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+        loop {
+            tokio::select! {
+                biased;
+                _ = async { while close_rx.changed().await.is_ok() {} } => break,
+                _ = tokio::time::sleep(COSMETIC_EDIT_INTERVAL) => {}
+            }
+            if buf_rx.has_changed().unwrap_or(false) {
+                let content = buf_rx.borrow_and_update().clone();
+                if content != last && !content.is_empty() {
+                    let existing = slot.lock().unwrap().clone();
+                    if let Some(msg) = existing {
+                        let display = stream_display(&content, limit);
+                        match edit_adapter.edit_message(&msg, &display).await {
+                            Ok(_) => {
+                                consecutive_failures = 0;
+                                last = content;
+                            }
+                            Err(e) => {
+                                consecutive_failures += 1;
+                                tracing::debug!(
+                                    message_id = %msg.message_id,
+                                    platform = %msg.channel.platform,
+                                    error = ?e,
+                                    consecutive_failures,
+                                    "mid-stream lazy cosmetic edit failed"
+                                );
+                                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES {
+                                    tracing::warn!(
+                                        message_id = %msg.message_id,
+                                        platform = %msg.channel.platform,
+                                        consecutive_failures,
+                                        "mid-stream lazy cosmetic edit aborted; \
+                                         final content will be delivered at turn end"
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1900,6 +2121,254 @@ fn propagate_mentions_to_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- lazy post+edit streaming (no placeholder) ---
+
+    fn test_channel() -> ChannelRef {
+        ChannelRef {
+            platform: "test".into(),
+            channel_id: "c1".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        }
+    }
+
+    /// Records send/edit calls so the lazy stream can be exercised without a platform.
+    struct RecordingAdapter {
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+        fail_send: bool,
+    }
+
+    impl RecordingAdapter {
+        fn new(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+            Self {
+                calls: calls.clone(),
+                fail_send: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatAdapter for RecordingAdapter {
+        fn platform(&self) -> &'static str {
+            "test"
+        }
+        fn message_limit(&self) -> usize {
+            2000
+        }
+        async fn send_message(&self, _channel: &ChannelRef, content: &str) -> Result<MessageRef> {
+            self.calls.lock().unwrap().push(format!("send:{content}"));
+            if self.fail_send {
+                return Err(anyhow::anyhow!("send failed"));
+            }
+            Ok(MessageRef {
+                channel: test_channel(),
+                message_id: "m1".into(),
+            })
+        }
+        async fn create_thread(
+            &self,
+            _channel: &ChannelRef,
+            _trigger_msg: &MessageRef,
+            _title: &str,
+        ) -> Result<ChannelRef> {
+            unimplemented!("not used by the lazy edit loop")
+        }
+        async fn add_reaction(&self, _msg: &MessageRef, _emoji: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn remove_reaction(&self, _msg: &MessageRef, _emoji: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn edit_message(&self, msg: &MessageRef, content: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("edit:{}:{content}", msg.message_id));
+            Ok(())
+        }
+        fn use_streaming(&self, _other_bot_present: bool) -> bool {
+            true
+        }
+    }
+
+    /// Move the clock past one edit interval and let the spawned loop run.
+    async fn tick() {
+        tokio::time::advance(COSMETIC_EDIT_INTERVAL + std::time::Duration::from_millis(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_stream_update_creates_message_once_then_forwards() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(RecordingAdapter::new(&calls));
+        let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = tokio::sync::watch::channel(String::new());
+        let mut create_failed = false;
+        let channel = test_channel();
+
+        // Empty content: no message, nothing for the edit loop.
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&slot),
+            true,
+            2000,
+            &mut create_failed,
+            String::new(),
+        )
+        .await;
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(*rx.borrow(), String::new());
+
+        // First content creates the message and is not forwarded — it is already visible.
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&slot),
+            true,
+            2000,
+            &mut create_failed,
+            "🔧 `rg`...".to_string(),
+        )
+        .await;
+        assert_eq!(*calls.lock().unwrap(), vec!["send:🔧 `rg`...".to_string()]);
+        assert_eq!(slot.lock().unwrap().as_ref().unwrap().message_id, "m1");
+        assert_eq!(*rx.borrow(), String::new());
+
+        // Later content goes to the edit loop; no second message.
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&slot),
+            true,
+            2000,
+            &mut create_failed,
+            "done".to_string(),
+        )
+        .await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(*rx.borrow(), "done".to_string());
+
+        // Eager streams never create here.
+        let eager_slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&eager_slot),
+            false,
+            2000,
+            &mut create_failed,
+            "x".to_string(),
+        )
+        .await;
+        assert!(eager_slot.lock().unwrap().is_none());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publish_stream_update_does_not_retry_failed_creation() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(RecordingAdapter {
+            calls: calls.clone(),
+            fail_send: true,
+        });
+        let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = tokio::sync::watch::channel(String::new());
+        let mut create_failed = false;
+        let channel = test_channel();
+
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&slot),
+            true,
+            2000,
+            &mut create_failed,
+            "first".to_string(),
+        )
+        .await;
+        publish_stream_update(
+            &adapter,
+            &channel,
+            &tx,
+            Some(&slot),
+            true,
+            2000,
+            &mut create_failed,
+            "second".to_string(),
+        )
+        .await;
+        assert_eq!(*calls.lock().unwrap(), vec!["send:first".to_string()]);
+        assert!(slot.lock().unwrap().is_none());
+        assert_eq!(*rx.borrow(), "second".to_string());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_edit_loop_edits_only_once_a_message_exists() {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(RecordingAdapter::new(&calls));
+        let slot: LazyMessageSlot = Arc::new(std::sync::Mutex::new(None));
+        let (tx, rx) = tokio::sync::watch::channel(String::new());
+        let handle = spawn_lazy_cosmetic_edit_loop(adapter, rx, 2000, slot.clone());
+
+        // No message yet: content is skipped and nothing is created here.
+        tx.send("🔧 `rg`...".to_string()).unwrap();
+        tick().await;
+        tick().await;
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Once the turn loop created the message, content edits it.
+        *slot.lock().unwrap() = Some(MessageRef {
+            channel: test_channel(),
+            message_id: "m1".into(),
+        });
+        tx.send("done".to_string()).unwrap();
+        tick().await;
+        assert_eq!(*calls.lock().unwrap(), vec!["edit:m1:done".to_string()]);
+
+        // Empty content never writes; re-sending the same content is a no-op.
+        tx.send(String::new()).unwrap();
+        tick().await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        tx.send("done".to_string()).unwrap();
+        tick().await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Dropping the sender stops the loop.
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    #[test]
+    fn typing_and_lazy_stream_default_to_off() {
+        let adapter = RecordingAdapter::new(&Arc::new(std::sync::Mutex::new(Vec::new())));
+        assert!(!adapter.lazy_stream_message());
+        assert!(adapter.start_typing(&test_channel()).is_none());
+    }
+
+    #[tokio::test]
+    async fn typing_guard_aborts_indicator_on_drop() {
+        let task = tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            }
+        });
+        let abort = task.abort_handle();
+        let guard = TypingGuard::new(task);
+        drop(guard);
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+    }
 
     #[test]
     fn acp_reply_limit_is_unbounded_others_use_adapter_limit() {
