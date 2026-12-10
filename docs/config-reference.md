@@ -342,6 +342,31 @@ The AI agent subprocess that OpenAB spawns to handle messages via ACP.
 
 > **Default inherited vars:** After `env_clear()`, the agent always receives `HOME`, `PATH`, and `USER` (on Windows: `USERPROFILE`, `USERNAME`, `PATH`, `SystemRoot`, `SystemDrive`). Use `inherit_env` to pass additional vars beyond this baseline.
 
+### `OPENAB_THREAD_KEY`
+
+openab sets `OPENAB_THREAD_KEY` in every agent process it spawns. The value is the pool key of the one conversation that process serves. openab always sets it: a `OPENAB_THREAD_KEY` entry in `env` or `inherit_env` is overridden.
+
+Tools the agent launches, such as a per-chat memory MCP server, can use it to scope their data to the conversation without trusting an id supplied by the model.
+
+**Guarantee.** The value is the conversation's pool key, and the value for a given pool key is stable across agent restarts and openab upgrades. Consumers may persist it, for example as the scope id of stored data. openab will not change the form of the value, for example by hashing or encoding it, because consumers that store it (or a hash of it) would lose their data. New sources, with new formats, are not a breaking change.
+
+Isolation between conversations depends on pool keys being unique. A fix that changes how keys are formed, to resolve a collision between conversations or a security issue, is not covered by this guarantee and may give an existing conversation a new value. Such changes are called out in the release notes.
+
+Treat the value as opaque: compare it for equality, but don't parse it. The exact format is not part of the guarantee. For reference, it is currently:
+
+| Source | Key |
+|---|---|
+| Discord | `discord:<channel_id>` (a Discord thread is a channel) |
+| Other chat platforms (Slack, Telegram, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Ambient sessions | `ambient:<platform>:<channel_id>` |
+| ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
+
+**One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
+
+**Trust model.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.
+
+**ACP keys are session-bearing.** For ACP conversations the value embeds the session's uuid, and that is enough to resume the session. openab hashes it in every log line for this reason. A tool must not log the raw value, forward it, or store it in plaintext. To persist a scope, store a hash of the value instead, for example its SHA-256. Since openab will not change the form of the value, the hash is just as stable. Doing this for every source keeps a tool from having to tell ACP keys apart.
+
 ### Authentication
 
 Each image sets `OPENAB_AGENT_AUTH_COMMAND` with the correct auth command. To authenticate any agent:
