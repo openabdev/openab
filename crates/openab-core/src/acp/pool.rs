@@ -329,7 +329,7 @@ impl SessionPool {
     }
 
     /// [`Self::new`] with the `thread_map.json` / `session_meta.json` directory given explicitly.
-    fn new_in(
+    pub(crate) fn new_in(
         config: AgentConfig,
         max_sessions: usize,
         hung_threshold_secs: u64,
@@ -339,8 +339,15 @@ impl SessionPool {
         let _ = std::fs::create_dir_all(&openab_dir);
         let mapping_path = openab_dir.join("thread_map.json");
         let meta_path = openab_dir.join("session_meta.json");
-        let suspended = Self::load_mapping(&mapping_path);
-        let session_workdirs = Self::load_mapping(&meta_path);
+        let mut suspended = Self::load_mapping(&mapping_path);
+        let mut session_workdirs = Self::load_mapping(&meta_path);
+        cleanup_legacy_telegram_mappings(
+            &openab_dir,
+            &mapping_path,
+            &meta_path,
+            &mut suspended,
+            &mut session_workdirs,
+        );
         Self {
             state: RwLock::new(PoolState {
                 active: HashMap::new(),
@@ -412,35 +419,11 @@ impl SessionPool {
     }
 
     fn save_mapping(&self, persisted: &HashMap<String, String>) {
-        let data = match serde_json::to_string_pretty(persisted) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(error = %e, "failed to serialize thread mapping");
-                return;
-            }
-        };
-        let tmp = self.mapping_path.with_extension("json.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &self.mapping_path))
-        {
-            warn!(path = %self.mapping_path.display(), error = %e, "failed to persist thread mapping");
-        }
+        write_json_map(&self.mapping_path, persisted, "thread mapping");
     }
 
     fn save_meta(&self, workdirs: &HashMap<String, String>) {
-        let data = match serde_json::to_string_pretty(workdirs) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(error = %e, "failed to serialize session metadata");
-                return;
-            }
-        };
-        let tmp = self.meta_path.with_extension("json.tmp");
-        if let Err(e) =
-            std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &self.meta_path))
-        {
-            warn!(path = %self.meta_path.display(), error = %e, "failed to persist session metadata");
-        }
+        write_json_map(&self.meta_path, workdirs, "session metadata");
     }
 
     /// Check if session state exists for this thread (active, suspended, or persisted).
@@ -1140,6 +1123,105 @@ impl SessionPool {
     }
 }
 
+/// Marker file written after the one-time cleanup of legacy `telegram:<thread_id>`
+/// entries so post-upgrade Telegram DM keys (`telegram:<user_id>`) are never dropped
+/// on subsequent restarts.
+const TELEGRAM_THREAD_CLEANUP_MARKER: &str = ".telegram_thread_key_v2_cleaned";
+
+/// Returns true when `key` is a legacy single-segment positive Telegram id
+/// (`telegram:<positive_integer>`), which matches pre-fix Telegram thread keys
+/// (`telegram:<message_thread_id>`) that omitted `chat_id`.
+///
+/// Negative Telegram chat IDs (`telegram:-100...` — groups/supergroups/channels
+/// without threads), new two-part thread keys (`telegram:<chat_id>:<thread_id>`),
+/// and all non-Telegram keys return false and are preserved.
+fn is_legacy_telegram_thread_candidate(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("telegram:") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(':') || rest.starts_with('-') {
+        return false;
+    }
+    rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) {
+    let data = match serde_json::to_string_pretty(map) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(error = %e, "failed to serialize {label}");
+            return;
+        }
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)) {
+        warn!(path = %path.display(), error = %e, "failed to persist {label}");
+    }
+}
+
+/// One-time upgrade cleanup of legacy `telegram:<message_thread_id>` mappings.
+///
+/// Because `thread_map.json` and `session_meta.json` map `pool_key -> session_id/workdir`
+/// without storing `chat_id` or `chat_type`, the chat ID of an old-format thread entry
+/// cannot be recovered without guessing. Dropping those entries once at upgrade fails safe
+/// (affected threads start one fresh session instead of risking cross-group/cross-chat leaks).
+fn cleanup_legacy_telegram_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+) {
+    let marker_path = openab_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER);
+    if marker_path.exists() {
+        return;
+    }
+
+    let mut dropped_mapping: Vec<String> = suspended
+        .keys()
+        .filter(|k| is_legacy_telegram_thread_candidate(k))
+        .cloned()
+        .collect();
+    for key in &dropped_mapping {
+        suspended.remove(key);
+    }
+
+    let mut dropped_meta: Vec<String> = session_workdirs
+        .keys()
+        .filter(|k| is_legacy_telegram_thread_candidate(k))
+        .cloned()
+        .collect();
+    for key in &dropped_meta {
+        session_workdirs.remove(key);
+    }
+
+    if !dropped_mapping.is_empty() {
+        write_json_map(mapping_path, suspended, "thread mapping");
+    }
+    if !dropped_meta.is_empty() {
+        write_json_map(meta_path, session_workdirs, "session metadata");
+    }
+
+    if !dropped_mapping.is_empty() || !dropped_meta.is_empty() {
+        dropped_mapping.append(&mut dropped_meta);
+        dropped_mapping.sort();
+        dropped_mapping.dedup();
+        let redacted: Vec<String> = dropped_mapping
+            .iter()
+            .map(|k| crate::redact::redact_session_ids(k))
+            .collect();
+        info!(
+            count = redacted.len(),
+            dropped_keys = ?redacted,
+            "dropped legacy telegram thread mappings during one-time upgrade cleanup"
+        );
+    }
+
+    if let Err(e) = std::fs::write(&marker_path, b"1\n") {
+        warn!(path = %marker_path.display(), error = %e, "failed to write legacy telegram cleanup marker");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1823,5 +1905,227 @@ mod config_option_tests {
         let p = SessionPool::new_in(agent, 1, 60, HashMap::new(), dir.path().join("state"));
         p.get_or_create("discord:42", None).await.unwrap();
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), "discord:42");
+    }
+}
+
+#[cfg(test)]
+mod telegram_upgrade_cleanup_tests {
+    use super::{is_legacy_telegram_thread_candidate, SessionPool, TELEGRAM_THREAD_CLEANUP_MARKER};
+    use crate::config::AgentConfig;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    struct VecMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for VecMakeWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn candidate_classifier_distinguishes_legacy_thread_from_group_new_thread_and_other_platforms() {
+        // Legacy Telegram thread keys (single positive int) match.
+        assert!(is_legacy_telegram_thread_candidate("telegram:2"));
+        assert!(is_legacy_telegram_thread_candidate("telegram:42"));
+        assert!(is_legacy_telegram_thread_candidate("telegram:123456"));
+
+        // Non-thread Telegram groups/supergroups/channels (negative chat_id) do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-1001234567890"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-412345678"));
+
+        // New-format Telegram thread keys (<chat_id>:<thread_id>) do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("telegram:-1001234567890:42"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:5123456789:42"));
+
+        // Other platforms and malformed keys do NOT match.
+        assert!(!is_legacy_telegram_thread_candidate("discord:42"));
+        assert!(!is_legacy_telegram_thread_candidate("slack:1700000000.123456"));
+        assert!(!is_legacy_telegram_thread_candidate("feishu:om_root"));
+        assert!(!is_legacy_telegram_thread_candidate("googlechat:spaces/A/threads/B"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:0"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:+42"));
+        assert!(!is_legacy_telegram_thread_candidate("telegram:abc"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_drops_only_legacy_telegram_thread_entries_logs_drop_and_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let seeded_mappings = HashMap::from([
+            // Old-format Telegram thread entries -> MUST be dropped
+            ("telegram:2".to_string(), "sess_old_topic_2".to_string()),
+            ("telegram:42".to_string(), "sess_old_topic_42".to_string()),
+            // Non-thread Telegram group/supergroup -> MUST be preserved
+            (
+                "telegram:-1001234567890".to_string(),
+                "sess_tg_supergroup".to_string(),
+            ),
+            (
+                "telegram:-412345678".to_string(),
+                "sess_tg_group".to_string(),
+            ),
+            // New-format Telegram thread -> MUST be preserved
+            (
+                "telegram:-1001234567890:42".to_string(),
+                "sess_tg_new_topic".to_string(),
+            ),
+            // Other platforms -> MUST be preserved
+            ("discord:999888777".to_string(), "sess_discord".to_string()),
+            (
+                "slack:1700000000.123456".to_string(),
+                "sess_slack".to_string(),
+            ),
+            ("feishu:om_root123".to_string(), "sess_feishu".to_string()),
+            (
+                "googlechat:spaces/S1/threads/T1".to_string(),
+                "sess_gchat".to_string(),
+            ),
+            (
+                "acp:acp_00000000-0000-0000-0000-000000000000".to_string(),
+                "sess_00000000-0000-0000-0000-000000000000".to_string(),
+            ),
+        ]);
+        let seeded_meta = HashMap::from([
+            ("telegram:42".to_string(), "/ws/old-topic".to_string()),
+            (
+                "telegram:-1001234567890".to_string(),
+                "/ws/tg-group".to_string(),
+            ),
+            ("discord:999888777".to_string(), "/ws/discord".to_string()),
+        ]);
+
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded_mappings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            state_dir.join("session_meta.json"),
+            serde_json::to_string_pretty(&seeded_meta).unwrap(),
+        )
+        .unwrap();
+
+        let log_buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let log_buf = log_buf.clone();
+                    move || VecMakeWriter(log_buf.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let pool = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("dropped legacy telegram thread mappings during one-time upgrade cleanup"),
+            "expected drop log, got: {logs}"
+        );
+        assert!(logs.contains("telegram:2"), "expected dropped key in log: {logs}");
+        assert!(logs.contains("telegram:42"), "expected dropped key in log: {logs}");
+
+        {
+            let state = pool.state.read().await;
+            assert!(!state.persisted.contains_key("telegram:2"));
+            assert!(!state.persisted.contains_key("telegram:42"));
+            assert!(!state.suspended.contains_key("telegram:2"));
+            assert!(!state.suspended.contains_key("telegram:42"));
+            assert!(!state.session_workdirs.contains_key("telegram:42"));
+
+            assert_eq!(
+                state.persisted.get("telegram:-1001234567890").map(String::as_str),
+                Some("sess_tg_supergroup")
+            );
+            assert_eq!(
+                state.persisted.get("telegram:-412345678").map(String::as_str),
+                Some("sess_tg_group")
+            );
+            assert_eq!(
+                state.persisted.get("telegram:-1001234567890:42").map(String::as_str),
+                Some("sess_tg_new_topic")
+            );
+            assert_eq!(
+                state.persisted.get("discord:999888777").map(String::as_str),
+                Some("sess_discord")
+            );
+            assert_eq!(
+                state.persisted.get("slack:1700000000.123456").map(String::as_str),
+                Some("sess_slack")
+            );
+            assert_eq!(
+                state.persisted.get("feishu:om_root123").map(String::as_str),
+                Some("sess_feishu")
+            );
+            assert_eq!(
+                state.persisted.get("googlechat:spaces/S1/threads/T1").map(String::as_str),
+                Some("sess_gchat")
+            );
+            assert_eq!(
+                state
+                    .persisted
+                    .get("acp:acp_00000000-0000-0000-0000-000000000000")
+                    .map(String::as_str),
+                Some("sess_00000000-0000-0000-0000-000000000000")
+            );
+            assert_eq!(
+                state.session_workdirs.get("telegram:-1001234567890").map(String::as_str),
+                Some("/ws/tg-group")
+            );
+            assert_eq!(
+                state.session_workdirs.get("discord:999888777").map(String::as_str),
+                Some("/ws/discord")
+            );
+        }
+
+        // Verify disk files were updated and marker was created.
+        assert!(state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).exists());
+        let on_disk_map: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(state_dir.join("thread_map.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!on_disk_map.contains_key("telegram:2"));
+        assert!(!on_disk_map.contains_key("telegram:42"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890:42"));
+
+        // Simulate post-upgrade Telegram DM saved on disk and restarted: marker prevents re-drop.
+        let mut post_upgrade_map = on_disk_map;
+        post_upgrade_map.insert("telegram:5123456789".to_string(), "sess_tg_dm".to_string());
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&post_upgrade_map).unwrap(),
+        )
+        .unwrap();
+
+        let pool_after_restart = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+        let state2 = pool_after_restart.state.read().await;
+        assert_eq!(
+            state2.persisted.get("telegram:5123456789").map(String::as_str),
+            Some("sess_tg_dm"),
+            "post-upgrade Telegram DM sessions must survive subsequent restarts"
+        );
     }
 }

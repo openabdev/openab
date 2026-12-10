@@ -357,7 +357,8 @@ Treat the value as opaque: compare it for equality, but don't parse it. The exac
 | Source | Key |
 |---|---|
 | Discord | `discord:<channel_id>` (a Discord thread is a channel) |
-| Other chat platforms (Slack, Telegram, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Telegram | `telegram:<chat_id>:<thread_id>` in a thread/topic, or `telegram:<chat_id>` when not in a thread |
+| Other chat platforms (Slack, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
 | Ambient sessions | `ambient:<platform>:<channel_id>` |
 | ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
 
