@@ -362,6 +362,8 @@ Treat the value as opaque: compare it for equality, but don't parse it. The exac
 | Ambient sessions | `ambient:<platform>:<channel_id>` |
 | ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
 
+> **Upgrade note (Telegram):** Pre-upgrade persisted Telegram DM keys (`telegram:<user_id>`) are syntactically indistinguishable from legacy pre-fix Telegram thread keys (`telegram:<message_thread_id>`), so the one-time upgrade cleanup resets pre-upgrade Telegram DM session continuity once alongside legacy thread keys (affected chats start one fresh session; post-upgrade DM sessions are preserved).
+
 **One process, one conversation.** The pool keeps exactly one agent process per key, and a process never serves a second key over its lifetime. That is what makes a value fixed at spawn time correct.
 
 **Trust model.** Every child process of the agent can read the environment, and so can the model. Use `OPENAB_THREAD_KEY` only to decide *which* conversation's data to use, never as proof of authorization. A tool should take its scope from this variable alone and ignore any conversation or thread id the model passes as an argument. Otherwise the model can still choose the scope, and the spoofing has only moved down one layer.

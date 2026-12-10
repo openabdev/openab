@@ -1145,18 +1145,20 @@ fn is_legacy_telegram_thread_candidate(key: &str) -> bool {
     rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
-fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) {
+fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) -> bool {
     let data = match serde_json::to_string_pretty(map) {
         Ok(d) => d,
         Err(e) => {
             warn!(error = %e, "failed to serialize {label}");
-            return;
+            return false;
         }
     };
     let tmp = path.with_extension("json.tmp");
     if let Err(e) = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, path)) {
         warn!(path = %path.display(), error = %e, "failed to persist {label}");
+        return false;
     }
+    true
 }
 
 /// One-time upgrade cleanup of legacy `telegram:<message_thread_id>` mappings.
@@ -1173,7 +1175,7 @@ fn cleanup_legacy_telegram_mappings(
     session_workdirs: &mut HashMap<String, String>,
 ) {
     let marker_path = openab_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER);
-    if marker_path.exists() {
+    if marker_path.is_file() {
         return;
     }
 
@@ -1195,11 +1197,24 @@ fn cleanup_legacy_telegram_mappings(
         session_workdirs.remove(key);
     }
 
-    if !dropped_mapping.is_empty() {
-        write_json_map(mapping_path, suspended, "thread mapping");
-    }
-    if !dropped_meta.is_empty() {
-        write_json_map(meta_path, session_workdirs, "session metadata");
+    let map_ok = if !dropped_mapping.is_empty() {
+        write_json_map(mapping_path, suspended, "thread mapping")
+    } else {
+        true
+    };
+    let meta_ok = if !dropped_meta.is_empty() {
+        write_json_map(meta_path, session_workdirs, "session metadata")
+    } else {
+        true
+    };
+
+    if !(map_ok && meta_ok) {
+        tracing::error!(
+            mapping_ok = map_ok,
+            meta_ok = meta_ok,
+            "failed to persist cleaned mappings during legacy telegram upgrade cleanup; skipping marker so cleanup retries on next startup"
+        );
+        return;
     }
 
     if !dropped_mapping.is_empty() || !dropped_meta.is_empty() {
@@ -1217,8 +1232,13 @@ fn cleanup_legacy_telegram_mappings(
         );
     }
 
-    if let Err(e) = std::fs::write(&marker_path, b"1\n") {
-        warn!(path = %marker_path.display(), error = %e, "failed to write legacy telegram cleanup marker");
+    let marker_tmp = openab_dir.join(format!("{TELEGRAM_THREAD_CLEANUP_MARKER}.tmp"));
+    if let Err(e) = std::fs::write(&marker_tmp, b"1\n").and_then(|_| std::fs::rename(&marker_tmp, &marker_path)) {
+        tracing::error!(
+            path = %marker_path.display(),
+            error = %e,
+            "legacy telegram cleanup marker write failed — cleanup is not durable and will retry on next startup"
+        );
     }
 }
 
@@ -2127,5 +2147,113 @@ mod telegram_upgrade_cleanup_tests {
             Some("sess_tg_dm"),
             "post-upgrade Telegram DM sessions must survive subsequent restarts"
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_skips_marker_and_logs_error_when_map_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let seeded = HashMap::from([
+            ("telegram:42".to_string(), "sess_old_topic_42".to_string()),
+            (
+                "telegram:-1001234567890".to_string(),
+                "sess_tg_supergroup".to_string(),
+            ),
+        ]);
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-create thread_map.json.tmp as a directory so write_json_map fails with EISDIR.
+        std::fs::create_dir_all(state_dir.join("thread_map.json.tmp")).unwrap();
+
+        let log_buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let log_buf = log_buf.clone();
+                    move || VecMakeWriter(log_buf.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let pool = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("skipping marker so cleanup retries on next startup"),
+            "expected error log when map persist fails, got: {logs}"
+        );
+        assert!(
+            !state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).exists(),
+            "marker must NOT be written when persisting cleaned map failed"
+        );
+        // In-memory state for this run still dropped the legacy key.
+        assert!(!pool.state.read().await.persisted.contains_key("telegram:42"));
+
+        // Once the transient write obstruction is removed, the next startup retries and succeeds.
+        std::fs::remove_dir(state_dir.join("thread_map.json.tmp")).unwrap();
+        let _pool_retry = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+        assert!(state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
+        let on_disk_map: HashMap<String, String> = serde_json::from_str(
+            &std::fs::read_to_string(state_dir.join("thread_map.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!on_disk_map.contains_key("telegram:42"));
+        assert!(on_disk_map.contains_key("telegram:-1001234567890"));
+    }
+
+    #[tokio::test]
+    async fn upgrade_logs_error_when_marker_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("openab");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Pre-create marker temp path as a directory so atomic marker write fails.
+        std::fs::create_dir_all(state_dir.join(format!("{TELEGRAM_THREAD_CLEANUP_MARKER}.tmp")))
+            .unwrap();
+
+        let log_buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let log_buf = log_buf.clone();
+                    move || VecMakeWriter(log_buf.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let _pool = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("legacy telegram cleanup marker write failed"),
+            "expected error log when marker write fails, got: {logs}"
+        );
+        assert!(!state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
     }
 }

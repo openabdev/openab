@@ -104,7 +104,7 @@ struct ThreadHandle {
     /// Canonical session pool key (`ChannelRef::pool_key()`), stored at `submit()` time
     /// so `cancel_buffered_thread` matches exact conversation scope without prefix collisions
     /// between Telegram non-thread lane keys and `<chat_id>:<thread_id>` topic keys.
-    session_key: Option<String>,
+    session_key: String,
 }
 
 impl ThreadHandle {
@@ -289,14 +289,17 @@ impl Dispatcher {
         }
     }
 
-    /// Build the dispatcher key for a (platform, thread, sender) tuple.
+    /// Build the dispatcher key for a `(platform, thread_id, sender_id)` tuple.
     ///
     /// In `Thread` mode the sender is ignored; in `Lane` mode the sender is appended
-    /// so each (thread, sender) pair gets its own mpsc and consumer.
+    /// so each `(thread, sender)` pair gets its own mpsc and consumer.
     ///
     /// Note: this is the *dispatcher* key, not the *session pool* key. Session pool keys
-    /// are always `<platform>:<thread_id>` regardless of grouping (the ACP session is
-    /// shared per-thread by design).
+    /// are built by [`crate::adapter::ChannelRef::pool_key`] /
+    /// [`crate::adapter::session_pool_key`] regardless of grouping (the ACP session is
+    /// shared per conversation by design). Callers for Telegram threads pass
+    /// [`crate::adapter::ChannelRef::conversation_id`] (`<chat_id>:<message_thread_id>`)
+    /// as `thread_id` so the dispatcher isolates topics per chat as well.
     pub fn key(&self, platform: &str, thread_id: &str, sender_id: &str) -> String {
         match self.grouping {
             BatchGrouping::Thread => format!("{platform}:{thread_id}"),
@@ -373,7 +376,7 @@ impl Dispatcher {
                     generation: next_g,
                     channel_id: thread_channel.channel_id.clone(),
                     adapter_kind: adapter.platform().to_string(),
-                    session_key: Some(session_key.clone()),
+                    session_key: session_key.clone(),
                 }
             });
             (entry.tx.clone(), entry.generation)
@@ -418,7 +421,7 @@ impl Dispatcher {
                         generation: retry_g,
                         channel_id: thread_channel.channel_id.clone(),
                         adapter_kind: adapter.platform().to_string(),
-                        session_key: Some(session_key.clone()),
+                        session_key: session_key.clone(),
                     }
                 });
                 (entry.tx.clone(), entry.generation)
@@ -465,16 +468,12 @@ impl Dispatcher {
     /// fresh `submit` after this returns lands on a lazily-constructed new handle
     /// instead of observing `SendError`.
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
-        let prefix = format!("{platform}:{thread_id}");
-        let lane_prefix = format!("{prefix}:");
+        let target = format!("{platform}:{thread_id}");
         // SAFETY: no .await while this guard is held — function is sync.
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
             .iter()
-            .filter(|(k, handle)| match &handle.session_key {
-                Some(sk) => sk == &prefix,
-                None => k.as_str() == prefix || k.starts_with(&lane_prefix),
-            })
+            .filter(|(_, handle)| handle.session_key == target)
             .map(|(k, _)| k.clone())
             .collect();
         let mut dropped = 0;
@@ -1160,7 +1159,7 @@ mod tests {
             generation,
             channel_id: "C".into(),
             adapter_kind: "discord".into(),
-            session_key: None,
+            session_key: "discord:C".into(),
         }
     }
 
@@ -1245,13 +1244,18 @@ mod tests {
     fn insert_dummy_handle(d: &Dispatcher, key: &str) {
         let (tx, _rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
         let consumer = tokio::spawn(async {});
+        let mut parts = key.splitn(3, ':');
+        let session_key = match (parts.next(), parts.next()) {
+            (Some(platform), Some(thread)) => format!("{platform}:{thread}"),
+            _ => key.to_string(),
+        };
         let handle = ThreadHandle {
             tx,
             consumer,
             generation: 0,
             channel_id: "c".into(),
             adapter_kind: "discord".into(),
-            session_key: None,
+            session_key,
         };
         d.per_thread.lock().unwrap().insert(key.to_string(), handle);
     }
@@ -1307,7 +1311,7 @@ mod tests {
             generation: 0,
             channel_id: "c".into(),
             adapter_kind: "discord".into(),
-            session_key: None,
+            session_key: "discord:c".into(),
         }
     }
 
@@ -1722,7 +1726,7 @@ mod tests {
                 generation: 999,
                 channel_id: "T".into(),
                 adapter_kind: "mock".into(),
-                session_key: None,
+                session_key: "mock:T".into(),
             };
             d.per_thread.lock().unwrap().insert(key.clone(), handle);
             abort
@@ -1827,7 +1831,7 @@ mod tests {
                     generation: 0,
                     channel_id: "-1001111111111".into(),
                     adapter_kind: "telegram".into(),
-                    session_key: Some(session_key.to_string()),
+                    session_key: session_key.to_string(),
                 },
             );
             abort
