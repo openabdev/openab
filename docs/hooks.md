@@ -65,9 +65,7 @@ Layer 1 (first)  ─── base layer
 
 ### Safety
 
-- **Integrity verification**: two layers of protection:
-  1. **S3-native checksum (automatic)**: if the object was uploaded with `--checksum-algorithm SHA256`, OpenAB automatically verifies it on download — no config needed
-  2. **User-provided `sha256s` (optional)**: explicit checksums in config for additional defense-in-depth
+- **Integrity verification**: `pre_seed` requests S3 response checksums (`ChecksumMode::Enabled`), so `aws-sdk-s3` validates supported full-object response checksums when present (default `WhenSupported`). In addition, OpenAB computes and verifies SHA-256 whenever S3 returns a full-object `x-amz-checksum-sha256` checksum (for example, objects uploaded with `--checksum-algorithm SHA256`) — no config needed. When S3 returns no SHA-256 checksum, OpenAB skips its own SHA-256 check.
 - **Size cap**: downloads exceeding `max_bytes` are rejected before extraction
 - **Atomic extraction**: archives are first extracted to a temp directory, then moved into target — if extraction fails, target is not corrupted. Note: the move phase is per-file; if it fails mid-way with `on_failure = "warn"`, the target may be partially updated.
 - **Path traversal prevention**: zip uses `enclosed_name()`; tarball uses `unpack_in()` which rejects `..` escapes
@@ -97,7 +95,7 @@ Layer 1 (first)  ─── base layer
 
 ### Recommended: Enable S3 Checksums on Upload
 
-For automatic integrity verification without maintaining `sha256s` in config, upload zip archives with SHA-256 checksums enabled:
+For automatic integrity verification, upload zip archives with SHA-256 checksums enabled:
 
 ```bash
 # Upload with SHA-256 checksum (recommended)
@@ -107,9 +105,12 @@ aws s3 cp env.zip s3://my-bucket/env.zip --checksum-algorithm SHA256
 aws s3api head-object --bucket my-bucket --key env.zip --checksum-mode ENABLED
 ```
 
-When objects have S3-native SHA-256 checksums, OpenAB verifies them automatically on download — no `sha256s` config needed. This is the simplest path to integrity verification.
+When S3 returns a full-object SHA-256 checksum for an object, OpenAB verifies it automatically on download. This is the only application-level integrity check `pre_seed` performs (in addition to any response-checksum validation performed by `aws-sdk-s3` under its default `WhenSupported` mode).
 
-> **Note:** If `sha256s` is also provided in config, both checks run. The S3-native check uses the base64-encoded checksum from the `x-amz-checksum-sha256` response header. If neither is available, download proceeds without integrity verification (relies on IAM + bucket policy for trust).
+> **Note:** `pre_seed` has no checksum config field. OpenAB's own check uses the base64 checksum that S3 returns in the `x-amz-checksum-sha256` response header.
+>
+> - If S3 returns no SHA-256 checksum for an object, OpenAB skips its own SHA-256 check and extraction proceeds (relying on any SDK response-checksum validation that applies, plus IAM and the bucket policy).
+> - For files above `aws s3 cp`'s multipart threshold (~8 MiB), use single-part `aws s3api put-object --checksum-algorithm SHA256` (up to 5 GiB) to store a full-object SHA-256 checksum. If S3 returns a multipart composite checksum (`<hash>-<N>`), base64 decoding fails and that layer fails — aborting startup under the default `on_failure = "abort"`, or logging a warning and skipping that layer under `on_failure = "warn"`. See [tailscale.md](tailscale.md#gotcha-s3-multipart-checksums-break-pre_seed) for upload options.
 
 ---
 

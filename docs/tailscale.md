@@ -301,13 +301,23 @@ This keeps container sizing cheap and predictable (no bot needs to provision for
 hooks.pre_seed failed (on_failure=abort) layer=5 error=hooks.pre_seed: invalid base64 in S3 checksum: Invalid symbol 61, offset 43.
 ```
 
-**Fix**: upload without `--checksum-algorithm`:
+**Fix**: either upload as a single-part object with `put-object` (works up to S3's 5 GiB single-PUT limit and stores a full-object SHA-256 checksum that `pre_seed` verifies):
+
+```bash
+aws s3api put-object \
+  --bucket my-bucket \
+  --key shared/tailscale-bin.tar.gz \
+  --body tailscale-bin.tar.gz \
+  --checksum-algorithm SHA256
+```
+
+Or upload with `aws s3 cp` without `--checksum-algorithm`:
 
 ```bash
 aws s3 cp tailscale-bin.tar.gz s3://my-bucket/shared/tailscale-bin.tar.gz
 ```
 
-If you need integrity verification, use the `sha256s` field in `[hooks.pre_seed]` config instead of relying on S3-native checksums for archives that will be multipart-uploaded.
+When uploaded without `--checksum-algorithm SHA256`, OpenAB skips its own SHA-256 verification because S3 returns no `x-amz-checksum-sha256` header (the AWS SDK still performs its default `WhenSupported` response-checksum validation where applicable, and trust otherwise rests on IAM and the bucket policy). For archives larger than 5 GiB, multipart upload is required and full-object SHA-256 verification is not supported by `pre_seed`.
 
 ## Gotcha: `pre_seed` max 5 sources
 
