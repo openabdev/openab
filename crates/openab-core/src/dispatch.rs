@@ -101,6 +101,10 @@ struct ThreadHandle {
     generation: u64,
     channel_id: String,
     adapter_kind: String,
+    /// Canonical session pool key (`ChannelRef::pool_key()`), stored at `submit()` time
+    /// so `cancel_buffered_thread` matches exact conversation scope without prefix collisions
+    /// between Telegram non-thread lane keys and `<chat_id>:<thread_id>` topic keys.
+    session_key: String,
 }
 
 impl ThreadHandle {
@@ -285,14 +289,17 @@ impl Dispatcher {
         }
     }
 
-    /// Build the dispatcher key for a (platform, thread, sender) tuple.
+    /// Build the dispatcher key for a `(platform, thread_id, sender_id)` tuple.
     ///
     /// In `Thread` mode the sender is ignored; in `Lane` mode the sender is appended
-    /// so each (thread, sender) pair gets its own mpsc and consumer.
+    /// so each `(thread, sender)` pair gets its own mpsc and consumer.
     ///
     /// Note: this is the *dispatcher* key, not the *session pool* key. Session pool keys
-    /// are always `<platform>:<thread_id>` regardless of grouping (the ACP session is
-    /// shared per-thread by design).
+    /// are built by [`crate::adapter::ChannelRef::pool_key`] /
+    /// [`crate::adapter::session_pool_key`] regardless of grouping (the ACP session is
+    /// shared per conversation by design). Callers for Telegram threads pass
+    /// [`crate::adapter::ChannelRef::conversation_id`] (`<chat_id>:<message_thread_id>`)
+    /// as `thread_id` so the dispatcher isolates topics per chat as well.
     pub fn key(&self, platform: &str, thread_id: &str, sender_id: &str) -> String {
         match self.grouping {
             BatchGrouping::Thread => format!("{platform}:{thread_id}"),
@@ -304,12 +311,8 @@ impl Dispatcher {
     ///
     /// Unlike dispatcher keys, session keys never include sender identity.
     /// They track the logical conversation thread across all grouping modes.
-    fn session_key(thread_channel: &ChannelRef) -> String {
-        let logical_thread_id = thread_channel
-            .thread_id
-            .as_deref()
-            .unwrap_or(&thread_channel.channel_id);
-        format!("{}:{}", thread_channel.platform, logical_thread_id)
+    pub fn session_key(thread_channel: &ChannelRef) -> String {
+        thread_channel.pool_key()
     }
 
     /// Submit one arrival event for the given thread.
@@ -338,6 +341,8 @@ impl Dispatcher {
         // Pre-fetch a generation in case we end up inserting a fresh handle.
         // Wasted if the entry already exists; generations need only be monotonic.
         let next_g = self.next_generation.fetch_add(1, Ordering::Relaxed);
+
+        let session_key = Self::session_key(&thread_channel);
 
         let (tx, my_generation) = {
             // SAFETY: no .await while this guard is held — guard drops at end of block.
@@ -371,6 +376,7 @@ impl Dispatcher {
                     generation: next_g,
                     channel_id: thread_channel.channel_id.clone(),
                     adapter_kind: adapter.platform().to_string(),
+                    session_key: session_key.clone(),
                 }
             });
             (entry.tx.clone(), entry.generation)
@@ -415,6 +421,7 @@ impl Dispatcher {
                         generation: retry_g,
                         channel_id: thread_channel.channel_id.clone(),
                         adapter_kind: adapter.platform().to_string(),
+                        session_key: session_key.clone(),
                     }
                 });
                 (entry.tx.clone(), entry.generation)
@@ -461,14 +468,13 @@ impl Dispatcher {
     /// fresh `submit` after this returns lands on a lazily-constructed new handle
     /// instead of observing `SendError`.
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
-        let prefix = format!("{platform}:{thread_id}");
-        let lane_prefix = format!("{prefix}:");
+        let target = format!("{platform}:{thread_id}");
         // SAFETY: no .await while this guard is held — function is sync.
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
-            .keys()
-            .filter(|k| k.as_str() == prefix || k.starts_with(&lane_prefix))
-            .cloned()
+            .iter()
+            .filter(|(_, handle)| handle.session_key == target)
+            .map(|(k, _)| k.clone())
             .collect();
         let mut dropped = 0;
         for k in keys {
@@ -1153,6 +1159,7 @@ mod tests {
             generation,
             channel_id: "C".into(),
             adapter_kind: "discord".into(),
+            session_key: "discord:C".into(),
         }
     }
 
@@ -1237,12 +1244,18 @@ mod tests {
     fn insert_dummy_handle(d: &Dispatcher, key: &str) {
         let (tx, _rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
         let consumer = tokio::spawn(async {});
+        let mut parts = key.splitn(3, ':');
+        let session_key = match (parts.next(), parts.next()) {
+            (Some(platform), Some(thread)) => format!("{platform}:{thread}"),
+            _ => key.to_string(),
+        };
         let handle = ThreadHandle {
             tx,
             consumer,
             generation: 0,
             channel_id: "c".into(),
             adapter_kind: "discord".into(),
+            session_key,
         };
         d.per_thread.lock().unwrap().insert(key.to_string(), handle);
     }
@@ -1298,6 +1311,7 @@ mod tests {
             generation: 0,
             channel_id: "c".into(),
             adapter_kind: "discord".into(),
+            session_key: "discord:c".into(),
         }
     }
 
@@ -1368,6 +1382,7 @@ mod tests {
     /// One recorded `stream_prompt_blocks` invocation.
     #[derive(Clone)]
     struct RecordedDispatch {
+        session_key: String,
         block_count: usize,
         other_bot_present: bool,
         dispatch_channel: ChannelRef,
@@ -1428,7 +1443,7 @@ mod tests {
         async fn stream_prompt_blocks(
             &self,
             _adapter: &Arc<dyn ChatAdapter>,
-            _session_key: &str,
+            session_key: &str,
             content_blocks: Vec<ContentBlock>,
             thread_channel: &ChannelRef,
             _reactions: Arc<StatusReactionController>,
@@ -1436,6 +1451,7 @@ mod tests {
             _recipient: Option<(String, String)>,
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
+                session_key: session_key.to_string(),
                 block_count: content_blocks.len(),
                 other_bot_present,
                 dispatch_channel: thread_channel.clone(),
@@ -1710,6 +1726,7 @@ mod tests {
                 generation: 999,
                 channel_id: "T".into(),
                 adapter_kind: "mock".into(),
+                session_key: "mock:T".into(),
             };
             d.per_thread.lock().unwrap().insert(key.clone(), handle);
             abort
@@ -1731,5 +1748,134 @@ mod tests {
         assert_eq!(calls[0].block_count, 2);
 
         parked.abort();
+    }
+
+    #[tokio::test]
+    async fn telegram_same_thread_id_across_two_groups_dispatches_to_distinct_session_keys() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let d = Dispatcher::with_idle_timeout(
+            target,
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+
+        let group_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let group_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+
+        let key_a = d.key("telegram", group_a.conversation_id().as_ref(), "user1");
+        let key_b = d.key("telegram", group_b.conversation_id().as_ref(), "user2");
+        assert_ne!(key_a, key_b);
+
+        d.submit(key_a, group_a, adapter.clone(), make_msg("hi a", 10))
+            .await
+            .unwrap();
+        d.submit(key_b, group_b, adapter, make_msg("hi b", 10))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2);
+        let keys: std::collections::HashSet<&str> =
+            calls.iter().map(|c| c.session_key.as_str()).collect();
+        assert_eq!(
+            keys,
+            std::collections::HashSet::from([
+                "telegram:-1001111111111:42",
+                "telegram:-1002222222222:42",
+            ])
+        );
+        d.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cancel_buffered_thread_isolates_telegram_groups_and_non_thread_lane_keys() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let d = Dispatcher::with_idle_timeout(
+            target,
+            10,
+            24_000,
+            BatchGrouping::Lane,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        );
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+
+        // Insert parked handles directly using submit()-equivalent session_key values
+        // so we can deterministically inspect per_thread without racing consumer_loop.
+        let insert_with_session = |key: &str, session_key: &str| {
+            let (tx, _rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
+            let consumer = tokio::spawn(std::future::pending::<()>());
+            let abort = consumer.abort_handle();
+            d.per_thread.lock().unwrap().insert(
+                key.to_string(),
+                ThreadHandle {
+                    tx,
+                    consumer,
+                    generation: 0,
+                    channel_id: "-1001111111111".into(),
+                    adapter_kind: "telegram".into(),
+                    session_key: session_key.to_string(),
+                },
+            );
+            abort
+        };
+
+        let a1 = insert_with_session(
+            "telegram:-1001111111111:42:user1",
+            "telegram:-1001111111111:42",
+        );
+        let a2 = insert_with_session(
+            "telegram:-1001111111111:42:user2",
+            "telegram:-1001111111111:42",
+        );
+        let b1 = insert_with_session(
+            "telegram:-1002222222222:42:user1",
+            "telegram:-1002222222222:42",
+        );
+        let non_thread = insert_with_session(
+            "telegram:-1001111111111:42",
+            "telegram:-1001111111111",
+        );
+
+        // Cancelling non-thread chat -1001111111111 must NOT match topic 42 in that chat.
+        d.cancel_buffered_thread("telegram", "-1001111111111");
+        {
+            let map = d.per_thread.lock().unwrap();
+            assert!(!map.contains_key("telegram:-1001111111111:42"));
+            assert!(map.contains_key("telegram:-1001111111111:42:user1"));
+            assert!(map.contains_key("telegram:-1001111111111:42:user2"));
+            assert!(map.contains_key("telegram:-1002222222222:42:user1"));
+        }
+
+        // Cancelling topic 42 in group A must NOT touch group B's topic 42.
+        d.cancel_buffered_thread("telegram", "-1001111111111:42");
+        {
+            let map = d.per_thread.lock().unwrap();
+            assert!(!map.contains_key("telegram:-1001111111111:42:user1"));
+            assert!(!map.contains_key("telegram:-1001111111111:42:user2"));
+            assert!(map.contains_key("telegram:-1002222222222:42:user1"));
+        }
+
+        drop(adapter);
+        for abort in [a1, a2, b1, non_thread] {
+            abort.abort();
+        }
     }
 }

@@ -205,6 +205,10 @@ pub async fn webhook(
 
     let mut event = GatewayEvent::new(
         "telegram",
+        // Keep `id` = raw chat_id and `thread_id` = raw message_thread_id so outbound Bot API
+        // calls (`sendMessage`, `sendRichMessage`, `createForumTopic`) can address them directly.
+        // Core's `session_pool_key` combines both into `telegram:<chat_id>:<thread_id>` for
+        // threaded conversations (#1639).
         ChannelInfo {
             id: msg.chat.id.to_string(),
             channel_type: msg.chat.chat_type.clone(),
@@ -1001,5 +1005,43 @@ mod tests {
         assert!(!is_complex_markdown("*bold* and _italic_"));
         assert!(!is_complex_markdown("#hashtag no space"));
         assert!(!is_complex_markdown("| just | pipes |"));
+    }
+
+    #[tokio::test]
+    async fn webhook_preserves_chat_id_and_thread_id_separately_on_gateway_event() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let state = Arc::new(crate::AppState::test_default(tx));
+
+        let topic_update: TelegramUpdate = serde_json::from_value(serde_json::json!({
+            "message": {
+                "message_id": 101,
+                "message_thread_id": 42,
+                "chat": { "id": -1001111111111_i64, "type": "supergroup", "is_forum": true },
+                "from": { "id": 987654321, "first_name": "Alice", "is_bot": false },
+                "text": "hello topic"
+            }
+        }))
+        .unwrap();
+        let status = webhook(State(state.clone()), axum::http::HeaderMap::new(), Json(topic_update)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let emitted: GatewayEvent = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(emitted.platform, "telegram");
+        assert_eq!(emitted.channel.id, "-1001111111111");
+        assert_eq!(emitted.channel.thread_id.as_deref(), Some("42"));
+
+        let dm_update: TelegramUpdate = serde_json::from_value(serde_json::json!({
+            "message": {
+                "message_id": 102,
+                "chat": { "id": 5123456789_i64, "type": "private" },
+                "from": { "id": 5123456789_i64, "first_name": "Bob", "is_bot": false },
+                "text": "hello dm"
+            }
+        }))
+        .unwrap();
+        let status = webhook(State(state), axum::http::HeaderMap::new(), Json(dm_update)).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let emitted_dm: GatewayEvent = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(emitted_dm.channel.id, "5123456789");
+        assert_eq!(emitted_dm.channel.thread_id, None);
     }
 }

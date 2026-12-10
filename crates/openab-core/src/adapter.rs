@@ -279,6 +279,48 @@ impl std::hash::Hash for ChannelRef {
     }
 }
 
+/// Return the platform-local conversation identifier (the suffix after `<platform>:`)
+/// used for session pool keys and dispatcher routing keys.
+///
+/// For Telegram threads (`thread_id = Some(tid)`), Telegram's `message_thread_id` is
+/// only unique within a single chat, so `channel_id` (`chat_id`) is included as
+/// `<chat_id>:<message_thread_id>`. Non-thread Telegram messages and all other
+/// platforms keep `<thread_id>` when present, otherwise `<channel_id>`.
+pub fn conversation_id<'a>(
+    platform: &str,
+    channel_id: &'a str,
+    thread_id: Option<&'a str>,
+) -> std::borrow::Cow<'a, str> {
+    match (platform, thread_id) {
+        ("telegram", Some(tid)) => std::borrow::Cow::Owned(format!("{channel_id}:{tid}")),
+        (_, Some(tid)) => std::borrow::Cow::Borrowed(tid),
+        (_, None) => std::borrow::Cow::Borrowed(channel_id),
+    }
+}
+
+/// Build the canonical session pool key (`<platform>:<conversation_id>`) for a
+/// channel or thread.
+///
+/// Every pool-key construction site (`AdapterRouter::handle_message`,
+/// `Dispatcher::session_key`, and gateway slash-command handlers) uses this helper
+/// so key formats stay consistent across paths.
+pub fn session_pool_key(platform: &str, channel_id: &str, thread_id: Option<&str>) -> String {
+    let conv = conversation_id(platform, channel_id, thread_id);
+    format!("{platform}:{conv}")
+}
+
+impl ChannelRef {
+    /// Return the platform-local conversation identifier for this channel or thread.
+    pub fn conversation_id(&self) -> std::borrow::Cow<'_, str> {
+        conversation_id(&self.platform, &self.channel_id, self.thread_id.as_deref())
+    }
+
+    /// Return the canonical session pool key (`<platform>:<conversation_id>`).
+    pub fn pool_key(&self) -> String {
+        session_pool_key(&self.platform, &self.channel_id, self.thread_id.as_deref())
+    }
+}
+
 /// Identifies a message across platforms.
 #[derive(Clone, Debug)]
 pub struct MessageRef {
@@ -627,14 +669,7 @@ impl AdapterRouter {
         let content_blocks =
             Self::pack_arrival_event(&ctx.sender_json, &ctx.prompt, ctx.extra_blocks);
 
-        let thread_key = format!(
-            "{}:{}",
-            adapter.platform(),
-            ctx.thread_channel
-                .thread_id
-                .as_deref()
-                .unwrap_or(&ctx.thread_channel.channel_id)
-        );
+        let thread_key = ctx.thread_channel.pool_key();
 
         if let Err(e) = self.pool.get_or_create(&thread_key, None).await {
             let msg = format_user_error(&e.to_string());
@@ -2909,5 +2944,59 @@ mod cosmetic_edit_tests {
         adapter.release.notify_one();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(adapter.edits().is_empty());
+    }
+
+    #[test]
+    fn telegram_thread_pool_keys_include_chat_id_and_stay_distinct_across_groups() {
+        let group_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let group_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(group_a.pool_key(), "telegram:-1001111111111:42");
+        assert_eq!(group_b.pool_key(), "telegram:-1002222222222:42");
+        assert_ne!(group_a.pool_key(), group_b.pool_key());
+
+        // Non-thread Telegram group and DM keep telegram:<chat_id>.
+        let non_thread_group = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let dm = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "5123456789".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        assert_eq!(non_thread_group.pool_key(), "telegram:-1001111111111");
+        assert_eq!(dm.pool_key(), "telegram:5123456789");
+
+        // Other platforms keep <platform>:<thread_id> or <platform>:<channel_id>.
+        assert_eq!(
+            session_pool_key("slack", "C123", Some("1700000000.123456")),
+            "slack:1700000000.123456"
+        );
+        assert_eq!(
+            session_pool_key("feishu", "oc_1", Some("om_root")),
+            "feishu:om_root"
+        );
+        assert_eq!(
+            session_pool_key("googlechat", "spaces/S1", Some("spaces/S1/threads/T1")),
+            "googlechat:spaces/S1/threads/T1"
+        );
+        assert_eq!(session_pool_key("discord", "999", None), "discord:999");
     }
 }

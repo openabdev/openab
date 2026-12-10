@@ -1,5 +1,6 @@
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
+use crate::dispatch::Dispatcher;
 use anyhow::Result;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
@@ -535,6 +536,46 @@ async fn handle_config_command(
             "Unknown action \"{action}\". Usage: /{label} list | /{label} set <name>"
         )),
     }
+}
+
+/// Intercept gateway slash commands (`/reset`, `/cancel`, `/model`, `/mode`, etc.)
+/// using the canonical conversation/pool key so WS and unified paths behave identically.
+async fn try_handle_slash_command(
+    trimmed: &str,
+    event: &GatewayEvent,
+    router: &AdapterRouter,
+    dispatcher: &Dispatcher,
+) -> Option<String> {
+    let conv_id = crate::adapter::conversation_id(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    let thread_key = crate::adapter::session_pool_key(
+        &event.platform,
+        &event.channel.id,
+        event.channel.thread_id.as_deref(),
+    );
+    if trimmed == "/reset" {
+        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), conv_id.as_ref());
+        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
+            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
+            (Ok(()), n) => format!(
+                "🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"
+            ),
+            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
+            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
+        };
+        return Some(msg);
+    }
+    if trimmed == "/cancel" {
+        let msg = match router.pool().cancel_session(&thread_key).await {
+            Ok(()) => "🛑 Cancel signal sent.".to_string(),
+            Err(e) => format!("⚠️ {e}"),
+        };
+        return Some(msg);
+    }
+    handle_config_command(trimmed, router, &thread_key).await
 }
 
 #[async_trait]
@@ -1162,34 +1203,16 @@ pub async fn run_gateway_adapter(
                                     // Use fire-and-forget send — slash command responses don't
                                     // need message_id for streaming edits.
                                     let trimmed = prompt.trim();
-                                    if trimmed == "/reset" {
-                                        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-                                        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-                                        let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-                                        let msg = match (router.pool().reset_session(&thread_key).await, dropped) {
-                                            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-                                            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-                                            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-                                            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
-                                    if trimmed == "/cancel" {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        let msg = match router.pool().cancel_session(&thread_key).await {
-                                            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-                                            Err(e) => format!("⚠️ {e}"),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                        continue;
-                                    }
+                                    if let Some(msg) = try_handle_slash_command(
+                                        trimmed,
+                                        &event,
+                                        &router,
+                                        &dispatcher,
+                                    )
+                                    .await
                                     {
-                                        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-                                        if let Some(msg) = handle_config_command(trimmed, &router, &thread_key).await {
-                                            let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
-                                            continue;
-                                        }
+                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
+                                        continue;
                                     }
 
                                     tasks.spawn(async move {
@@ -1209,13 +1232,10 @@ pub async fn run_gateway_adapter(
                                             channel.clone()
                                         };
 
-                                        let thread_id = thread_channel
-                                            .thread_id
-                                            .as_deref()
-                                            .unwrap_or(&thread_channel.channel_id);
+                                        let conv_id = thread_channel.conversation_id();
                                         let thread_key = dispatcher.key(
                                             &thread_channel.platform,
-                                            thread_id,
+                                            conv_id.as_ref(),
                                             &sender_id,
                                         );
                                         let estimated_tokens =
@@ -1608,34 +1628,16 @@ pub async fn process_gateway_event(
     // Slash command interception
     let prompt = event.content.text.clone();
     let trimmed = prompt.trim();
-    if trimmed == "/reset" {
-        let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
-        let thread_key = format!("{}:{}", event.platform, thread_id_str);
-        let dropped = ctx.dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-        let msg = match (ctx.router.pool().reset_session(&thread_key).await, dropped) {
-            (Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-            (Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-            (Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-            (Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
-    if trimmed == "/cancel" {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        let msg = match ctx.router.pool().cancel_session(&thread_key).await {
-            Ok(()) => "🛑 Cancel signal sent.".to_string(),
-            Err(e) => format!("⚠️ {e}"),
-        };
-        let _ = ctx.adapter.send_message(&channel, &msg).await;
-        return Ok(false);
-    }
+    if let Some(msg) = try_handle_slash_command(
+        trimmed,
+        &event,
+        &ctx.router,
+        &ctx.dispatcher,
+    )
+    .await
     {
-        let thread_key = format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id));
-        if let Some(msg) = handle_config_command(trimmed, &ctx.router, &thread_key).await {
-            let _ = ctx.adapter.send_message(&channel, &msg).await;
-            return Ok(false);
-        }
+        let _ = ctx.adapter.send_message(&channel, &msg).await;
+        return Ok(false);
     }
 
     // Submit to dispatcher
@@ -1660,13 +1662,10 @@ pub async fn process_gateway_event(
             channel.clone()
         };
 
-        let thread_id = thread_channel
-            .thread_id
-            .as_deref()
-            .unwrap_or(&thread_channel.channel_id);
+        let conv_id = thread_channel.conversation_id();
         let thread_key = dispatcher.key(
             &thread_channel.platform,
-            thread_id,
+            conv_id.as_ref(),
             &sender_id,
         );
         let estimated_tokens =
@@ -1943,6 +1942,145 @@ mod tests {
         filter.bot_username = Some("mybot");
         let event = make_event(false, "u1", "ch1", "group", Some("thread1"), vec![]);
         assert!(!should_skip_event(&event, &filter));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn telegram_same_thread_id_across_groups_creates_distinct_sessions_and_isolates_cancel() {
+        use crate::acp::connection::mock_agent;
+        use crate::acp::SessionPool;
+        use crate::config::{AgentConfig, ReactionsConfig};
+        use crate::dispatch::{BatchGrouping, Dispatcher, DEFAULT_CONSUMER_IDLE_TIMEOUT};
+        use crate::markdown::TableMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel_log = dir.path().join("cancels.log");
+        let spawn_log = dir.path().join("spawns.log");
+        let script = format!(
+            "printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}'\n\
+             while IFS= read -r l; do\n\
+             case \"$l\" in\n\
+             *'\"method\":\"initialize\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"agentInfo\":{{\"name\":\"mock\"}}}}}}';;\n\
+             *'\"method\":\"session/new\"'*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"s-mock\"}}}}';;\n\
+             *'\"method\":\"session/cancel\"'*) printf '%s\\n' \"$OPENAB_THREAD_KEY\" >> '{}';;\n\
+             esac\n\
+             done",
+            spawn_log.display(),
+            cancel_log.display(),
+        );
+        let agent = AgentConfig {
+            command: "sh".into(),
+            args: mock_agent::args(script),
+            working_dir: "/tmp".into(),
+            env: HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: None,
+        };
+        let pool = Arc::new(SessionPool::new_in(
+            agent,
+            4,
+            60,
+            HashMap::new(),
+            dir.path().join("state"),
+        ));
+        let router = Arc::new(AdapterRouter::new(
+            pool.clone(),
+            ReactionsConfig::default(),
+            TableMode::Off,
+            60,
+            10,
+            HashMap::new(),
+            dir.path().to_path_buf(),
+        ));
+        let dispatcher = Arc::new(Dispatcher::with_idle_timeout(
+            router.clone(),
+            10,
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        ));
+
+        let ch_a = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1001111111111".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let ch_b = ChannelRef {
+            platform: "telegram".into(),
+            channel_id: "-1002222222222".into(),
+            thread_id: Some("42".into()),
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let key_a = ch_a.pool_key();
+        let key_b = ch_b.pool_key();
+        assert_eq!(key_a, "telegram:-1001111111111:42");
+        assert_eq!(key_b, "telegram:-1002222222222:42");
+        assert_ne!(key_a, key_b);
+
+        // Two distinct sessions are created for the same message_thread_id in two groups.
+        assert!(pool.get_or_create(&key_a, None).await.unwrap());
+        assert!(pool.get_or_create(&key_b, None).await.unwrap());
+        assert!(pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        let spawned = std::fs::read_to_string(&spawn_log).unwrap();
+        let spawned_lines: Vec<&str> = spawned.lines().collect();
+        assert_eq!(
+            spawned_lines,
+            vec![
+                "telegram:-1001111111111:42",
+                "telegram:-1002222222222:42",
+            ]
+        );
+
+        // /cancel in group A cancels ONLY group A's session, leaving group B untouched.
+        let mut cancel_a: GatewayEvent = serde_json::from_value(serde_json::json!({
+            "schema": "openab.gateway.event.v1",
+            "event_id": "evt_cancel_a",
+            "timestamp": "",
+            "platform": "telegram",
+            "channel": { "id": "-1001111111111", "type": "supergroup", "thread_id": "42" },
+            "sender": { "id": "u1", "name": "user1", "display_name": "User 1", "is_bot": false },
+            "content": { "type": "text", "text": "/cancel" },
+            "mentions": [],
+            "message_id": "msg_cancel_a"
+        }))
+        .unwrap();
+        let reply = try_handle_slash_command("/cancel", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/cancel must be intercepted");
+        assert_eq!(reply, "🛑 Cancel signal sent.");
+
+        // Poll briefly for the mock shell process to flush its cancel log line.
+        for _ in 0..40 {
+            if std::fs::read_to_string(&cancel_log)
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let cancelled = std::fs::read_to_string(&cancel_log).unwrap_or_default();
+        assert_eq!(
+            cancelled.lines().collect::<Vec<_>>(),
+            vec!["telegram:-1001111111111:42"]
+        );
+
+        // /reset in group A drops only group A's session; group B remains active.
+        cancel_a.content.text = "/reset".into();
+        let reset_reply = try_handle_slash_command("/reset", &cancel_a, &router, &dispatcher)
+            .await
+            .expect("/reset must be intercepted");
+        assert!(reset_reply.contains("Session reset"), "{reset_reply}");
+        assert!(!pool.has_active_session(&key_a).await);
+        assert!(pool.has_active_session(&key_b).await);
+
+        pool.shutdown().await;
     }
 }
 
