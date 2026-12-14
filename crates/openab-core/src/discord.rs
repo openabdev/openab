@@ -485,6 +485,17 @@ impl EventHandler for Handler {
                     .iter()
                     .any(|r| self.allowed_role_ids.contains(&r.get())));
 
+        // Another bot was @mentioned in this message (#1653). Used to stay
+        // silent on the transition turn that first pulls a second bot into a
+        // 1:1 thread, and to disable streaming when both bots are mentioned.
+        // Deliberately not persisted: the thread flips to multibot via the
+        // early author check when the other bot actually posts, so mentioning
+        // a non-responding bot does not permanently change thread behaviour.
+        let other_bot_mentioned = mentions_other_bot(
+            msg.mentions.iter().map(|u| (u.bot, u.id.get())),
+            bot_id.get(),
+        );
+
         // Early-gating optimization for bot messages to avoid unnecessary
         // async/HTTP thread detection calls when ambient mode is inactive and
         // the bot would gate it out anyway. (#1197 regression safety)
@@ -802,6 +813,10 @@ impl EventHandler for Handler {
                     if !in_thread {
                         return;
                     }
+                    if other_bot_mentioned {
+                        tracing::debug!(channel_id = %msg.channel_id, "another bot @mentioned, requiring @mention");
+                        return;
+                    }
                     let (involved, other_bot) = if bot_owns_thread {
                         // Still need to check for other bots
                         let (_, other) = self
@@ -1064,10 +1079,12 @@ impl EventHandler for Handler {
         let trigger_msg = discord_msg_ref(&msg);
 
         // Per-thread streaming: check if another bot is present in this thread
-        let other_bot_present_flag = {
-            let cache = self.multibot_threads.lock().await;
-            cache.contains_key(&msg.channel_id.to_string())
-        } || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
+        let other_bot_present_flag = other_bot_mentioned
+            || {
+                let cache = self.multibot_threads.lock().await;
+                cache.contains_key(&msg.channel_id.to_string())
+            }
+            || self.multibot_cache.is_multibot(&msg.channel_id.to_string());
 
         // Backfill thread_id: when OAB just created a new thread, the sender
         // was built before the thread existed. Patch it so the agent sees
@@ -3159,6 +3176,17 @@ fn should_skip_thread_creation(in_thread: bool, is_dm: bool) -> bool {
     in_thread || is_dm
 }
 
+/// Returns `true` if the message @mentions any bot other than this one.
+///
+/// Accepts `(is_bot, user_id)` pairs so the logic can be unit-tested without
+/// constructing `serenity::model::user::User` values (same test boundary as
+/// `turn_limit_warning_present`).
+fn mentions_other_bot(mentions: impl IntoIterator<Item = (bool, u64)>, bot_id: u64) -> bool {
+    mentions
+        .into_iter()
+        .any(|(is_bot, id)| is_bot && id != bot_id)
+}
+
 /// Pure decision function: should this message be processed or ignored?
 /// Returns `true` if the message should be processed (bot responds).
 /// Extracted from the EventHandler::message gating logic for testability.
@@ -3169,6 +3197,7 @@ fn should_process_user_message(
     in_thread: bool,
     involved: bool,
     other_bot_present: bool,
+    mentions_other_bot: bool,
 ) -> bool {
     if is_mentioned {
         return true;
@@ -3180,7 +3209,7 @@ fn should_process_user_message(
             if !in_thread || !involved {
                 return false;
             }
-            !other_bot_present
+            !other_bot_present && !mentions_other_bot
         }
     }
 }
@@ -3870,6 +3899,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3885,6 +3915,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← another bot posted
+            false, // mentions_other_bot
         ));
     }
 
@@ -3899,6 +3930,7 @@ mod tests {
             true, // in_thread
             true, // involved
             true, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3913,6 +3945,7 @@ mod tests {
             false, // in_thread (main channel)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3927,6 +3960,7 @@ mod tests {
             true,  // in_thread
             false, // involved ← bot hasn't posted here
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
@@ -3941,6 +3975,7 @@ mod tests {
             true,  // in_thread
             true,  // involved
             true,  // other_bot_present ← ignored in involved mode
+            false, // mentions_other_bot
         ));
     }
 
@@ -3955,6 +3990,67 @@ mod tests {
             true,  // in_thread
             true,  // involved
             false, // other_bot_present
+            false, // mentions_other_bot
+        ));
+    }
+
+    // --- mentions_other_bot / transition-turn tests (#1653) ---
+    // The bug: in multibot-mentions mode, the first @mention of a second bot
+    // into a 1:1 thread woke both bots, because the thread only flips to
+    // multibot after the second bot posts.
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot() {
+        assert!(mentions_other_bot([(true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_self_mention() {
+        assert!(!mentions_other_bot([(true, 111)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_ignores_human_mention() {
+        assert!(!mentions_other_bot([(false, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_detects_other_bot_alongside_self() {
+        assert!(mentions_other_bot([(true, 111), (true, 222)], 111));
+    }
+
+    #[test]
+    fn mentions_other_bot_empty_mentions() {
+        assert!(!mentions_other_bot([], 111));
+    }
+
+    /// GIVEN: multibot-mentions mode, single-bot thread, bot is involved,
+    ///        human @mentions another bot (transition turn, #1653)
+    /// WHEN:  this bot is not @mentioned
+    /// THEN:  bot does NOT respond (explicit routing to the other bot)
+    #[test]
+    fn multibot_mentions_transition_turn_other_bot_mentioned() {
+        assert!(!should_process_user_message(
+            AllowUsers::MultibotMentions,
+            false, // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present (other bot has not posted yet)
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: multibot-mentions mode, human @mentions both bots
+    /// THEN:  bot responds (explicit @mention always works)
+    #[test]
+    fn multibot_mentions_both_bots_mentioned() {
+        assert!(should_process_user_message(
+            AllowUsers::MultibotMentions,
+            true,  // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
         ));
     }
 
@@ -4482,6 +4578,7 @@ mod tests {
             false, // in_thread (DMs are not threads)
             false, // involved
             false, // other_bot_present
+            false, // mentions_other_bot
         ));
     }
 
