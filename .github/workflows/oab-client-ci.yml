@@ -1,0 +1,45 @@
+name: CI oab-client
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "crates/oab-client/**"
+      - ".github/workflows/oab-client-ci.yml"
+  pull_request:
+    paths:
+      - "crates/oab-client/**"
+      - ".github/workflows/oab-client-ci.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/oab-client
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2 (2026-03-12)
+        with:
+          workspaces: crates/oab-client
+      - name: cargo fmt
+        run: cargo fmt --check
+      - name: cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --locked
+      - name: cargo build & version check
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          expected_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          actual=$(./target/release/oab-client --version)
+          echo "Expected: oab-client ${expected_ver}, Actual: ${actual}"
+          [ "${actual}" = "oab-client ${expected_ver}" ]

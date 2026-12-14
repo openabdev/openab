@@ -10,20 +10,17 @@ COPY crates/openab-core/Cargo.toml crates/openab-core/Cargo.toml
 COPY crates/openab-gateway/Cargo.toml crates/openab-gateway/Cargo.toml
 COPY crates/openab-mcp/Cargo.toml crates/openab-mcp/Cargo.toml
 COPY crates/openab-cp/Cargo.toml crates/openab-cp/Cargo.toml
-COPY crates/oab-client/Cargo.toml crates/oab-client/Cargo.toml
-RUN mkdir -p src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src crates/oab-client/src \
+RUN mkdir -p src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src \
     && echo 'fn main() {}' > src/main.rs \
     && echo '' > crates/openab-core/src/lib.rs \
     && echo '' > crates/openab-gateway/src/lib.rs \
     && echo '' > crates/openab-mcp/src/lib.rs \
     && echo '' > crates/openab-cp/src/lib.rs \
-    && echo '' > crates/oab-client/src/lib.rs \
-    && echo 'fn main() {}' > crates/oab-client/src/main.rs \
     && cargo build --release \
-    && rm -rf src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src crates/oab-client/src
+    && rm -rf src crates/openab-core/src crates/openab-gateway/src crates/openab-mcp/src crates/openab-cp/src
 COPY crates/ crates/
 COPY src/ src/
-RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs crates/openab-mcp/src/lib.rs crates/openab-cp/src/lib.rs crates/oab-client/src/lib.rs crates/oab-client/src/main.rs && cargo build --release
+RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs crates/openab-mcp/src/lib.rs crates/openab-cp/src/lib.rs && cargo build --release
 
 # --- Runtime stage ---
 # node:${NODE22_VERSION}-trixie-slim mirrors the base image used by every

@@ -1,0 +1,153 @@
+name: Release oab-client
+
+on:
+  push:
+    tags:
+      - "oab-client-v*"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify tag matches Cargo.toml version
+        id: check
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAG_VER="${TAG#oab-client-v}"
+          CARGO_VER=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/oab-client/Cargo.toml", "rb"))["package"]["version"])')
+          if [ "${TAG_VER}" != "${CARGO_VER}" ]; then
+            echo "::error::Tag version '${TAG_VER}' (from '${TAG}') does not match crates/oab-client/Cargo.toml version '${CARGO_VER}'"
+            exit 1
+          fi
+          echo "Verified tag '${TAG}' matches version '${CARGO_VER}'"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${CARGO_VER}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - platform: linux-arm64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - platform: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: crates/oab-client
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2 (2026-03-12)
+        with:
+          workspaces: crates/oab-client
+          key: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Test & build (${{ matrix.target }})
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo test --locked --target "${{ matrix.target }}"
+          cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Verify binary --version
+        run: |
+          set -euo pipefail
+          EXPECTED="oab-client ${{ needs.verify-tag.outputs.version }}"
+          ACTUAL=$(./target/${{ matrix.target }}/release/oab-client --version)
+          echo "Expected: ${EXPECTED}"
+          echo "Actual:   ${ACTUAL}"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "::error::Binary --version mismatch: expected '${EXPECTED}', got '${ACTUAL}'"
+            exit 1
+          fi
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          ARCHIVE="oab-client-${{ needs.verify-tag.outputs.version }}-${{ matrix.platform }}.tar.gz"
+          mkdir -p dist
+          cp "./target/${{ matrix.target }}/release/oab-client" dist/oab-client
+          tar -czf "${ARCHIVE}" -C dist oab-client
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oab-client-${{ matrix.platform }}
+          path: crates/oab-client/oab-client-${{ needs.verify-tag.outputs.version }}-${{ matrix.platform }}.tar.gz
+          retention-days: 7
+
+  release:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: oab-client-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and assert asset completeness
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          EXPECTED_FILES=(
+            "oab-client-${VERSION}-linux-amd64.tar.gz"
+            "oab-client-${VERSION}-linux-arm64.tar.gz"
+            "oab-client-${VERSION}-darwin-arm64.tar.gz"
+          )
+          for f in "${EXPECTED_FILES[@]}"; do
+            if [ ! -s "${f}" ]; then
+              echo "::error::Missing or empty release asset: ${f}"
+              exit 1
+            fi
+          done
+          sha256sum "${EXPECTED_FILES[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "oab-client v${VERSION}" \
+            --generate-notes \
+            oab-client-*.tar.gz SHA256SUMS
