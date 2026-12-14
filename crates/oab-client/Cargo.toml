@@ -1,3 +1,5 @@
+[workspace]
+
 [package]
 name = "oab-client"
 version = "0.1.0"

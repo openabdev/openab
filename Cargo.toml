@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/openab-core", "crates/openab-gateway", "crates/openab-mcp", "crates/openab-cp", "crates/oab-client"]
-exclude = ["openab-agent", "crates/platform-schema"]
+members = ["crates/openab-core", "crates/openab-gateway", "crates/openab-mcp", "crates/openab-cp"]
+exclude = ["openab-agent", "crates/platform-schema", "crates/oab-client"]
 
 [package]
 name = "openab"
