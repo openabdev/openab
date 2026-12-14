@@ -48,9 +48,6 @@ jobs:
           - platform: linux-arm64
             target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
-          - platform: darwin-arm64
-            target: aarch64-apple-darwin
-            runner: macos-15
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -68,7 +65,6 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Install musl tools
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
@@ -111,8 +107,113 @@ jobs:
           path: crates/oab-client/oab-client-${{ needs.verify-tag.outputs.version }}-${{ matrix.platform }}.tar.gz
           retention-days: 7
 
+  build-darwin:
+    needs: verify-tag
+    runs-on: [self-hosted, macOS, ARM64, ci-selfhosted]
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/oab-client
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2 (2026-03-12)
+        with:
+          workspaces: crates/oab-client
+          key: aarch64-apple-darwin
+
+      - name: Test & build (aarch64-apple-darwin)
+        run: |
+          set -euo pipefail
+          cargo test --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify binary --version
+        run: |
+          set -euo pipefail
+          EXPECTED="oab-client ${{ needs.verify-tag.outputs.version }}"
+          ACTUAL=$(./target/aarch64-apple-darwin/release/oab-client --version)
+          echo "Expected: ${EXPECTED}"
+          echo "Actual:   ${ACTUAL}"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "::error::Binary --version mismatch: expected '${EXPECTED}', got '${ACTUAL}'"
+            exit 1
+          fi
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          ARCHIVE="oab-client-${{ needs.verify-tag.outputs.version }}-darwin-arm64.tar.gz"
+          mkdir -p dist
+          cp "./target/aarch64-apple-darwin/release/oab-client" dist/oab-client
+          tar -czf "${ARCHIVE}" -C dist oab-client
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oab-client-darwin-arm64
+          path: crates/oab-client/oab-client-${{ needs.verify-tag.outputs.version }}-darwin-arm64.tar.gz
+          retention-days: 7
+
+  build-darwin-fallback:
+    needs: [verify-tag, build-darwin]
+    if: ${{ !cancelled() && needs.build-darwin.result == 'failure' }}
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: crates/oab-client
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2 (2026-03-12)
+        with:
+          workspaces: crates/oab-client
+          key: aarch64-apple-darwin
+
+      - name: Test & build (aarch64-apple-darwin)
+        run: |
+          set -euo pipefail
+          cargo test --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+
+      - name: Verify binary --version
+        run: |
+          set -euo pipefail
+          EXPECTED="oab-client ${{ needs.verify-tag.outputs.version }}"
+          ACTUAL=$(./target/aarch64-apple-darwin/release/oab-client --version)
+          echo "Expected: ${EXPECTED}"
+          echo "Actual:   ${ACTUAL}"
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "::error::Binary --version mismatch: expected '${EXPECTED}', got '${ACTUAL}'"
+            exit 1
+          fi
+
+      - name: Package tarball
+        run: |
+          set -euo pipefail
+          ARCHIVE="oab-client-${{ needs.verify-tag.outputs.version }}-darwin-arm64.tar.gz"
+          mkdir -p dist
+          cp "./target/aarch64-apple-darwin/release/oab-client" dist/oab-client
+          tar -czf "${ARCHIVE}" -C dist oab-client
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oab-client-darwin-arm64
+          path: crates/oab-client/oab-client-${{ needs.verify-tag.outputs.version }}-darwin-arm64.tar.gz
+          retention-days: 7
+
   release:
-    needs: [verify-tag, build]
+    needs: [verify-tag, build, build-darwin, build-darwin-fallback]
+    if: ${{ !cancelled() && needs.verify-tag.result == 'success' && needs.build.result == 'success' && (needs.build-darwin.result == 'success' || needs.build-darwin-fallback.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -153,8 +254,4 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          gh release create "${TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --title "oab-client v${VERSION}" \
-            --generate-notes \
-            oab-client-*.tar.gz SHA256SUMS
+          gh release create "${TAG}"             --repo "${GITHUB_REPOSITORY}"             --title "oab-client v${VERSION}"             --generate-notes             oab-client-*.tar.gz SHA256SUMS
