@@ -5,6 +5,9 @@ on:
     tags:
       - "oab-client-v*"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,6 +19,8 @@ jobs:
       version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Verify tag matches Cargo.toml version
         id: check
         run: |
@@ -52,6 +57,8 @@ jobs:
         working-directory: crates/oab-client
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)
         with:
           targets: ${{ matrix.target }}
