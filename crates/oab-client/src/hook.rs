@@ -44,21 +44,33 @@ pub fn evaluate_hook_at(
         .as_ref()
         .is_some_and(|inf| current_ms.saturating_sub(inf.started_at_ms) < grace_ms);
 
-    if let (Some(first), Some(last)) = (unread.first(), unread.last()) {
-        // Suppress duplicate delivery while main session is still processing this batch.
-        if within_grace {
+    if !unread.is_empty() {
+        // While within the in-flight grace window, suppress duplicate delivery
+        // of the in-flight range (<= inf.to_offset) and only surface newer events
+        // starting at inf.to_offset + 1.
+        let surface: Vec<_> = if within_grace {
             if let Some(inf) = &in_flight {
-                if last.offset <= inf.to_offset {
-                    return Ok(HookDecision::Silent {
-                        reason: "in_flight_grace".to_string(),
-                    });
-                }
+                unread
+                    .iter()
+                    .filter(|ev| ev.offset > inf.to_offset)
+                    .collect()
+            } else {
+                unread.iter().collect()
             }
+        } else {
+            unread.iter().collect()
+        };
+
+        if let (Some(first), Some(last)) = (surface.first(), surface.last()) {
+            return Ok(HookDecision::WakeDelivery {
+                count: surface.len(),
+                from_offset: first.offset,
+                to_offset: last.offset,
+            });
         }
-        return Ok(HookDecision::WakeDelivery {
-            count: unread.len(),
-            from_offset: first.offset,
-            to_offset: last.offset,
+
+        return Ok(HookDecision::Silent {
+            reason: "in_flight_grace".to_string(),
         });
     }
 
@@ -89,6 +101,7 @@ mod tests {
             author: DiscordUser {
                 id: "u1".to_string(),
                 username: None,
+                bot: false,
             },
             content: "hi".to_string(),
             timestamp: "2026-12-14T00:00:00Z".to_string(),
@@ -147,6 +160,39 @@ mod tests {
             dec,
             HookDecision::WakeRearm {
                 reason: "waiter_gone_empty_inbox".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn hook_check_within_grace_surfaces_only_new_offsets_after_in_flight() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = InboxWriter::open(dir.path()).unwrap();
+        writer.append_message(&msg("m1")).unwrap();
+        writer.append_message(&msg("m2")).unwrap();
+        set_in_flight(dir.path(), 1, 2, 10_000).unwrap();
+
+        // Append offset 3 while offsets 1..2 are in-flight within grace
+        writer.append_message(&msg("m3")).unwrap();
+
+        let dec = evaluate_hook_at(dir.path(), 120, 40_000).unwrap();
+        assert_eq!(
+            dec,
+            HookDecision::WakeDelivery {
+                count: 1,
+                from_offset: 3,
+                to_offset: 3,
+            }
+        );
+
+        // After grace expires, full un-acked range 1..3 is surfaced
+        let dec_after = evaluate_hook_at(dir.path(), 120, 140_000).unwrap();
+        assert_eq!(
+            dec_after,
+            HookDecision::WakeDelivery {
+                count: 3,
+                from_offset: 1,
+                to_offset: 3,
             }
         );
     }

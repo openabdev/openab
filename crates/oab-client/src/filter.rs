@@ -1,3 +1,4 @@
+use anyhow::{bail, Result};
 use serde::Deserialize;
 
 #[derive(Debug, Clone)]
@@ -7,6 +8,9 @@ pub struct MentionFilter {
     pub channel_id: Option<String>,
     pub role_id: Option<String>,
     pub allow_dm: bool,
+    pub allow_all_scopes: bool,
+    pub allowed_authors: Vec<String>,
+    pub trusted_bots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -14,6 +18,8 @@ pub struct DiscordUser {
     pub id: String,
     #[serde(default)]
     pub username: Option<String>,
+    #[serde(default)]
+    pub bot: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -34,9 +40,37 @@ pub struct DiscordMessage {
 }
 
 impl MentionFilter {
+    /// Fail-closed startup validation: require explicit `--guild-id` and
+    /// `--channel-id` unless `--allow-all-scopes` is explicitly set.
+    pub fn validate(&self) -> Result<()> {
+        if !self.allow_all_scopes && (self.guild_id.is_none() || self.channel_id.is_none()) {
+            bail!(
+                "fail-closed: --guild-id and --channel-id are required unless --allow-all-scopes is explicitly set"
+            );
+        }
+        Ok(())
+    }
+
     pub fn matches(&self, msg: &DiscordMessage) -> bool {
+        // Defense-in-depth: fail closed if scope is unconfigured without allow_all_scopes.
+        if !self.allow_all_scopes && (self.guild_id.is_none() || self.channel_id.is_none()) {
+            return false;
+        }
+
         // Never trigger on messages sent by the bot itself.
         if msg.author.id == self.bot_id {
+            return false;
+        }
+
+        // Bot-author trust gate: untrusted bots are always rejected.
+        if msg.author.bot {
+            if !self.trusted_bots.iter().any(|id| id == &msg.author.id) {
+                return false;
+            }
+        } else if !self.allowed_authors.is_empty()
+            && !self.allowed_authors.iter().any(|id| id == &msg.author.id)
+        {
+            // Non-allowlisted human rejected when sender allowlist is configured.
             return false;
         }
 
@@ -57,9 +91,9 @@ impl MentionFilter {
                     }
                 }
 
-                let bot_mentioned = msg.mentions.iter().any(|u| u.id == self.bot_id)
-                    || msg.content.contains(&format!("<@{}>", self.bot_id))
-                    || msg.content.contains(&format!("<@!{}>", self.bot_id));
+                // Match ONLY structured Discord `mentions` / `mention_roles`.
+                // Never match raw text substrings (e.g., `<@bot>` in code blocks).
+                let bot_mentioned = msg.mentions.iter().any(|u| u.id == self.bot_id);
 
                 let role_mentioned = self
                     .role_id
@@ -83,6 +117,9 @@ mod tests {
             channel_id: Some("chan-1".to_string()),
             role_id: Some("role-9".to_string()),
             allow_dm: false,
+            allow_all_scopes: false,
+            allowed_authors: vec![],
+            trusted_bots: vec![],
         }
     }
 
@@ -94,12 +131,14 @@ mod tests {
             author: DiscordUser {
                 id: "user-42".to_string(),
                 username: Some("alice".to_string()),
+                bot: false,
             },
             content: "hello <@bot-123>".to_string(),
             timestamp: "2026-12-14T00:00:00Z".to_string(),
             mentions: vec![DiscordUser {
                 id: "bot-123".to_string(),
                 username: Some("muse".to_string()),
+                bot: true,
             }],
             mention_roles: vec![],
         }
@@ -166,5 +205,51 @@ mod tests {
         assert!(!filter.matches(&msg));
         filter.allow_dm = true;
         assert!(filter.matches(&msg));
+    }
+
+    #[test]
+    fn fail_closed_when_scope_unconfigured_unless_allow_all() {
+        let mut filter = sample_filter();
+        filter.guild_id = None;
+        assert!(filter.validate().is_err());
+        assert!(!filter.matches(&sample_msg()));
+
+        filter.allow_all_scopes = true;
+        assert!(filter.validate().is_ok());
+        assert!(filter.matches(&sample_msg()));
+    }
+
+    #[test]
+    fn untrusted_bot_rejected_and_trusted_bot_accepted() {
+        let mut filter = sample_filter();
+        let mut msg = sample_msg();
+        msg.author.id = "other-bot".to_string();
+        msg.author.bot = true;
+
+        assert!(!filter.matches(&msg));
+
+        filter.trusted_bots = vec!["other-bot".to_string()];
+        assert!(filter.matches(&msg));
+    }
+
+    #[test]
+    fn non_allowlisted_human_rejected() {
+        let mut filter = sample_filter();
+        filter.allowed_authors = vec!["user-42".to_string()];
+
+        let mut msg = sample_msg();
+        assert!(filter.matches(&msg));
+
+        msg.author.id = "user-99".to_string();
+        assert!(!filter.matches(&msg));
+    }
+
+    #[test]
+    fn code_block_literal_without_structured_mention_is_rejected() {
+        let filter = sample_filter();
+        let mut msg = sample_msg();
+        msg.content = "```<@bot-123>```".to_string();
+        msg.mentions.clear();
+        assert!(!filter.matches(&msg));
     }
 }

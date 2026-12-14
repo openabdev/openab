@@ -1,8 +1,8 @@
 use crate::filter::{DiscordMessage, MentionFilter};
-use crate::inbox::InboxWriter;
+use crate::inbox::{AppendOutcome, InboxWriter};
 use crate::token::SecretToken;
 use crate::uds::send_notify;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::Deserialize;
@@ -54,10 +54,19 @@ pub struct GatewayState {
     pub awaiting_heartbeat_ack: bool,
     pub backoff_ms: u64,
     pub config: BackoffConfig,
+    pub allow_insecure_ws: bool,
 }
 
 impl GatewayState {
     pub fn new(base_url: String, config: BackoffConfig) -> Self {
+        Self::new_with_policy(base_url, config, false)
+    }
+
+    pub fn new_with_policy(
+        base_url: String,
+        config: BackoffConfig,
+        allow_insecure_ws: bool,
+    ) -> Self {
         let backoff_ms = config.min_backoff_ms;
         Self {
             base_url,
@@ -67,6 +76,7 @@ impl GatewayState {
             awaiting_heartbeat_ack: false,
             backoff_ms,
             config,
+            allow_insecure_ws,
         }
     }
 
@@ -86,7 +96,20 @@ impl GatewayState {
 
     pub fn on_ready(&mut self, session_id: String, resume_url: Option<String>) {
         self.session_id = Some(session_id);
-        self.resume_gateway_url = resume_url.map(|u| normalize_gateway_url(&u));
+        self.resume_gateway_url = resume_url.and_then(|u| {
+            let normalized = normalize_gateway_url(&u);
+            match validate_gateway_url(&normalized, self.allow_insecure_ws) {
+                Ok(()) => Some(normalized),
+                Err(err) => {
+                    warn!(
+                        resume_url = %u,
+                        error = %err,
+                        "rejecting untrusted resume_gateway_url; keeping base gateway URL"
+                    );
+                    None
+                }
+            }
+        });
         self.backoff_ms = self.config.min_backoff_ms;
     }
 
@@ -100,6 +123,13 @@ impl GatewayState {
         }
         self.awaiting_heartbeat_ack = true;
         HeartbeatAction::SendHeartbeat(self.seq)
+    }
+
+    /// Record that an immediate server-requested op 1 heartbeat was sent,
+    /// arming zombie detection if op 11 ACK is withheld.
+    pub fn on_server_heartbeat_request(&mut self) -> Option<u64> {
+        self.awaiting_heartbeat_ack = true;
+        self.seq
     }
 
     pub fn on_heartbeat_ack(&mut self) {
@@ -152,6 +182,70 @@ impl GatewayState {
     }
 }
 
+/// Validate a Discord Gateway URL before sending any token-bearing frames.
+/// Production mode requires `wss://` and a Discord gateway host (`gateway.discord.gg`
+/// or `*.discord.gg`). Plaintext `ws://` and non-Discord hosts are permitted only
+/// when `allow_insecure_ws` is explicitly enabled for local mock testing.
+pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        bail!("gateway URL missing scheme: {raw}");
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    match scheme_lower.as_str() {
+        "wss" => {}
+        "ws" if allow_insecure_ws => {}
+        "ws" => {
+            bail!("plaintext ws:// gateway URL is rejected in production (use wss://)");
+        }
+        other => {
+            bail!("unsupported gateway URL scheme '{other}' (expected wss://)");
+        }
+    }
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("gateway URL missing host: {raw}");
+    }
+    if authority.contains('@') {
+        bail!("gateway URL must not contain userinfo: {raw}");
+    }
+
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            bail!("invalid IPv6 host in gateway URL: {raw}");
+        };
+        &authority[1..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        bail!("gateway URL missing host: {raw}");
+    }
+
+    if !allow_insecure_ws && !is_allowed_discord_host(host) {
+        bail!("gateway host '{host}' is not in the Discord gateway allowlist");
+    }
+
+    Ok(())
+}
+
+fn is_allowed_discord_host(host: &str) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "gateway.discord.gg" {
+        return true;
+    }
+    let Some(prefix) = host_lower.strip_suffix(".discord.gg") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !prefix.starts_with('.')
+        && !prefix.ends_with('.')
+        && !prefix.contains("..")
+        && prefix.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
 fn normalize_gateway_url(raw: &str) -> String {
     if raw.contains('?') {
         raw.to_string()
@@ -179,6 +273,7 @@ pub struct DaemonConfig {
     pub filter: MentionFilter,
     pub state_dir: PathBuf,
     pub backoff: BackoffConfig,
+    pub allow_insecure_ws: bool,
 }
 
 enum SessionExit {
@@ -188,8 +283,14 @@ enum SessionExit {
 }
 
 pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
+    cfg.filter.validate()?;
+    validate_gateway_url(&cfg.gateway_url, cfg.allow_insecure_ws)?;
     let mut inbox = InboxWriter::open(&cfg.state_dir)?;
-    let mut state = GatewayState::new(cfg.gateway_url.clone(), cfg.backoff.clone());
+    let mut state = GatewayState::new_with_policy(
+        cfg.gateway_url.clone(),
+        cfg.backoff.clone(),
+        cfg.allow_insecure_ws,
+    );
 
     loop {
         let url = state.connect_url().to_string();
@@ -228,6 +329,7 @@ async fn run_single_session(
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
 ) -> Result<SessionExit> {
+    validate_gateway_url(url, state.allow_insecure_ws)?;
     let (ws_stream, _) = connect_async(url)
         .await
         .with_context(|| format!("WebSocket connect failed for {url}"))?;
@@ -240,17 +342,36 @@ async fn run_single_session(
             .await
             .context("stream closed before HELLO")?
             .context("WebSocket read error before HELLO")?;
-        if let Message::Text(txt) = msg {
-            let payload: GatewayPayload = serde_json::from_str(&txt)?;
-            if payload.op == 10 {
-                let hb = payload
-                    .d
-                    .as_ref()
-                    .and_then(|d| d.get("heartbeat_interval"))
-                    .and_then(|v| v.as_u64())
-                    .context("HELLO missing d.heartbeat_interval")?;
-                break hb;
+        match msg {
+            Message::Text(txt) => {
+                let payload: GatewayPayload = match serde_json::from_str(&txt) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        warn!(error = %err, "ignoring malformed gateway frame before HELLO");
+                        continue;
+                    }
+                };
+                if payload.op == 10 {
+                    let hb = payload
+                        .d
+                        .as_ref()
+                        .and_then(|d| d.get("heartbeat_interval"))
+                        .and_then(|v| v.as_u64())
+                        .context("HELLO missing d.heartbeat_interval")?;
+                    if hb == 0 {
+                        bail!("HELLO d.heartbeat_interval must be > 0");
+                    }
+                    break hb;
+                }
             }
+            Message::Close(frame) => {
+                info!(?frame, "gateway closed WebSocket before HELLO");
+                return Ok(SessionExit::Backoff);
+            }
+            Message::Ping(data) => {
+                write.send(Message::Pong(data)).await?;
+            }
+            _ => {}
         }
     };
 
@@ -286,30 +407,42 @@ async fn run_single_session(
                 let msg = msg?;
                 match msg {
                     Message::Text(txt) => {
-                        let payload: GatewayPayload = serde_json::from_str(&txt)?;
-                        state.on_seq(payload.s);
+                        let payload: GatewayPayload = match serde_json::from_str(&txt) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                warn!(error = %err, "ignoring malformed gateway text frame");
+                                continue;
+                            }
+                        };
 
                         match payload.op {
                             0 => {
+                                // Advance seq ONLY after dispatch & inbox append succeed (F3).
                                 handle_dispatch(
                                     payload.t.as_deref(),
                                     payload.d,
                                     cfg,
                                     state,
                                     inbox,
-                                ).await?;
+                                )
+                                .await?;
+                                state.on_seq(payload.s);
                             }
                             1 => {
-                                // Server requested immediate heartbeat
-                                let hb = json!({ "op": 1, "d": state.seq });
+                                // Server requested immediate heartbeat; arm ACK expectation (F7).
+                                let seq = state.on_server_heartbeat_request();
+                                state.on_seq(payload.s);
+                                let hb = json!({ "op": 1, "d": seq });
                                 write.send(Message::Text(hb.to_string())).await?;
                             }
                             7 => {
+                                state.on_seq(payload.s);
                                 info!("received op 7 Reconnect; reconnecting");
                                 let _ = write.close().await;
                                 return Ok(SessionExit::ReconnectImmediately);
                             }
                             9 => {
+                                state.on_seq(payload.s);
                                 let resumable = payload.d.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
                                 info!(resumable, "received op 9 Invalid Session");
                                 state.on_invalid_session(resumable);
@@ -318,10 +451,12 @@ async fn run_single_session(
                                 return Ok(SessionExit::ReconnectWithDelay(Duration::from_millis(jitter)));
                             }
                             11 => {
+                                state.on_seq(payload.s);
                                 state.on_heartbeat_ack();
                                 debug!("received Heartbeat ACK (op 11)");
                             }
                             other => {
+                                state.on_seq(payload.s);
                                 debug!(op = other, "ignoring gateway op");
                             }
                         }
@@ -375,10 +510,16 @@ async fn handle_dispatch(
                 match serde_json::from_value::<DiscordMessage>(d) {
                     Ok(msg) => {
                         if cfg.filter.matches(&msg) {
-                            let ev = inbox.append_message(&msg)?;
-                            info!(offset = ev.offset, message_id = %ev.message_id, "appended mention to inbox");
-                            if let Err(err) = send_notify(&cfg.state_dir).await {
-                                warn!(error = %err, "failed to send UDS notify");
+                            match inbox.append_message_bounded(&msg)? {
+                                AppendOutcome::Appended(ev) => {
+                                    info!(offset = ev.offset, message_id = %ev.message_id, "appended mention to inbox");
+                                    if let Err(err) = send_notify(&cfg.state_dir).await {
+                                        warn!(error = %err, "failed to send UDS notify");
+                                    }
+                                }
+                                AppendOutcome::DroppedCap => {
+                                    // Backpressure already logged by InboxWriter.
+                                }
                             }
                         }
                     }
@@ -475,5 +616,41 @@ mod tests {
 
         st.on_ready("sess-1".to_string(), None);
         assert_eq!(st.next_backoff_ms(), 5_000);
+    }
+
+    #[test]
+    fn gateway_url_validation_rejects_ws_and_untrusted_hosts() {
+        assert!(
+            validate_gateway_url("wss://gateway.discord.gg/?v=10&encoding=json", false).is_ok()
+        );
+        assert!(validate_gateway_url("wss://gateway-us-east1.discord.gg", false).is_ok());
+        assert!(validate_gateway_url("ws://127.0.0.1:9000", false).is_err());
+        assert!(validate_gateway_url("wss://evil.example.com", false).is_err());
+        assert!(validate_gateway_url("wss://discord.gg.evil.com", false).is_err());
+        assert!(validate_gateway_url("http://gateway.discord.gg", false).is_err());
+
+        // Test-only opt-in allows local mock ws://
+        assert!(validate_gateway_url("ws://127.0.0.1:9000", true).is_ok());
+    }
+
+    #[test]
+    fn malicious_resume_gateway_url_is_rejected_before_connecting() {
+        let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
+        st.on_ready(
+            "sess-1".to_string(),
+            Some("wss://evil.attacker.example".to_string()),
+        );
+        assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
+        assert_eq!(st.resume_gateway_url, None);
+    }
+
+    #[test]
+    fn server_op1_heartbeat_arms_zombie_detection() {
+        let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
+        st.on_seq(Some(10));
+        assert_eq!(st.on_server_heartbeat_request(), Some(10));
+        assert!(st.awaiting_heartbeat_ack);
+        // Next tick without op 11 ACK detects zombie without sending a double heartbeat
+        assert_eq!(st.on_heartbeat_tick(), HeartbeatAction::ZombieReconnect);
     }
 }

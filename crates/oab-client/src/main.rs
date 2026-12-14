@@ -4,8 +4,7 @@ use oab_client::filter::MentionFilter;
 use oab_client::gateway::{run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL};
 use oab_client::hook::evaluate_hook;
 use oab_client::inbox::{
-    clear_or_advance_in_flight, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
-    write_watermark,
+    ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
 use oab_client::lock::WaiterLock;
 use oab_client::token::{load_token, TokenSource};
@@ -31,7 +30,7 @@ struct Cli {
 enum Commands {
     /// Run the Discord Gateway daemon, writing matched mentions to the JSONL inbox
     /// and sending bare UDS wake signals.
-    Daemon(DaemonArgs),
+    Daemon(Box<DaemonArgs>),
     /// Acquire waiter flock, pre-check inbox, and block on UDS until new events arrive.
     Wait(WaitArgs),
     /// Advance the persistent watermark to <offset> and clear/update in_flight state.
@@ -63,9 +62,13 @@ struct TokenArgs {
     token_file: Option<PathBuf>,
 
     /// [PoC-only fallback] Read bot token from an environment variable.
-    /// Note: env vars are readable by same-UID processes via /proc/<pid>/environ.
+    /// Requires `--allow-insecure-token-env`.
     #[arg(long, group = "token_source")]
     token_env: Option<String>,
+
+    /// Explicitly opt in to reading `--token-env` (insecure: readable via /proc/<pid>/environ).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_token_env: bool,
 }
 
 impl TokenArgs {
@@ -75,7 +78,10 @@ impl TokenArgs {
         } else if let Some(path) = &self.token_file {
             Ok(TokenSource::File(path.clone()))
         } else if let Some(var) = &self.token_env {
-            Ok(TokenSource::Env(var.clone()))
+            Ok(TokenSource::Env {
+                var: var.clone(),
+                allow_insecure: self.allow_insecure_token_env,
+            })
         } else {
             anyhow::bail!("one of --token-fd, --token-file, or --token-env is required")
         }
@@ -108,9 +114,25 @@ struct DaemonArgs {
     #[arg(long, default_value_t = false)]
     allow_dm: bool,
 
+    /// Explicitly allow running without --guild-id / --channel-id scope restrictions.
+    #[arg(long, default_value_t = false)]
+    allow_all_scopes: bool,
+
+    /// Optional human author ID allowlist (repeatable). When set, only listed humans trigger.
+    #[arg(long = "allowed-author")]
+    allowed_authors: Vec<String>,
+
+    /// Optional trusted bot user ID allowlist (repeatable). Untrusted bots are always rejected.
+    #[arg(long = "trusted-bot")]
+    trusted_bots: Vec<String>,
+
     /// Discord Gateway WSS URL.
     #[arg(long, default_value = DEFAULT_GATEWAY_URL)]
     gateway_url: String,
+
+    /// [Test-only] Allow plaintext ws:// or non-Discord gateway URLs (for local mock servers).
+    #[arg(long, default_value_t = false, hide = true)]
+    allow_insecure_gateway_url: bool,
 
     #[command(flatten)]
     token: TokenArgs,
@@ -176,18 +198,27 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Daemon(args) => {
+            let filter = MentionFilter {
+                bot_id: args.bot_id,
+                guild_id: args.guild_id,
+                channel_id: args.channel_id,
+                role_id: args.role_id,
+                allow_dm: args.allow_dm,
+                allow_all_scopes: args.allow_all_scopes,
+                allowed_authors: args.allowed_authors,
+                trusted_bots: args.trusted_bots,
+            };
+            filter.validate()?;
+            oab_client::gateway::validate_gateway_url(
+                &args.gateway_url,
+                args.allow_insecure_gateway_url,
+            )?;
             let source = args.token.to_source()?;
             let token = load_token(&source)?;
             let cfg = DaemonConfig {
                 gateway_url: args.gateway_url,
                 token,
-                filter: MentionFilter {
-                    bot_id: args.bot_id,
-                    guild_id: args.guild_id,
-                    channel_id: args.channel_id,
-                    role_id: args.role_id,
-                    allow_dm: args.allow_dm,
-                },
+                filter,
                 state_dir: args.state_dir,
                 backoff: BackoffConfig {
                     min_backoff_ms: args.min_backoff_ms,
@@ -195,6 +226,7 @@ async fn main() -> Result<()> {
                     invalid_session_jitter_min_ms: args.jitter_min_ms,
                     invalid_session_jitter_max_ms: args.jitter_max_ms,
                 },
+                allow_insecure_ws: args.allow_insecure_gateway_url,
             };
             run_daemon(cfg).await?;
         }
@@ -205,13 +237,15 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Ack(args) => {
-            write_watermark(&args.state_dir, args.offset)?;
-            clear_or_advance_in_flight(&args.state_dir, args.offset)?;
+            let res = ack_offset(&args.state_dir, args.offset)?;
             println!(
                 "{}",
                 json!({
                     "status": "acked",
-                    "watermark": args.offset,
+                    "watermark": res.watermark,
+                    "requested": res.requested,
+                    "max_offset": res.max_offset,
+                    "clamped": res.clamped,
                 })
             );
         }

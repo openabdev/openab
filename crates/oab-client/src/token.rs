@@ -1,9 +1,13 @@
 use anyhow::{bail, Context, Result};
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
+use tracing::warn;
+
+/// Maximum accepted token file/fd payload size (8 KiB).
+pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 
 /// Wrapper for the Discord bot token that redacts its value in Debug/Display
 /// so it can never be accidentally logged or serialized.
@@ -41,39 +45,111 @@ impl fmt::Display for SecretToken {
 pub enum TokenSource {
     Fd(RawFd),
     File(PathBuf),
-    Env(String),
+    Env { var: String, allow_insecure: bool },
+}
+
+fn read_bounded_utf8<R: Read>(reader: R, label: &str) -> Result<String> {
+    let mut buf = Vec::new();
+    reader
+        .take((MAX_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read token from {label}"))?;
+    if buf.len() > MAX_TOKEN_BYTES {
+        bail!("token from {label} exceeds maximum size of {MAX_TOKEN_BYTES} bytes");
+    }
+    String::from_utf8(buf).with_context(|| format!("token from {label} is not valid UTF-8"))
 }
 
 /// Load the bot token from the configured source.
 ///
-/// - `Fd`: reads from an open file descriptor (e.g. surrogate/memfd/pipe).
-/// - `File`: reads from a file path (e.g. `/dev/fd/N`, FIFO, or tmpfs secret file).
-/// - `Env`: PoC-only fallback; note that environment variables are readable by
-///   same-UID processes via `/proc/<pid>/environ` on Linux.
+/// - `Fd`: duplicates the caller's open fd with `F_DUPFD_CLOEXEC` (so the
+///   caller's fd is never closed prematurely and invalid fds fail cleanly).
+/// - `File`: opens with `O_NOFOLLOW | O_NONBLOCK`, enforces regular file,
+///   current effective UID ownership, `0600` (no group/other bits), and <= 8 KiB.
+/// - `Env`: requires explicit `allow_insecure: true` (`--allow-insecure-token-env`)
+///   and logs a warning to stderr.
 pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
     match source {
         TokenSource::Fd(fd) => {
             if *fd < 0 {
                 bail!("invalid file descriptor: {fd}");
             }
-            // SAFETY: caller explicitly passed this open fd via `--token-fd`.
-            // Wrapping in OwnedFd ensures it is closed after reading.
-            let owned = unsafe { OwnedFd::from_raw_fd(*fd) };
-            let mut file = File::from(owned);
-            let mut buf = String::new();
-            file.read_to_string(&mut buf)
-                .with_context(|| format!("failed to read token from fd {fd}"))?;
-            SecretToken::new(buf)
+            // Duplicate with CLOEXEC so we neither close the caller's fd prematurely
+            // nor panic/close an unrelated fd on EBADF.
+            let dup_fd = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(err)
+                    .with_context(|| format!("failed to dup token file descriptor {fd}"));
+            }
+            // SAFETY: `dup_fd` is a newly created fd owned exclusively by us.
+            let owned = unsafe { OwnedFd::from_raw_fd(dup_fd) };
+            let file = File::from(owned);
+            let raw = read_bounded_utf8(file, &format!("fd {fd}"))?;
+            SecretToken::new(raw)
         }
         TokenSource::File(path) => {
-            let mut file = File::open(path)
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids hanging on a FIFO before fstat.
+                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let file = opts
+                .open(path)
                 .with_context(|| format!("failed to open token file {}", path.display()))?;
-            let mut buf = String::new();
-            file.read_to_string(&mut buf)
-                .with_context(|| format!("failed to read token file {}", path.display()))?;
-            SecretToken::new(buf)
+            let meta = file
+                .metadata()
+                .with_context(|| format!("failed to stat token file {}", path.display()))?;
+            if !meta.file_type().is_file() {
+                bail!("token file {} must be a regular file", path.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid {
+                    bail!(
+                        "token file {} owner uid {} does not match effective uid {}",
+                        path.display(),
+                        meta.uid(),
+                        euid
+                    );
+                }
+                let mode = meta.mode() & 0o777;
+                if (mode & 0o077) != 0 {
+                    bail!(
+                        "token file {} has overly permissive mode {:04o}; expected 0600 or 0400",
+                        path.display(),
+                        mode
+                    );
+                }
+            }
+            if meta.len() > MAX_TOKEN_BYTES as u64 {
+                bail!(
+                    "token file {} exceeds maximum size of {} bytes",
+                    path.display(),
+                    MAX_TOKEN_BYTES
+                );
+            }
+            let raw = read_bounded_utf8(file, &path.display().to_string())?;
+            SecretToken::new(raw)
         }
-        TokenSource::Env(var) => {
+        TokenSource::Env {
+            var,
+            allow_insecure,
+        } => {
+            if !*allow_insecure {
+                bail!(
+                    "--token-env {var} requires --allow-insecure-token-env (env vars are readable by same-UID processes via /proc/<pid>/environ)"
+                );
+            }
+            warn!(
+                env_var = %var,
+                "loading bot token from environment variable (--allow-insecure-token-env); insecure PoC fallback"
+            );
             let val = std::env::var(var)
                 .with_context(|| format!("token environment variable {var} is not set"))?;
             SecretToken::new(val)
@@ -104,7 +180,37 @@ mod tests {
     }
 
     #[test]
-    fn load_token_from_pipe_fd() {
+    fn reject_permissive_token_file_mode_0644() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut tmp = NamedTempFile::new().unwrap();
+        writeln!(tmp, "my-file-token").unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_token(&TokenSource::File(tmp.path().to_path_buf())).unwrap_err();
+        assert!(err.to_string().contains("permissive mode"));
+    }
+
+    #[test]
+    fn reject_oversize_token_file() {
+        let mut tmp = NamedTempFile::new().unwrap();
+        let big = "a".repeat(MAX_TOKEN_BYTES + 10);
+        tmp.write_all(big.as_bytes()).unwrap();
+        let err = load_token(&TokenSource::File(tmp.path().to_path_buf())).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"));
+    }
+
+    #[test]
+    fn reject_fifo_token_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fifo_path = dir.path().join("token.fifo");
+        let c_path = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let err = load_token(&TokenSource::File(fifo_path)).unwrap_err();
+        assert!(err.to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn load_token_from_pipe_fd_preserves_caller_fd_and_rejects_invalid_fd() {
         let mut fds = [-1i32; 2];
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         assert_eq!(rc, 0);
@@ -115,6 +221,30 @@ mod tests {
 
         let tok = load_token(&TokenSource::Fd(fds[0])).unwrap();
         assert_eq!(tok.as_str(), "fd-secret-token");
+        // Caller's fd was dup'd (not closed by load_token), so closing it now succeeds.
+        assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+
+        // Invalid fd fails cleanly without panicking or closing unrelated fds.
+        assert!(load_token(&TokenSource::Fd(-1)).is_err());
+        assert!(load_token(&TokenSource::Fd(999_999)).is_err());
+    }
+
+    #[test]
+    fn token_env_requires_explicit_insecure_opt_in() {
+        let var = "OAB_TEST_TOKEN_ENV_OPT_IN";
+        std::env::set_var(var, "env-secret");
+        assert!(load_token(&TokenSource::Env {
+            var: var.to_string(),
+            allow_insecure: false,
+        })
+        .is_err());
+        let tok = load_token(&TokenSource::Env {
+            var: var.to_string(),
+            allow_insecure: true,
+        })
+        .unwrap();
+        assert_eq!(tok.as_str(), "env-secret");
+        std::env::remove_var(var);
     }
 
     #[test]
