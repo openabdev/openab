@@ -487,10 +487,11 @@ impl EventHandler for Handler {
 
         // Another bot was @mentioned in this message (#1653). Used to stay
         // silent on the transition turn that first pulls a second bot into a
-        // 1:1 thread, and to disable streaming when both bots are mentioned.
-        // Deliberately not persisted: the thread flips to multibot via the
-        // early author check when the other bot actually posts, so mentioning
-        // a non-responding bot does not permanently change thread behaviour.
+        // 1:1 thread, and to disable streaming when both bots are mentioned
+        // in multibot-mentions mode. Deliberately not persisted: the thread
+        // flips to multibot via the early author check when the other bot
+        // actually posts, so mentioning a non-responding bot does not
+        // permanently change gating or persistence behaviour.
         let other_bot_mentioned = mentions_other_bot(
             msg.mentions.iter().map(|u| (u.bot, u.id.get())),
             bot_id.get(),
@@ -1078,8 +1079,14 @@ impl EventHandler for Handler {
 
         let trigger_msg = discord_msg_ref(&msg);
 
-        // Per-thread streaming: check if another bot is present in this thread
-        let other_bot_present_flag = other_bot_mentioned
+        // Per-thread streaming: check if another bot is present in this
+        // thread, or co-mentioned on this turn in multibot-mentions mode
+        // (non-DM). Scoped to that mode so Involved/Mentions turns and DMs
+        // keep pre-#1653 streaming and narration behaviour.
+        let mention_suppress = !is_dm
+            && other_bot_mentioned
+            && self.allow_user_messages == AllowUsers::MultibotMentions;
+        let other_bot_present_flag = mention_suppress
             || {
                 let cache = self.multibot_threads.lock().await;
                 cache.contains_key(&msg.channel_id.to_string())
@@ -3178,6 +3185,10 @@ fn should_skip_thread_creation(in_thread: bool, is_dm: bool) -> bool {
 
 /// Returns `true` if the message @mentions any bot other than this one.
 ///
+/// Note: with Discord reply-ping enabled, the replied-to bot appears in
+/// `msg.mentions`, so replying to another bot counts as mentioning it —
+/// consistent with explicit routing to that bot.
+///
 /// Accepts `(is_bot, user_id)` pairs so the logic can be unit-tested without
 /// constructing `serenity::model::user::User` values (same test boundary as
 /// `turn_limit_warning_present`).
@@ -4047,6 +4058,21 @@ mod tests {
         assert!(should_process_user_message(
             AllowUsers::MultibotMentions,
             true,  // is_mentioned
+            true,  // in_thread
+            true,  // involved
+            false, // other_bot_present
+            true,  // mentions_other_bot
+        ));
+    }
+
+    /// GIVEN: Involved mode, bot involved in thread, another bot @mentioned
+    /// THEN:  bot still responds — transition suppression must not leak
+    ///        into Involved gating (#1653)
+    #[test]
+    fn involved_mode_ignores_other_bot_mention() {
+        assert!(should_process_user_message(
+            AllowUsers::Involved,
+            false, // is_mentioned
             true,  // in_thread
             true,  // involved
             false, // other_bot_present

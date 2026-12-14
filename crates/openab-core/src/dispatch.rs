@@ -45,8 +45,11 @@ pub struct BufferedMessage {
     pub arrived_at: Instant,
     /// Rough token estimate for `max_batch_tokens` cap.
     pub estimated_tokens: usize,
-    /// Snapshot at submit time. Captured per-message so a batch reflects the
-    /// freshest known state; `dispatch_batch` reads `batch.last()`.
+    /// Snapshot at submit time: persistent multi-bot state, or a per-message
+    /// streaming-suppression signal (Discord co-mention, #1653). Monotonic
+    /// within a batch: `consumer_loop` aggregates with `batch.iter().any()`
+    /// so both a `false -> true` flip (ADR §2.6) and an earlier message's
+    /// transient `true` suppress streaming for the merged turn.
     pub other_bot_present: bool,
     /// Slack streaming recipient `(user_id, team_id)` for `chat.startStream`,
     /// captured at message-arrival time (after allow-list) and bound to this turn
@@ -601,8 +604,11 @@ async fn consumer_loop(
             }
         }
 
-        // §2.6: read the freshest snapshot in the batch (batch is non-empty).
-        let bot_present = batch.last().unwrap().other_bot_present;
+        // §2.6 freshness + turn-local suppression: persistent multi-bot
+        // state is monotonic (false -> true), so `any()` preserves §2.6
+        // while preventing a bare follow-up in the same batch from clearing
+        // an earlier co-mentioned message's streaming suppression (#1653).
+        let bot_present = batch.iter().any(|m| m.other_bot_present);
 
         dispatch_batch(
             &thread_key,
@@ -1585,6 +1591,31 @@ mod tests {
         assert_eq!(calls.len(), 1, "expected a single batched dispatch");
         // 3 arrivals × (delimiter + prompt) = 6 blocks.
         assert_eq!(calls[0].block_count, 6);
+    }
+
+    #[tokio::test]
+    async fn consumer_batch_other_bot_present_is_sticky_across_bare_followup() {
+        // Co-mentioned turn (other_bot_present=true) followed by a bare
+        // follow-up (false) in the same batch must still dispatch with
+        // streaming suppressed (#1653 R1-F1). Reverting the aggregation to
+        // `batch.last()` makes this fail.
+        let mut co_mentioned = make_msg("both", 50);
+        co_mentioned.other_bot_present = true;
+        let calls =
+            run_consumer_with_messages(vec![co_mentioned, make_msg("bare", 50)], 10, 24_000)
+                .await;
+        assert_eq!(calls.len(), 1, "expected a single batched dispatch");
+        assert!(
+            calls[0].other_bot_present,
+            "earlier co-mention must suppress streaming for the merged batch"
+        );
+
+        // All-false batch stays unsuppressed.
+        let calls =
+            run_consumer_with_messages(vec![make_msg("a", 50), make_msg("b", 50)], 10, 24_000)
+                .await;
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].other_bot_present);
     }
 
     #[tokio::test]
