@@ -1,0 +1,324 @@
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand};
+use oab_client::filter::MentionFilter;
+use oab_client::gateway::{run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL};
+use oab_client::hook::evaluate_hook;
+use oab_client::inbox::{
+    ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
+};
+use oab_client::lock::WaiterLock;
+use oab_client::token::{load_token, TokenSource};
+use oab_client::uds::NotifyListener;
+use serde_json::json;
+use std::os::fd::RawFd;
+use std::path::PathBuf;
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "oab-client",
+    version,
+    about = "Per-agent chat-platform client (Discord x Muse PoC)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run the Discord Gateway daemon, writing matched mentions to the JSONL inbox
+    /// and sending bare UDS wake signals.
+    Daemon(Box<DaemonArgs>),
+    /// Acquire waiter flock, pre-check inbox, and block on UDS until new events arrive.
+    Wait(WaitArgs),
+    /// Advance the persistent watermark to <offset> and clear/update in_flight state.
+    Ack(AckArgs),
+    /// Evaluate the 3-way hook check (waiter alive / in-flight grace / wake delivery or re-arm).
+    HookCheck(HookCheckArgs),
+}
+
+fn default_state_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("OAB_CLIENT_STATE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/state/oab-client");
+    }
+    PathBuf::from(".oab-client")
+}
+
+#[derive(Args, Debug)]
+struct TokenArgs {
+    /// Read bot token from an open file descriptor (surrogate/memfd/pipe).
+    #[arg(long, group = "token_source")]
+    token_fd: Option<RawFd>,
+
+    /// Read bot token from a 0600 regular file (e.g. tmpfs secret file; use --token-fd for open descriptors).
+    #[arg(long, group = "token_source")]
+    token_file: Option<PathBuf>,
+
+    /// [PoC-only fallback] Read bot token from an environment variable.
+    /// Requires `--allow-insecure-token-env`.
+    #[arg(long, group = "token_source")]
+    token_env: Option<String>,
+
+    /// Explicitly opt in to reading `--token-env` (insecure: readable via /proc/<pid>/environ).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_token_env: bool,
+}
+
+impl TokenArgs {
+    fn to_source(&self) -> Result<TokenSource> {
+        if let Some(fd) = self.token_fd {
+            Ok(TokenSource::Fd(fd))
+        } else if let Some(path) = &self.token_file {
+            Ok(TokenSource::File(path.clone()))
+        } else if let Some(var) = &self.token_env {
+            Ok(TokenSource::Env {
+                var: var.clone(),
+                allow_insecure: self.allow_insecure_token_env,
+            })
+        } else {
+            anyhow::bail!("one of --token-fd, --token-file, or --token-env is required")
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+struct DaemonArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Bot user ID used for mention matching and self-message filtering.
+    #[arg(long)]
+    bot_id: String,
+
+    /// Optional guild ID allowlist.
+    #[arg(long)]
+    guild_id: Option<String>,
+
+    /// Optional channel ID allowlist.
+    #[arg(long)]
+    channel_id: Option<String>,
+
+    /// Optional role ID allowlist for role mentions.
+    #[arg(long)]
+    role_id: Option<String>,
+
+    /// Allow direct messages (guild_id == null).
+    #[arg(long, default_value_t = false)]
+    allow_dm: bool,
+
+    /// Explicitly allow running without --guild-id / --channel-id scope restrictions.
+    #[arg(long, default_value_t = false)]
+    allow_all_scopes: bool,
+
+    /// Explicitly allow any non-bot human author without --allowed-author (fail-closed by default).
+    #[arg(long, default_value_t = false)]
+    allow_all_authors: bool,
+
+    /// Optional human author ID allowlist (repeatable). When set, only listed humans trigger.
+    #[arg(long = "allowed-author")]
+    allowed_authors: Vec<String>,
+
+    /// Optional trusted bot user ID allowlist (repeatable). Untrusted bots are always rejected.
+    #[arg(long = "trusted-bot")]
+    trusted_bots: Vec<String>,
+
+    /// Discord Gateway WSS URL.
+    #[arg(long, default_value = DEFAULT_GATEWAY_URL)]
+    gateway_url: String,
+
+    /// [Test-only] Allow plaintext ws:// or non-Discord gateway URLs (for local mock servers).
+    #[arg(long, default_value_t = false, hide = true)]
+    allow_insecure_gateway_url: bool,
+
+    #[command(flatten)]
+    token: TokenArgs,
+
+    /// Minimum reconnect backoff in milliseconds (default 5000ms for IDENTIFY quota).
+    #[arg(long, default_value_t = 5_000)]
+    min_backoff_ms: u64,
+
+    /// Maximum reconnect backoff in milliseconds.
+    #[arg(long, default_value_t = 300_000)]
+    max_backoff_ms: u64,
+
+    /// Minimum op 9 invalid-session jitter in milliseconds.
+    #[arg(long, default_value_t = 1_000)]
+    jitter_min_ms: u64,
+
+    /// Maximum op 9 invalid-session jitter in milliseconds.
+    #[arg(long, default_value_t = 5_000)]
+    jitter_max_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct WaitArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Optional timeout in seconds. Exits with code 124 on timeout.
+    #[arg(long)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+struct AckArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Highest processed inbox offset to acknowledge.
+    offset: u64,
+}
+
+#[derive(Args, Debug)]
+struct HookCheckArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Grace window in seconds for an in-flight batch before hook re-delivers.
+    #[arg(long, default_value_t = 120)]
+    grace_secs: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Daemon(args) => {
+            let filter = MentionFilter {
+                bot_id: args.bot_id,
+                guild_id: args.guild_id,
+                channel_id: args.channel_id,
+                role_id: args.role_id,
+                allow_dm: args.allow_dm,
+                allow_all_scopes: args.allow_all_scopes,
+                allow_all_authors: args.allow_all_authors,
+                allowed_authors: args.allowed_authors,
+                trusted_bots: args.trusted_bots,
+            };
+            filter.validate()?;
+            oab_client::gateway::validate_gateway_url(
+                &args.gateway_url,
+                args.allow_insecure_gateway_url,
+            )?;
+            let source = args.token.to_source()?;
+            let token = load_token(&source)?;
+            let cfg = DaemonConfig {
+                gateway_url: args.gateway_url,
+                token,
+                filter,
+                state_dir: args.state_dir,
+                backoff: BackoffConfig {
+                    min_backoff_ms: args.min_backoff_ms,
+                    max_backoff_ms: args.max_backoff_ms,
+                    invalid_session_jitter_min_ms: args.jitter_min_ms,
+                    invalid_session_jitter_max_ms: args.jitter_max_ms,
+                },
+                allow_insecure_ws: args.allow_insecure_gateway_url,
+            };
+            run_daemon(cfg).await?;
+        }
+        Commands::Wait(args) => {
+            let code = run_wait(args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Ack(args) => {
+            let res = ack_offset(&args.state_dir, args.offset)?;
+            println!(
+                "{}",
+                json!({
+                    "status": "acked",
+                    "watermark": res.watermark,
+                    "requested": res.requested,
+                    "max_offset": res.max_offset,
+                    "clamped": res.clamped,
+                })
+            );
+        }
+        Commands::HookCheck(args) => {
+            let decision = evaluate_hook(&args.state_dir, args.grace_secs)?;
+            println!("{}", serde_json::to_string(&decision)?);
+        }
+    }
+    Ok(())
+}
+
+async fn run_wait(args: WaitArgs) -> Result<i32> {
+    let _lock = WaiterLock::acquire(&args.state_dir)?;
+    // Bind UDS BEFORE level-triggered inbox pre-check so no notify between
+    // pre-check and accept() can be missed.
+    let listener = NotifyListener::bind(&args.state_dir)?;
+
+    if let Some(summary) = check_and_mark_unread(&args.state_dir)? {
+        println!("{summary}");
+        return Ok(0);
+    }
+
+    let deadline = args
+        .timeout_secs
+        .map(|s| tokio::time::Instant::now() + Duration::from_secs(s));
+
+    loop {
+        let wait_fut = listener.wait_signal();
+        tokio::select! {
+            res = wait_fut => {
+                res?;
+                if let Some(summary) = check_and_mark_unread(&args.state_dir)? {
+                    println!("{summary}");
+                    return Ok(0);
+                }
+            }
+            _ = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                println!("{}", json!({ "status": "timeout" }));
+                return Ok(124);
+            }
+            _ = tokio::signal::ctrl_c() => {
+                return Ok(130);
+            }
+        }
+    }
+}
+
+fn check_and_mark_unread(state_dir: &std::path::Path) -> Result<Option<String>> {
+    let watermark = read_watermark(state_dir)?;
+    let unread = read_unread(state_dir, watermark)?;
+    let (Some(first), Some(last)) = (unread.first(), unread.last()) else {
+        return Ok(None);
+    };
+
+    // Mark batch in-flight for hook grace protection, but NEVER advance watermark here.
+    set_in_flight(state_dir, first.offset, last.offset, now_ms())?;
+
+    let summary = json!({
+        "status": "unread",
+        "count": unread.len(),
+        "from_offset": first.offset,
+        "to_offset": last.offset,
+        "inbox": inbox_path(state_dir),
+    });
+    Ok(Some(summary.to_string()))
+}
