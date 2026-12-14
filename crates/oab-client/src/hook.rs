@@ -1,4 +1,7 @@
-use crate::inbox::{now_ms, read_in_flight, read_unread, read_watermark};
+use crate::inbox::{
+    now_ms, read_in_flight, read_unread, read_unread_after, read_watermark,
+    DEFAULT_READ_UNREAD_LIMIT,
+};
 use crate::lock::is_waiter_alive;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -36,7 +39,6 @@ pub fn evaluate_hook_at(
     }
 
     let watermark = read_watermark(state_dir)?;
-    let unread = read_unread(state_dir, watermark)?;
     let grace_ms = grace_secs.saturating_mul(1000);
     let in_flight = read_in_flight(state_dir)?;
 
@@ -44,33 +46,34 @@ pub fn evaluate_hook_at(
         .as_ref()
         .is_some_and(|inf| current_ms.saturating_sub(inf.started_at_ms) < grace_ms);
 
-    if !unread.is_empty() {
-        // While within the in-flight grace window, suppress duplicate delivery
-        // of the in-flight range (<= inf.to_offset) and only surface newer events
-        // starting at inf.to_offset + 1.
-        let surface: Vec<_> = if within_grace {
-            if let Some(inf) = &in_flight {
-                unread
-                    .iter()
-                    .filter(|ev| ev.offset > inf.to_offset)
-                    .collect()
-            } else {
-                unread.iter().collect()
+    if within_grace {
+        if let Some(inf) = &in_flight {
+            // Probe strictly after `in_flight.to_offset` so >= 1,000 older unread
+            // events never hide newer offsets beyond DEFAULT_READ_UNREAD_LIMIT (R2-F3).
+            let newer = read_unread_after(
+                state_dir,
+                inf.to_offset.max(watermark),
+                DEFAULT_READ_UNREAD_LIMIT,
+            )?;
+            if let (Some(first), Some(last)) = (newer.first(), newer.last()) {
+                return Ok(HookDecision::WakeDelivery {
+                    count: newer.len(),
+                    from_offset: first.offset,
+                    to_offset: last.offset,
+                });
             }
-        } else {
-            unread.iter().collect()
-        };
-
-        if let (Some(first), Some(last)) = (surface.first(), surface.last()) {
-            return Ok(HookDecision::WakeDelivery {
-                count: surface.len(),
-                from_offset: first.offset,
-                to_offset: last.offset,
+            return Ok(HookDecision::Silent {
+                reason: "in_flight_grace".to_string(),
             });
         }
+    }
 
-        return Ok(HookDecision::Silent {
-            reason: "in_flight_grace".to_string(),
+    let unread = read_unread(state_dir, watermark)?;
+    if let (Some(first), Some(last)) = (unread.first(), unread.last()) {
+        return Ok(HookDecision::WakeDelivery {
+            count: unread.len(),
+            from_offset: first.offset,
+            to_offset: last.offset,
         });
     }
 
@@ -193,6 +196,29 @@ mod tests {
                 count: 3,
                 from_offset: 1,
                 to_offset: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn hook_check_detects_new_offset_beyond_1000_read_cap_during_grace() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = InboxWriter::open(dir.path()).unwrap();
+        for i in 1..=1000 {
+            writer.append_message(&msg(&format!("m-{i}"))).unwrap();
+        }
+        set_in_flight(dir.path(), 1, 1000, 10_000).unwrap();
+
+        // Append offset 1001 beyond DEFAULT_READ_UNREAD_LIMIT (1000)
+        writer.append_message(&msg("m-1001")).unwrap();
+
+        let dec = evaluate_hook_at(dir.path(), 120, 40_000).unwrap();
+        assert_eq!(
+            dec,
+            HookDecision::WakeDelivery {
+                count: 1,
+                from_offset: 1001,
+                to_offset: 1001,
             }
         );
     }

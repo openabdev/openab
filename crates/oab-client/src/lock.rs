@@ -8,6 +8,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const WAITER_LOCK_FILE: &str = "waiter.lock";
+pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaiterInfo {
@@ -19,6 +20,44 @@ pub fn waiter_lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join(WAITER_LOCK_FILE)
 }
 
+pub fn daemon_lock_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(DAEMON_LOCK_FILE)
+}
+
+fn acquire_exclusive_lock(state_dir: &Path, filename: &str, busy_msg: &str) -> Result<File> {
+    ensure_state_dir(state_dir)?;
+    let path = state_dir.join(filename);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("failed to open lock {}", path.display()))?;
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::WouldBlock {
+            bail!("{busy_msg}");
+        }
+        return Err(err).with_context(|| format!("flock failed on {}", path.display()));
+    }
+
+    let info = WaiterInfo {
+        pid: std::process::id(),
+        started_at_ms: now_ms(),
+    };
+    let json = serde_json::to_string(&info)?;
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    writeln!(file, "{json}")?;
+    file.flush()?;
+
+    Ok(file)
+}
+
 /// Advisory `flock`-backed waiter lock. The kernel releases the lock immediately
 /// on normal exit OR `SIGKILL` (`kill -9`), preventing stale lock files from
 /// falsely reporting a dead waiter as alive.
@@ -28,36 +67,28 @@ pub struct WaiterLock {
 
 impl WaiterLock {
     pub fn acquire(state_dir: &Path) -> Result<Self> {
-        ensure_state_dir(state_dir)?;
-        let path = waiter_lock_path(state_dir);
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("failed to open waiter lock {}", path.display()))?;
+        let file = acquire_exclusive_lock(
+            state_dir,
+            WAITER_LOCK_FILE,
+            "another oab-client wait process is already active",
+        )?;
+        Ok(Self { _file: file })
+    }
+}
 
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::WouldBlock {
-                bail!("another oab-client wait process is already active");
-            }
-            return Err(err).with_context(|| format!("flock failed on {}", path.display()));
-        }
+/// Advisory `flock`-backed single-instance guard for `oab-client daemon` (R2-F4).
+/// Prevents two daemons on the same `state_dir` from minting duplicate offsets.
+pub struct DaemonLock {
+    _file: File,
+}
 
-        let info = WaiterInfo {
-            pid: std::process::id(),
-            started_at_ms: now_ms(),
-        };
-        let json = serde_json::to_string(&info)?;
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        writeln!(file, "{json}")?;
-        file.flush()?;
-
+impl DaemonLock {
+    pub fn acquire(state_dir: &Path) -> Result<Self> {
+        let file = acquire_exclusive_lock(
+            state_dir,
+            DAEMON_LOCK_FILE,
+            "another oab-client daemon is already active on this state_dir",
+        )?;
         Ok(Self { _file: file })
     }
 }
@@ -103,5 +134,15 @@ mod tests {
 
         drop(lock);
         assert!(!is_waiter_alive(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn daemon_lock_rejects_second_instance_and_releases_on_drop() {
+        let dir = TempDir::new().unwrap();
+        let lock1 = DaemonLock::acquire(dir.path()).unwrap();
+        assert!(DaemonLock::acquire(dir.path()).is_err());
+
+        drop(lock1);
+        assert!(DaemonLock::acquire(dir.path()).is_ok());
     }
 }

@@ -9,6 +9,7 @@ pub struct MentionFilter {
     pub role_id: Option<String>,
     pub allow_dm: bool,
     pub allow_all_scopes: bool,
+    pub allow_all_authors: bool,
     pub allowed_authors: Vec<String>,
     pub trusted_bots: Vec<String>,
 }
@@ -40,12 +41,24 @@ pub struct DiscordMessage {
 }
 
 impl MentionFilter {
-    /// Fail-closed startup validation: require explicit `--guild-id` and
-    /// `--channel-id` unless `--allow-all-scopes` is explicitly set.
+    /// Fail-closed startup validation:
+    /// - Requires explicit `--guild-id` and `--channel-id` unless `--allow-all-scopes`
+    ///   is explicitly set (note: `--allow-dm` / `--allow-all-scopes` are intentional
+    ///   overrides for DMs and multi-channel scopes).
+    /// - Requires at least one `--allowed-author` (or `--trusted-bot`) unless
+    ///   `--allow-all-authors` is explicitly set (R2-F2).
     pub fn validate(&self) -> Result<()> {
         if !self.allow_all_scopes && (self.guild_id.is_none() || self.channel_id.is_none()) {
             bail!(
                 "fail-closed: --guild-id and --channel-id are required unless --allow-all-scopes is explicitly set"
+            );
+        }
+        if !self.allow_all_authors
+            && self.allowed_authors.is_empty()
+            && self.trusted_bots.is_empty()
+        {
+            bail!(
+                "fail-closed: at least one --allowed-author (or --trusted-bot) is required unless --allow-all-authors is explicitly set"
             );
         }
         Ok(())
@@ -62,15 +75,14 @@ impl MentionFilter {
             return false;
         }
 
-        // Bot-author trust gate: untrusted bots are always rejected.
+        // Bot-author and human-author trust gates (fail-closed by default).
         if msg.author.bot {
             if !self.trusted_bots.iter().any(|id| id == &msg.author.id) {
                 return false;
             }
-        } else if !self.allowed_authors.is_empty()
+        } else if !self.allow_all_authors
             && !self.allowed_authors.iter().any(|id| id == &msg.author.id)
         {
-            // Non-allowlisted human rejected when sender allowlist is configured.
             return false;
         }
 
@@ -118,7 +130,8 @@ mod tests {
             role_id: Some("role-9".to_string()),
             allow_dm: false,
             allow_all_scopes: false,
-            allowed_authors: vec![],
+            allow_all_authors: false,
+            allowed_authors: vec!["user-42".to_string()],
             trusted_bots: vec![],
         }
     }
@@ -251,5 +264,17 @@ mod tests {
         msg.content = "```<@bot-123>```".to_string();
         msg.mentions.clear();
         assert!(!filter.matches(&msg));
+    }
+
+    #[test]
+    fn fail_closed_when_no_allowed_author_unless_allow_all_authors() {
+        let mut filter = sample_filter();
+        filter.allowed_authors.clear();
+        assert!(filter.validate().is_err());
+        assert!(!filter.matches(&sample_msg()));
+
+        filter.allow_all_authors = true;
+        assert!(filter.validate().is_ok());
+        assert!(filter.matches(&sample_msg()));
     }
 }

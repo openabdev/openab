@@ -1,5 +1,6 @@
 use crate::filter::{DiscordMessage, MentionFilter};
 use crate::inbox::{AppendOutcome, InboxWriter};
+use crate::lock::DaemonLock;
 use crate::token::SecretToken;
 use crate::uds::send_notify;
 use anyhow::{bail, Context, Result};
@@ -285,6 +286,7 @@ enum SessionExit {
 pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
     cfg.filter.validate()?;
     validate_gateway_url(&cfg.gateway_url, cfg.allow_insecure_ws)?;
+    let _daemon_lock = DaemonLock::acquire(&cfg.state_dir)?;
     let mut inbox = InboxWriter::open(&cfg.state_dir)?;
     let mut state = GatewayState::new_with_policy(
         cfg.gateway_url.clone(),

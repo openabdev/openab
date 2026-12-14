@@ -57,7 +57,7 @@ struct TokenArgs {
     #[arg(long, group = "token_source")]
     token_fd: Option<RawFd>,
 
-    /// Read bot token from a file path (e.g. /dev/fd/N or tmpfs secret file).
+    /// Read bot token from a 0600 regular file (e.g. tmpfs secret file; use --token-fd for open descriptors).
     #[arg(long, group = "token_source")]
     token_file: Option<PathBuf>,
 
@@ -117,6 +117,10 @@ struct DaemonArgs {
     /// Explicitly allow running without --guild-id / --channel-id scope restrictions.
     #[arg(long, default_value_t = false)]
     allow_all_scopes: bool,
+
+    /// Explicitly allow any non-bot human author without --allowed-author (fail-closed by default).
+    #[arg(long, default_value_t = false)]
+    allow_all_authors: bool,
 
     /// Optional human author ID allowlist (repeatable). When set, only listed humans trigger.
     #[arg(long = "allowed-author")]
@@ -205,6 +209,7 @@ async fn main() -> Result<()> {
                 role_id: args.role_id,
                 allow_dm: args.allow_dm,
                 allow_all_scopes: args.allow_all_scopes,
+                allow_all_authors: args.allow_all_authors,
                 allowed_authors: args.allowed_authors,
                 trusted_bots: args.trusted_bots,
             };

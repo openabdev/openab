@@ -139,6 +139,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
                 "guild-1",
                 "--channel-id",
                 "chan-1",
+                "--allow-all-authors",
                 "--gateway-url",
                 &gateway_url,
                 "--allow-insecure-gateway-url",
@@ -512,6 +513,7 @@ async fn e2e_f3_seq_not_advanced_on_inbox_write_failure_and_replays_on_resume() 
                 "guild-1",
                 "--channel-id",
                 "chan-1",
+                "--allow-all-authors",
                 "--gateway-url",
                 &gateway_url,
                 "--allow-insecure-gateway-url",
@@ -570,6 +572,26 @@ async fn e2e_f4_trust_boundary_4_cases_and_malicious_fixture_transcript() {
         .unwrap();
     assert!(!fail_closed.status.success());
     assert!(String::from_utf8_lossy(&fail_closed.stderr).contains("fail-closed"));
+
+    // Case 3b (R2-F2): Configured scope but no --allowed-author and no --allow-all-authors fails closed at startup
+    let fail_closed_author = Command::new(bin_path())
+        .args([
+            "daemon",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--bot-id",
+            "bot-123",
+            "--guild-id",
+            "guild-1",
+            "--channel-id",
+            "chan-1",
+            "--token-file",
+            token_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail_closed_author.status.success());
+    assert!(String::from_utf8_lossy(&fail_closed_author.stderr).contains("fail-closed"));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -795,6 +817,7 @@ async fn e2e_f7_gateway_resilience_pre_hello_close_zero_hb_and_malformed_frame()
                 "guild-1",
                 "--channel-id",
                 "chan-1",
+                "--allow-all-authors",
                 "--gateway-url",
                 &gateway_url,
                 "--allow-insecure-gateway-url",
@@ -952,6 +975,7 @@ async fn e2e_er1_reconnect_op7_op9_true_then_false_switches_resume_url_and_deliv
                 "guild-1",
                 "--channel-id",
                 "chan-1",
+                "--allow-all-authors",
                 "--gateway-url",
                 &gateway_url,
                 "--allow-insecure-gateway-url",
@@ -1051,6 +1075,7 @@ async fn e2e_er3_wait_timeout_exit_124_and_token_fd_cross_process_spawn() {
                 "guild-1",
                 "--channel-id",
                 "chan-1",
+                "--allow-all-authors",
                 "--gateway-url",
                 &gateway_url,
                 "--allow-insecure-gateway-url",
@@ -1069,5 +1094,96 @@ async fn e2e_er3_wait_timeout_exit_124_and_token_fd_cross_process_spawn() {
         .unwrap()
         .unwrap();
     assert_eq!(received_token, "inherited-pipe-token");
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_r2_f4_second_daemon_on_same_state_dir_fails_fast() {
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "mock-tok-r2-f4");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{addr}/?v=10&encoding=json");
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "s-r2f4"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let _daemon1 = ChildGuard(
+        Command::new(bin_path())
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--guild-id",
+                "guild-1",
+                "--channel-id",
+                "chan-1",
+                "--allow-all-authors",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    // Wait for daemon1 to acquire daemon.lock
+    let lock_path = oab_client::lock::daemon_lock_path(state_dir.path());
+    for _ in 0..40 {
+        if lock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(lock_path.exists(), "daemon.lock must be created by daemon1");
+
+    // Second daemon on the same state_dir MUST fail fast before connecting
+    let daemon2 = Command::new(bin_path())
+        .args([
+            "daemon",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--bot-id",
+            "bot-123",
+            "--guild-id",
+            "guild-1",
+            "--channel-id",
+            "chan-1",
+            "--allow-all-authors",
+            "--gateway-url",
+            &gateway_url,
+            "--allow-insecure-gateway-url",
+            "--token-file",
+            token_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!daemon2.status.success());
+    let stderr = String::from_utf8_lossy(&daemon2.stderr);
+    assert!(
+        stderr.contains("another oab-client daemon is already active"),
+        "unexpected stderr: {stderr}"
+    );
     server.abort();
 }

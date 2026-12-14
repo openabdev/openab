@@ -126,11 +126,14 @@ impl InboxWriter {
         ensure_state_dir(state_dir)?;
         let path = inbox_path(state_dir);
         let max_offset = recover_and_scan_max_offset(&path)?;
+        let watermark = read_watermark(state_dir)?;
         let (file_bytes, event_count) = inbox_stats(&path)?;
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             path,
-            next_offset: max_offset + 1,
+            // Seed above both the file max and persisted watermark so compaction-to-empty
+            // followed by restart never rewinds next_offset <= watermark (R2-F1).
+            next_offset: max_offset.max(watermark) + 1,
             event_count,
             file_bytes,
             limits,
@@ -405,7 +408,9 @@ pub fn read_watermark(state_dir: &Path) -> Result<u64> {
 /// Backward `ack` (< current watermark) is intentionally permitted as a
 /// redelivery tool. ONLY `oab-client ack` calls this.
 pub fn ack_offset(state_dir: &Path, requested: u64) -> Result<AckResult> {
-    let max_offset = scan_max_offset(&inbox_path(state_dir))?;
+    let file_max = scan_max_offset(&inbox_path(state_dir))?;
+    let current_watermark = read_watermark(state_dir)?;
+    let max_offset = file_max.max(current_watermark);
     let clamped = requested > max_offset;
     let effective = requested.min(max_offset);
     if clamped {
@@ -466,6 +471,16 @@ pub fn read_unread_bounded(
     limit: usize,
 ) -> Result<Vec<InboxEvent>> {
     read_inbox_events(&inbox_path(state_dir), watermark, Some(limit))
+}
+
+/// Read unread events strictly after `after_offset` (up to `limit`), allowing
+/// `hook-check` to detect new events beyond `DEFAULT_READ_UNREAD_LIMIT` (R2-F3).
+pub fn read_unread_after(
+    state_dir: &Path,
+    after_offset: u64,
+    limit: usize,
+) -> Result<Vec<InboxEvent>> {
+    read_inbox_events(&inbox_path(state_dir), after_offset, Some(limit))
 }
 
 fn read_inbox_events(path: &Path, watermark: u64, limit: Option<usize>) -> Result<Vec<InboxEvent>> {
@@ -752,5 +767,83 @@ mod tests {
 
         clear_or_advance_in_flight(dir.path(), 3).unwrap();
         assert_eq!(read_in_flight(dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn compaction_executes_when_watermark_set_and_retains_only_unacked() {
+        let dir = TempDir::new().unwrap();
+        let limits = InboxLimits {
+            max_content_bytes: 1024,
+            max_inbox_bytes: 1024 * 1024,
+            max_inbox_events: 3,
+        };
+        let mut writer = InboxWriter::open_with_limits(dir.path(), limits).unwrap();
+        writer.append_message(&msg("m1", "one")).unwrap();
+        writer.append_message(&msg("m2", "two")).unwrap();
+        writer.append_message(&msg("m3", "three")).unwrap();
+        let size_before = fs::metadata(inbox_path(dir.path())).unwrap().len();
+
+        // Ack all 3 -> watermark = 3
+        ack_offset(dir.path(), 3).unwrap();
+
+        // Appending 4th message triggers compaction of acked 1..=3, retaining only offset 4
+        let ev4 = match writer.append_message_bounded(&msg("m4", "four")).unwrap() {
+            AppendOutcome::Appended(ev) => ev,
+            AppendOutcome::DroppedCap => panic!("expected compaction to free space for offset 4"),
+        };
+        assert_eq!(ev4.offset, 4);
+        let size_after = fs::metadata(inbox_path(dir.path())).unwrap().len();
+        assert!(size_after < size_before);
+
+        let all = read_unread(dir.path(), 0).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].offset, 4);
+    }
+
+    #[test]
+    fn compaction_to_empty_then_restart_preserves_monotonic_next_offset_above_watermark() {
+        let dir = TempDir::new().unwrap();
+        let limits = InboxLimits {
+            max_content_bytes: 1024,
+            max_inbox_bytes: 1024 * 1024,
+            max_inbox_events: 3,
+        };
+        {
+            let mut writer = InboxWriter::open_with_limits(dir.path(), limits).unwrap();
+            writer.append_message(&msg("m1", "one")).unwrap();
+            writer.append_message(&msg("m2", "two")).unwrap();
+            ack_offset(dir.path(), 2).unwrap();
+            // Compact inbox to empty (simulating all events acked + compacted)
+            writer.enforce_cap_if_needed().unwrap();
+            assert_eq!(fs::metadata(inbox_path(dir.path())).unwrap().len(), 0);
+        }
+
+        // Restart writer on empty inbox.jsonl with watermark=2 -> next_offset MUST be 3 (> 2)
+        let mut writer2 = InboxWriter::open_with_limits(dir.path(), limits).unwrap();
+        assert_eq!(writer2.next_offset(), 3);
+        let ev3 = writer2.append_message(&msg("m3", "three")).unwrap();
+        assert_eq!(ev3.offset, 3);
+
+        let unread = read_unread(dir.path(), read_watermark(dir.path()).unwrap()).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].offset, 3);
+        assert_eq!(unread[0].content, "three");
+    }
+
+    #[test]
+    fn multibyte_utf8_content_truncates_on_char_boundary_with_marker() {
+        let dir = TempDir::new().unwrap();
+        let limits = InboxLimits {
+            max_content_bytes: 24,
+            max_inbox_bytes: 1024 * 1024,
+            max_inbox_events: 100,
+        };
+        let mut writer = InboxWriter::open_with_limits(dir.path(), limits).unwrap();
+        // 4-byte emojis + 3-byte CJK chars exceeding 24 bytes
+        let multibyte = "🦀🔥🚀你好世界測試";
+        let ev = writer.append_message(&msg("m-utf8", multibyte)).unwrap();
+        assert!(ev.content.len() <= 24);
+        assert!(ev.content.ends_with("...[truncated]"));
+        assert!(std::str::from_utf8(ev.content.as_bytes()).is_ok());
     }
 }
