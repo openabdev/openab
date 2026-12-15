@@ -8,7 +8,7 @@ use oab_client::lock::{is_waiter_alive, WatermarkLock};
 use oab_client::uds::{notify_socket_path, send_notify};
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -238,7 +238,8 @@ fn spawn_forward_key(
     let key_file = state_dir.join("webhook.key");
     fs::write(&url_file, format!("{url}\n")).unwrap();
     fs::write(&key_file, format!("{KEY}\n")).unwrap();
-    // `load_token` refuses key files readable by group or others.
+    // Both secret files are refused when readable by group or others.
+    fs::set_permissions(&url_file, fs::Permissions::from_mode(0o600)).unwrap();
     fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
     let mut cmd = Command::new(bin_path());
     cmd.args(["forward", "--state-dir"])
@@ -917,6 +918,7 @@ fn zero_or_inverted_timing_flags_are_rejected() {
     let dir = TempDir::new().unwrap();
     let url_file = dir.path().join("webhook.url");
     fs::write(&url_file, "https://example.invalid/hook\n").unwrap();
+    fs::set_permissions(&url_file, fs::Permissions::from_mode(0o600)).unwrap();
     for bad in [
         &["--timeout-secs", "0"][..],
         &["--recheck-secs", "0"][..],
@@ -944,4 +946,147 @@ fn zero_or_inverted_timing_flags_are_rejected() {
             "{bad:?}: waiter.lock was created"
         );
     }
+}
+
+#[test]
+fn webhook_url_file_readable_by_others_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let url_file = dir.path().join("webhook.url");
+    let secret = "https://h.example/hooks/secret-path-123?sig=secret-query-456";
+    fs::write(&url_file, format!("{secret}\n")).unwrap();
+    // Set explicitly so a restrictive umask cannot weaken the test.
+    fs::set_permissions(&url_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut child = Command::new(bin_path())
+        .args(["forward", "--state-dir"])
+        .arg(dir.path())
+        .arg("--webhook-url-file")
+        .arg(&url_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A refused file ends the process at once; one that is accepted would
+    // leave `forward` idling, so fail on a deadline instead of hanging.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("forward accepted a URL file readable by others");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("webhook URL file") && stderr.contains("overly permissive mode 0644"),
+        "{stderr}"
+    );
+    for leak in ["secret-path-123", "secret-query-456", "h.example"] {
+        assert!(!stderr.contains(leak), "stderr leaks {leak}: {stderr}");
+    }
+    assert!(!dir.path().join("waiter.lock").exists());
+}
+
+#[tokio::test]
+async fn operator_rewind_during_in_flight_post_is_replayed() {
+    let dir = TempDir::new().unwrap();
+    for id in ["m-1", "m-2", "m-3", "m-4", "m-5"] {
+        append_mention(dir.path(), id, "hi");
+    }
+    // m-1..m-4 were delivered earlier.
+    write_watermark(dir.path(), 4).unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (url, mut rx) = mock_webhook(vec![
+        Reply::Gated(gate.clone(), 200),
+        Reply::Status(200, vec![]),
+    ])
+    .await;
+    let mut fwd = spawn_forward(dir.path(), &url, 30);
+    let logs = stderr_lines(&mut fwd);
+    let first = recv(&mut rx).await;
+    assert_eq!(first.body["message_id"], "m-5");
+
+    // While m-5's POST is held, the operator asks for a replay from m-2.
+    run_ack(dir.path(), 1);
+    assert_eq!(read_watermark(dir.path()).unwrap(), 1);
+    gate.notify_one();
+
+    // The 2xx for m-5 must not erase the rewind: m-2..m-5 are sent again.
+    wait_line(&logs, "operator moved the watermark back").await;
+    for id in ["m-2", "m-3", "m-4", "m-5"] {
+        let r = recv(&mut rx).await;
+        assert_eq!(r.body["message_id"], id);
+        assert_eq!(
+            r.header("idempotency-key"),
+            Some(format!("discord:{id}").as_str())
+        );
+    }
+    assert_eq!(
+        first.header("idempotency-key"),
+        Some("discord:m-5"),
+        "both deliveries of m-5 carry the same key"
+    );
+    wait_watermark(dir.path(), 5).await;
+    wait_line(&logs, IDLE).await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn operator_rewind_while_waiting_to_retry_is_replayed() {
+    let dir = TempDir::new().unwrap();
+    for id in ["m-1", "m-2", "m-3"] {
+        append_mention(dir.path(), id, "hi");
+    }
+    write_watermark(dir.path(), 2).unwrap();
+    // m-3 gets a 503 with a long Retry-After; everything after succeeds.
+    let (url, mut rx) = mock_webhook(vec![
+        Reply::Status(503, vec![("retry-after", "2")]),
+        Reply::Status(200, vec![]),
+    ])
+    .await;
+    let mut fwd = spawn_forward(dir.path(), &url, 30);
+    let logs = stderr_lines(&mut fwd);
+    assert_eq!(recv(&mut rx).await.body["message_id"], "m-3");
+    wait_line(&logs, "retrying").await;
+
+    run_ack(dir.path(), 1);
+    // After the current retry wait (not after m-3 finally succeeds), forward
+    // abandons m-3 and replays from m-2; m-3 keeps its key.
+    wait_line(&logs, "operator moved the watermark back").await;
+    for id in ["m-2", "m-3"] {
+        let r = recv(&mut rx).await;
+        assert_eq!(r.body["message_id"], id);
+        assert_eq!(
+            r.header("idempotency-key"),
+            Some(format!("discord:{id}").as_str())
+        );
+    }
+    wait_watermark(dir.path(), 3).await;
+    wait_line(&logs, IDLE).await;
+    assert!(rx.try_recv().is_err());
+}
+
+/// Run the real `oab-client ack` binary.
+fn run_ack(state_dir: &Path, offset: u64) {
+    let out = Command::new(bin_path())
+        .args(["ack", "--state-dir"])
+        .arg(state_dir)
+        .arg(offset.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

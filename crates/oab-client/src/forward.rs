@@ -16,7 +16,15 @@
 //!   the watermark past an event only after the receiver answered `2xx`, and
 //!   never moves it backwards. An operator may still move it with
 //!   `oab-client ack` (to skip an event, or to replay); `forward` re-reads it
-//!   before every event. All watermark writes are serialized by
+//!   before every event. If the operator moves it back below the value the
+//!   current event was selected from, while that event is in flight or
+//!   waiting to retry, `forward` does not ack the event and restarts from the
+//!   operator's watermark, so the rewound range (that event included) is
+//!   delivered again, as far as its records are still in the inbox: the
+//!   daemon's capacity compaction drops events at or below the watermark it
+//!   reads, and does so without [`WatermarkLock`], so a rewind into history
+//!   it already removed (or removes concurrently) cannot be replayed.
+//!   All watermark writes are serialized by
 //!   [`WatermarkLock`]. Any answer that is neither success nor retryable stops
 //!   the process without an ack, so a misconfiguration never silently drops
 //!   events.
@@ -224,7 +232,27 @@ pub fn backoff_delay(attempt: u32, min: Duration, max: Duration) -> Duration {
 #[derive(Debug)]
 pub enum Delivery {
     Acked,
-    Stopped { http_status: u16 },
+    Stopped {
+        http_status: u16,
+    },
+    /// An operator moved the watermark back below the value this event was
+    /// selected from while it was waiting to retry; the event is abandoned
+    /// and selection restarts from disk.
+    Rewound {
+        watermark: u64,
+    },
+}
+
+/// What the forward-only ack did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AckOutcome {
+    /// The watermark now points at the delivered event.
+    Advanced,
+    /// An operator had already acked at or past the event; left unchanged.
+    AlreadyPast,
+    /// An operator moved the watermark below the value the event was
+    /// selected from; left unchanged so the rewound range is replayed.
+    Rewound { watermark: u64 },
 }
 
 /// Why `run_forward` returned.
@@ -323,48 +351,62 @@ fn transport_error_kind(e: reqwest::Error) -> String {
 
 /// Deliver one event, retrying transient failures until it is acked or
 /// stopped. Returns `None` on shutdown (during the request or a retry wait).
+/// POST `event` until it is accepted, rejected, rewound or interrupted
+/// (`Ok(None)`). `selected_from` is the watermark `event` was selected from.
 async fn deliver(
     client: &reqwest::Client,
     cfg: &ForwardConfig,
     event: &InboxEvent,
+    selected_from: u64,
     shutdown: &Shutdown,
-) -> Option<Delivery> {
+) -> Result<Option<Delivery>> {
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
         let (outcome, status, detail) = tokio::select! {
             r = post_once(client, cfg, event) => r,
-            _ = shutdown.wait() => return None,
+            _ = shutdown.wait() => return Ok(None),
         };
         match outcome {
             Outcome::Ack => {
                 tracing::info!(offset = event.offset, attempt, target = %cfg.url.redacted(), "{detail}: delivered");
-                return Some(Delivery::Acked);
+                return Ok(Some(Delivery::Acked));
             }
             Outcome::Stop => {
                 tracing::error!(offset = event.offset, attempt, target = %cfg.url.redacted(), "{detail}: not retryable, stopping without ack");
-                return Some(Delivery::Stopped {
+                return Ok(Some(Delivery::Stopped {
                     http_status: status.unwrap_or(0),
-                });
+                }));
             }
             Outcome::Retry(after) => {
                 let delay = retry_delay(after, attempt - 1, cfg.min_backoff, cfg.max_backoff);
                 tracing::warn!(offset = event.offset, attempt, delay_ms = delay.as_millis() as u64, target = %cfg.url.redacted(), "{detail}: retrying");
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
-                    _ = shutdown.wait() => return None,
+                    _ = shutdown.wait() => return Ok(None),
+                }
+                // Checked after each retry wait, so an operator rewind is
+                // replayed after the current wait instead of only once this
+                // event finally succeeds. Moving the watermark forward does
+                // not cancel the in-flight event.
+                let watermark = read_watermark(&cfg.state_dir)?;
+                if watermark < selected_from {
+                    return Ok(Some(Delivery::Rewound { watermark }));
                 }
             }
         }
     }
 }
 
-/// Advance the watermark to `offset` unless it is already at or past it
-/// (an operator may run `oab-client ack` concurrently). The read-check-write
-/// runs under [`WatermarkLock`].
-pub fn ack_forward(state_dir: &Path, offset: u64) -> Result<bool> {
+/// Advance the watermark to `offset`, the event delivered after selecting it
+/// from watermark `selected_from`. An operator may run `oab-client ack`
+/// concurrently: the watermark is left alone if it is already at or past
+/// `offset`, or if it was moved back below `selected_from` (a replay request
+/// that must not be overwritten). The read-check-write runs under
+/// [`WatermarkLock`].
+pub fn ack_forward(state_dir: &Path, selected_from: u64, offset: u64) -> Result<AckOutcome> {
     let guard = WatermarkLock::acquire(state_dir)?;
-    ack_under_lock(&guard, state_dir, offset)
+    ack_under_lock(&guard, state_dir, selected_from, offset)
 }
 
 /// Like [`ack_forward`], but waits for the lock without blocking the runtime
@@ -372,16 +414,17 @@ pub fn ack_forward(state_dir: &Path, offset: u64) -> Result<bool> {
 /// event is re-sent on the next run).
 pub async fn ack_forward_cancellable(
     state_dir: &Path,
+    selected_from: u64,
     offset: u64,
     shutdown: &Shutdown,
-) -> Result<Option<bool>> {
+) -> Result<Option<AckOutcome>> {
     let mut logged = false;
     loop {
         if shutdown.requested() {
             return Ok(None);
         }
         if let Some(guard) = WatermarkLock::try_acquire(state_dir)? {
-            return ack_under_lock(&guard, state_dir, offset).map(Some);
+            return ack_under_lock(&guard, state_dir, selected_from, offset).map(Some);
         }
         if !logged {
             tracing::debug!(offset, "watermark lock busy; waiting");
@@ -394,14 +437,32 @@ pub async fn ack_forward_cancellable(
     }
 }
 
-fn ack_under_lock(_guard: &WatermarkLock, state_dir: &Path, offset: u64) -> Result<bool> {
+fn ack_under_lock(
+    _guard: &WatermarkLock,
+    state_dir: &Path,
+    selected_from: u64,
+    offset: u64,
+) -> Result<AckOutcome> {
     let current = read_watermark(state_dir)?;
-    if offset <= current {
-        return Ok(false);
+    if current < selected_from {
+        return Ok(AckOutcome::Rewound { watermark: current });
     }
+    if offset <= current {
+        return Ok(AckOutcome::AlreadyPast);
+    }
+    // selected_from <= current < offset: `offset` is the first event after
+    // `selected_from`, so no event lies between `current` and `offset`.
     write_watermark(state_dir, offset)?;
     clear_or_advance_in_flight(state_dir, offset)?;
-    Ok(true)
+    Ok(AckOutcome::Advanced)
+}
+
+fn log_rewind(offset: u64, watermark: u64) {
+    tracing::warn!(
+        offset,
+        watermark,
+        "operator moved the watermark back during delivery; not acking, replaying from it"
+    );
 }
 
 /// Deliver every unread event in offset order. Returns `Some(exit)` when the
@@ -422,14 +483,16 @@ async fn drain(
         let Some(event) = unread.into_iter().next() else {
             return Ok(None);
         };
-        match deliver(client, cfg, &event, shutdown).await {
+        match deliver(client, cfg, &event, watermark, shutdown).await? {
             None => return Ok(Some(ForwardExit::Interrupted)),
+            Some(Delivery::Rewound { watermark: now }) => log_rewind(event.offset, now),
             Some(Delivery::Acked) => {
-                if ack_forward_cancellable(&cfg.state_dir, event.offset, shutdown)
+                match ack_forward_cancellable(&cfg.state_dir, watermark, event.offset, shutdown)
                     .await?
-                    .is_none()
                 {
-                    return Ok(Some(ForwardExit::Interrupted));
+                    None => return Ok(Some(ForwardExit::Interrupted)),
+                    Some(AckOutcome::Rewound { watermark: now }) => log_rewind(event.offset, now),
+                    Some(AckOutcome::Advanced | AckOutcome::AlreadyPast) => {}
                 }
             }
             Some(Delivery::Stopped { http_status }) => {
@@ -598,7 +661,7 @@ mod tests {
                 let path = path.clone();
                 std::thread::spawn(move || {
                     for i in 0..50u64 {
-                        ack_forward(&path, off(t, i)).unwrap();
+                        ack_forward(&path, 0, off(t, i)).unwrap();
                         let w = read_watermark(&path).unwrap();
                         assert!(w >= off(t, i), "watermark {w} behind ack {}", off(t, i));
                     }
@@ -618,12 +681,31 @@ mod tests {
     #[test]
     fn ack_forward_only_moves_forward() {
         let dir = tempfile::TempDir::new().unwrap();
-        assert!(ack_forward(dir.path(), 3).unwrap());
+        assert_eq!(ack_forward(dir.path(), 0, 3).unwrap(), AckOutcome::Advanced);
         assert_eq!(read_watermark(dir.path()).unwrap(), 3);
         // An operator acked further meanwhile: do not move it back.
         write_watermark(dir.path(), 7).unwrap();
-        assert!(!ack_forward(dir.path(), 5).unwrap());
+        assert_eq!(
+            ack_forward(dir.path(), 3, 5).unwrap(),
+            AckOutcome::AlreadyPast
+        );
         assert_eq!(read_watermark(dir.path()).unwrap(), 7);
+    }
+
+    #[test]
+    fn ack_forward_keeps_an_operator_rewind() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Event 5 was selected from watermark 4; the operator then rewound to 1.
+        write_watermark(dir.path(), 1).unwrap();
+        assert_eq!(
+            ack_forward(dir.path(), 4, 5).unwrap(),
+            AckOutcome::Rewound { watermark: 1 }
+        );
+        assert_eq!(read_watermark(dir.path()).unwrap(), 1);
+        // A watermark between the selection point and the event still advances.
+        write_watermark(dir.path(), 4).unwrap();
+        assert_eq!(ack_forward(dir.path(), 4, 5).unwrap(), AckOutcome::Advanced);
+        assert_eq!(read_watermark(dir.path()).unwrap(), 5);
     }
 
     #[test]

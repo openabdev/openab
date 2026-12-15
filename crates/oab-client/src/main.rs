@@ -8,7 +8,7 @@ use oab_client::inbox::{
     ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
 use oab_client::lock::{WaiterLock, WatermarkLock};
-use oab_client::token::{load_token, TokenSource};
+use oab_client::token::{load_token, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
 use std::os::fd::RawFd;
@@ -201,7 +201,9 @@ struct ForwardArgs {
     state_dir: PathBuf,
 
     /// File holding the webhook URL. The path and query may carry a
-    /// credential, so only scheme and host are ever logged.
+    /// credential, so only scheme and host are ever logged. Checked like the
+    /// key file: a regular file (not a symlink) owned by you, with no group
+    /// or other permission bits (e.g. 0600 or 0400), at most 8 KiB.
     #[arg(long)]
     webhook_url_file: PathBuf,
 
@@ -209,7 +211,8 @@ struct ForwardArgs {
     #[arg(long, group = "webhook_key")]
     webhook_key_fd: Option<RawFd>,
 
-    /// Read the webhook bearer key from a file path.
+    /// Read the webhook bearer key from a file path (same checks as
+    /// --webhook-url-file).
     #[arg(long, group = "webhook_key")]
     webhook_key_file: Option<PathBuf>,
 
@@ -324,12 +327,8 @@ async fn run_forward_cmd(args: ForwardArgs) -> Result<i32> {
     }
     // Armed before anything else so a signal is never lost mid-request.
     let shutdown = Shutdown::install()?;
-    let raw_url = std::fs::read_to_string(&args.webhook_url_file).with_context(|| {
-        format!(
-            "failed to read webhook URL file {}",
-            args.webhook_url_file.display()
-        )
-    })?;
+    // Same checks as the key file: the URL can carry the receiver credential.
+    let raw_url = read_secret_file(&args.webhook_url_file, "webhook URL file")?;
     let url = WebhookUrl::parse(&raw_url, args.allow_insecure_loopback_http)?;
     drop(raw_url);
     let key = match (args.webhook_key_fd, &args.webhook_key_file) {
