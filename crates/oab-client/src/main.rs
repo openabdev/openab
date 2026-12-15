@@ -299,14 +299,10 @@ struct ReplyArgs {
     /// Reply text (max 2000 characters).
     #[arg(long)]
     content: String,
-
-    /// HTTP CONNECT egress proxy for the Discord REST call. Overrides the
-    /// proxy environment variables, which are used when this is absent.
-    #[arg(long)]
-    proxy_url: Option<String>,
-
-    #[command(flatten)]
-    token: TokenArgs,
+    // Deliberately NO token-source or proxy flags: the send commands read
+    // the token source the daemon recorded in client_config.json, so a
+    // caller cannot redirect the token fetch (or the vending client key)
+    // to an endpoint of its choosing.
 }
 
 #[derive(Args, Debug)]
@@ -324,13 +320,7 @@ struct TypingArgs {
     /// stopping early once a reply for the offset is recorded as sent.
     #[arg(long)]
     sustain_secs: Option<u64>,
-
-    /// HTTP CONNECT egress proxy for the Discord REST call.
-    #[arg(long)]
-    proxy_url: Option<String>,
-
-    #[command(flatten)]
-    token: TokenArgs,
+    // No token-source or proxy flags either — see ReplyArgs.
 }
 
 #[derive(Args, Debug)]
@@ -425,6 +415,16 @@ async fn main() -> Result<()> {
             let source = args.token.to_source()?;
             let token =
                 load_token_async(&source, args.proxy_url.as_ref().map(|u| u.as_str())).await?;
+            // Record the token-source shape for the send commands:
+            // reply/typing read client_config.json and take no token
+            // flags of their own (by design — see client_config.rs).
+            if let Err(e) = oab_client::client_config::record_client_config(
+                &args.state_dir,
+                &source,
+                args.proxy_url.as_ref().map(|u| u.as_str()),
+            ) {
+                eprintln!("warning: failed to record client config for reply/typing: {e:#}");
+            }
             let cfg = DaemonConfig {
                 gateway_url: args.gateway_url,
                 token,
@@ -463,29 +463,16 @@ async fn main() -> Result<()> {
             );
         }
         Commands::Reply(args) => {
-            let source = args.token.to_source()?;
-            let code = oab_client::reply::run_reply(
-                &args.state_dir,
-                args.offset,
-                &args.content,
-                &source,
-                args.proxy_url.as_deref(),
-            )
-            .await?;
+            let code =
+                oab_client::reply::run_reply(&args.state_dir, args.offset, &args.content).await?;
             if code != 0 {
                 std::process::exit(code);
             }
         }
         Commands::Typing(args) => {
-            let source = args.token.to_source()?;
-            let code = oab_client::reply::run_typing(
-                &args.state_dir,
-                args.offset,
-                &source,
-                args.proxy_url.as_deref(),
-                args.sustain_secs,
-            )
-            .await?;
+            let code =
+                oab_client::reply::run_typing(&args.state_dir, args.offset, args.sustain_secs)
+                    .await?;
             if code != 0 {
                 std::process::exit(code);
             }

@@ -68,8 +68,13 @@ flowchart TB
   the target event from the daemon-written inbox, binds the author from
   that record, and refuses to send if the author is not trusted. The agent
   supplies only an offset and the text; it cannot widen the list or claim
-  a different author. Every send and every refusal is written to
-  `reply_audit.jsonl`.
+  a different author. Every attempt — sent, refused, or lost in
+  transport — is written to `reply_audit.jsonl`.
+- **Send commands take no credential configuration.** `reply` / `typing`
+  accept no token-source or proxy flags at all: they read the token
+  source the daemon recorded in `client_config.json` at startup. A
+  caller therefore cannot redirect the token fetch — or the vending
+  client key — to an endpoint of its choosing.
 
 ## Token sources (exactly one)
 
@@ -130,7 +135,14 @@ oab-client daemon --trusted-sender 845835116920307722 …
 ```
 
 - Missing file = empty list. A malformed file fails closed at startup.
-- `reply` reads the file only — no flag can widen it at send time.
+- `reply` reads the file only — no flag can widen it at send time — and
+  reads it with secret-file discipline (owner must match, mode 0600,
+  symlinks/FIFOs refused): the file is the send path's trust anchor.
+- The daemon records its token-source shape (never a secret value) in
+  `client_config.json` (0600) at startup; `reply` / `typing` reuse it.
+  An inherited-fd source cannot be reused by a later process and is
+  recorded as unavailable — the send commands then refuse with an
+  explanation.
 - With an empty combined list, the gate is off and only the author
   allowlist applies (the pre-existing behaviour).
 
@@ -140,8 +152,14 @@ Sandboxed hosts often reach the internet only through an HTTP proxy. The
 Gateway connection honours `--proxy-url` or the standard
 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` variables
 (first non-empty wins), with `NO_PROXY` / `no_proxy` bypass for the
-Gateway host. The CONNECT tunnel is set up first; TLS to Discord stays
-end-to-end inside it. No proxy configured = direct connection, unchanged.
+target host. The vending fetch and the Discord REST sends honour the
+same resolution. The CONNECT tunnel is set up first; TLS then runs to
+the target inside it. One documented caveat: the hand-rolled HTTPS
+clients trust the host's native root store in addition to webpki roots
+(so TLS-intercepting egress proxies with a locally installed CA work) —
+in such an environment the proxy operator is inside the trust base for
+token-bearing traffic. No proxy configured = direct connection,
+unchanged.
 
 ## Commands
 
@@ -157,5 +175,6 @@ end-to-end inside it. No proxy configured = direct connection, unchanged.
 ## State dir
 
 `inbox.jsonl` (append-only events), `watermark`, `notify.sock`,
-`daemon.lock`, `trusted_senders.json`, `reply_audit.jsonl`. State is
-local files only; the daemon is the single writer of the inbox.
+`daemon.lock`, `trusted_senders.json`, `reply_audit.jsonl`,
+`client_config.json`. State is local files only; the daemon is the
+single writer of the inbox.

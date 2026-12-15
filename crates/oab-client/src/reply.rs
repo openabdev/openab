@@ -7,9 +7,12 @@
 //! (`trusted_senders.json` in the state dir). Untrusted events are
 //! refused before any network call and written to the audit log.
 //!
-//! The bot token comes from the ordinary token sources (fd / file /
-//! vendor, #1662) and is used only inside this process. Every attempt —
-//! sent or denied — appends one line to `reply_audit.jsonl`.
+//! The bot token comes from the token source the *daemon* recorded in
+//! `client_config.json` (see `client_config`): this command accepts no
+//! token-source or proxy flags, so a caller cannot redirect the token
+//! fetch — or the vending client key — to an endpoint of its choosing.
+//! Every attempt — sent, refused, or lost in transport — appends one
+//! line to `reply_audit.jsonl`.
 
 use anyhow::{bail, Context, Result};
 use serde_json::json;
@@ -17,10 +20,11 @@ use std::path::Path;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::client_config::load_client_config;
 use crate::inbox::{inbox_path, now_ms, InboxEvent};
 use crate::proxy;
-use crate::token::{load_token_async, SecretToken, TokenSource};
-use crate::trusted::{load_trusted_senders, reply_allowed};
+use crate::token::{load_token_async, SecretToken};
+use crate::trusted::{load_trusted_senders_strict, reply_allowed};
 
 pub const REPLY_AUDIT_FILE: &str = "reply_audit.jsonl";
 /// Discord's per-message content cap (chars).
@@ -66,13 +70,35 @@ fn append_audit(state_dir: &Path, entry: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-pub async fn run_reply(
+/// Audit an attempt outcome on a best-effort basis: used on failure
+/// paths, where the original error must reach the caller even if the
+/// audit write itself fails (the failure is still logged to stderr).
+fn audit_best_effort(
     state_dir: &Path,
-    offset: u64,
-    content: &str,
-    source: &TokenSource,
-    proxy_url: Option<&str>,
-) -> Result<i32> {
+    event: &InboxEvent,
+    outcome: &str,
+    http_status: Option<u32>,
+    error: Option<&anyhow::Error>,
+) {
+    let mut entry = json!({
+        "ts_ms": now_ms(),
+        "offset": event.offset,
+        "message_id": event.message_id,
+        "author_id": event.author_id,
+        "outcome": outcome,
+    });
+    if let Some(status) = http_status {
+        entry["http_status"] = json!(status);
+    }
+    if let Some(e) = error {
+        entry["error"] = json!(format!("{e:#}"));
+    }
+    if let Err(ae) = append_audit(state_dir, entry) {
+        tracing::warn!(error = %ae, outcome, "failed to write reply audit entry");
+    }
+}
+
+pub async fn run_reply(state_dir: &Path, offset: u64, content: &str) -> Result<i32> {
     if content.trim().is_empty() {
         bail!("reply content must not be empty");
     }
@@ -83,8 +109,9 @@ pub async fn run_reply(
         .with_context(|| format!("no inbox event at offset {offset}"))?;
 
     // The gate: author comes from the stored event; the list comes from
-    // the operator-written file. Neither is caller-controlled.
-    let trusted = load_trusted_senders(state_dir, &[])?;
+    // the operator-written file, read with secret-file discipline.
+    // Neither is caller-controlled.
+    let trusted = load_trusted_senders_strict(state_dir)?;
     if !reply_allowed(&event, &trusted) {
         append_audit(
             state_dir,
@@ -108,28 +135,60 @@ pub async fn run_reply(
         return Ok(EXIT_DENIED);
     }
 
-    let token = load_token_async(source, proxy_url).await?;
-    let sent_id = post_reply(&token, &event, content, proxy_url).await?;
-    append_audit(
-        state_dir,
-        json!({
-            "ts_ms": now_ms(),
-            "offset": event.offset,
-            "message_id": event.message_id,
-            "author_id": event.author_id,
-            "outcome": "sent",
-            "sent_message_id": sent_id,
-        }),
-    )?;
-    println!(
-        "{}",
-        json!({
-            "status": "sent",
-            "offset": event.offset,
-            "message_id": sent_id,
-        })
-    );
-    Ok(EXIT_SENT)
+    // Past the gate, every failure is audited before the error returns:
+    // a send attempt must never escape the audit log (review F4).
+    let (cfg, source) = match load_client_config(state_dir)
+        .and_then(|c| c.token_source.to_source().map(|s| (c, s)))
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            audit_best_effort(state_dir, &event, "token_fetch_failed", None, Some(&e));
+            return Err(e);
+        }
+    };
+    let proxy_url = cfg.proxy_url.as_deref();
+    let token = match load_token_async(&source, proxy_url).await {
+        Ok(t) => t,
+        Err(e) => {
+            audit_best_effort(state_dir, &event, "token_fetch_failed", None, Some(&e));
+            return Err(e);
+        }
+    };
+    match post_reply(&token, &event, content, proxy_url).await {
+        Ok(PostOutcome::Sent(sent_id)) => {
+            append_audit(
+                state_dir,
+                json!({
+                    "ts_ms": now_ms(),
+                    "offset": event.offset,
+                    "message_id": event.message_id,
+                    "author_id": event.author_id,
+                    "outcome": "sent",
+                    "sent_message_id": sent_id,
+                }),
+            )?;
+            println!(
+                "{}",
+                json!({
+                    "status": "sent",
+                    "offset": event.offset,
+                    "message_id": sent_id,
+                })
+            );
+            Ok(EXIT_SENT)
+        }
+        Ok(PostOutcome::Refused(status)) => {
+            audit_best_effort(state_dir, &event, "send_failed", Some(status), None);
+            bail!("Discord refused the reply (HTTP {status})");
+        }
+        Err(e) => {
+            // Transport died around the send: Discord may or may not have
+            // accepted the reply. Audit it as an unknown result so a
+            // retry decision is made with that ambiguity on record.
+            audit_best_effort(state_dir, &event, "unknown_result", None, Some(&e));
+            Err(e)
+        }
+    }
 }
 
 /// `oab-client typing` — fire the channel typing indicator for a stored
@@ -139,16 +198,13 @@ pub async fn run_reply(
 /// but the channel still comes from the stored event, and the token from
 /// the configured source, exactly like `reply`. Discord shows the
 /// indicator for ~10s; callers re-fire while work continues.
-pub async fn run_typing(
-    state_dir: &Path,
-    offset: u64,
-    source: &TokenSource,
-    proxy_url: Option<&str>,
-    sustain_secs: Option<u64>,
-) -> Result<i32> {
+pub async fn run_typing(state_dir: &Path, offset: u64, sustain_secs: Option<u64>) -> Result<i32> {
     let event = find_event(state_dir, offset)?
         .with_context(|| format!("no inbox event at offset {offset}"))?;
-    let token = load_token_async(source, proxy_url).await?;
+    let cfg = load_client_config(state_dir)?;
+    let source = cfg.token_source.to_source()?;
+    let proxy_url = cfg.proxy_url.as_deref();
+    let token = load_token_async(&source, proxy_url).await?;
     post_typing(&token, &event, proxy_url).await?;
     println!(
         "{}",
@@ -161,7 +217,9 @@ pub async fn run_typing(
     if let Some(total) = sustain_secs {
         // Discord's typing indicator lives ~10s; re-fire every 7s until
         // the budget runs out or a reply for this offset lands in the
-        // audit log (the natural stop: the answer has been sent).
+        // audit log (the natural stop: the answer has been sent). A
+        // transient failure mid-loop is tolerated — sustain exists to
+        // ride out exactly that latency.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(total);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(7)).await;
@@ -179,7 +237,9 @@ pub async fn run_typing(
                 );
                 break;
             }
-            post_typing(&token, &event, proxy_url).await?;
+            if let Err(e) = post_typing(&token, &event, proxy_url).await {
+                tracing::warn!(error = %e, "typing sustain re-fire failed; continuing");
+            }
         }
     }
     Ok(EXIT_SENT)
@@ -199,6 +259,18 @@ pub fn audit_shows_sent(state_dir: &Path, offset: u64) -> bool {
     })
 }
 
+/// Base URL for Discord REST. `OAB_CLIENT_DISCORD_API_BASE` overrides it
+/// for local testing only; the http form is refused for non-loopback
+/// hosts in `discord_post`, so the override cannot redirect the bot
+/// token off Discord in production.
+fn discord_api_base() -> String {
+    std::env::var("OAB_CLIENT_DISCORD_API_BASE")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "https://discord.com/api/v10".to_string())
+}
+
 /// POST /channels/{id}/typing — expects 204 No Content.
 async fn post_typing(
     token: &SecretToken,
@@ -206,10 +278,11 @@ async fn post_typing(
     proxy_url: Option<&str>,
 ) -> Result<()> {
     let url = format!(
-        "https://discord.com/api/v10/channels/{}/typing",
+        "{}/channels/{}/typing",
+        discord_api_base(),
         event.channel_id
     );
-    let raw = discord_post(token, &url, &event.channel_id, None, proxy_url).await?;
+    let raw = discord_post(token, &url, None, proxy_url).await?;
     let status = response_status(&raw)?;
     if status != 204 {
         bail!("Discord refused the typing indicator (HTTP {status})");
@@ -231,35 +304,52 @@ fn response_status(raw: &[u8]) -> Result<u32> {
         .context("Discord response has a malformed status line")
 }
 
-/// Shared HTTPS POST to discord.com through the egress proxy (if any),
-/// returning the raw response bytes. `body: None` sends an empty body
-/// with no content-type (the typing endpoint takes none).
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Shared HTTPS POST to the Discord REST base through the egress proxy
+/// (if any), returning the raw response bytes. `body: None` sends an
+/// empty body with no content-type (the typing endpoint takes none).
+/// Every stage is time-bounded, like the crate's other transports.
+/// Plain http is accepted only for loopback hosts — the local test seam
+/// behind `OAB_CLIENT_DISCORD_API_BASE`.
 async fn discord_post(
     token: &SecretToken,
     url: &str,
-    channel_id: &str,
     body: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<Vec<u8>> {
+    let https = url.starts_with("https://");
+    let (host, port) = proxy::url_host_port(url)?;
+    if !https && !is_loopback_host(&host) {
+        bail!("Discord API base must be https:// (http is a loopback-only test seam)");
+    }
     let resolved = proxy::resolve_proxy(url, proxy_url, &|name| std::env::var(name).ok())
         .context("invalid proxy configuration for Discord REST")?;
     let stream = match &resolved {
-        Some(p) => proxy::connect_tunnel(p, "discord.com", 443).await?,
-        None => TcpStream::connect(("discord.com", 443))
-            .await
-            .context("failed to connect to discord.com:443")?,
-    };
-    let connector = crate::tls::connector();
-    let server_name = rustls::pki_types::ServerName::try_from("discord.com".to_string())
-        .map_err(|_| anyhow::anyhow!("invalid TLS server name for discord.com"))?;
-    let mut tls = connector
-        .connect(server_name, stream)
+        Some(p) => proxy::connect_tunnel(p, &host, port).await?,
+        None => match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            TcpStream::connect((host.as_str(), port)),
+        )
         .await
-        .context("TLS handshake with discord.com failed")?;
+        {
+            Ok(r) => r.with_context(|| format!("failed to connect to {host}:{port}"))?,
+            Err(_) => bail!("timed out connecting to {host}:{port}"),
+        },
+    };
 
-    let path = url
-        .strip_prefix("https://discord.com")
-        .unwrap_or("/api/v10/");
+    // Request path = the URL past its authority.
+    let after_scheme = url.split("://").nth(1).unwrap_or("");
+    let path = match after_scheme.find('/') {
+        Some(idx) => after_scheme[idx..].to_string(),
+        None => "/".to_string(),
+    };
+    if path.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        bail!("Discord REST path contains control characters");
+    }
+    let authority = proxy::format_host_port(&host, port);
     let (content_headers, payload) = match body {
         Some(b) => (
             format!(
@@ -270,21 +360,52 @@ async fn discord_post(
         ),
         None => ("content-length: 0\r\n".to_string(), ""),
     };
-    let _ = channel_id;
     let request = format!(
-        "POST {path} HTTP/1.1\r\nhost: discord.com\r\nauthorization: Bot {}\r\n{}user-agent: oab-client (https://github.com/openabdev/openab)\r\nconnection: close\r\n\r\n{}",
+        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bot {}\r\n{}user-agent: oab-client (https://github.com/openabdev/openab)\r\nconnection: close\r\n\r\n{}",
         token.as_str(),
         content_headers,
         payload
     );
-    tls.write_all(request.as_bytes())
+
+    let exchange = async {
+        if https {
+            let connector = crate::tls::connector();
+            let server_name = rustls::pki_types::ServerName::try_from(host.clone())
+                .map_err(|_| anyhow::anyhow!("invalid TLS server name for Discord REST host"))?;
+            let mut tls = match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                connector.connect(server_name, stream),
+            )
+            .await
+            {
+                Ok(r) => r.context("TLS handshake with Discord failed")?,
+                Err(_) => bail!("timed out during TLS handshake with Discord"),
+            };
+            exchange_on(&mut tls, &request).await
+        } else {
+            let mut plain = stream;
+            exchange_on(&mut plain, &request).await
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), exchange).await {
+        Ok(r) => r,
+        Err(_) => bail!("timed out during Discord REST exchange with {authority}"),
+    }
+}
+
+/// Write the request and read the capped response on an open stream.
+async fn exchange_on<S>(stream: &mut S, request: &str) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    stream
+        .write_all(request.as_bytes())
         .await
         .context("failed to send request to Discord")?;
-
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        match tls.read(&mut chunk).await {
+        match stream.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
@@ -303,16 +424,25 @@ async fn discord_post(
     Ok(raw)
 }
 
+/// Outcome of a reply POST that reached Discord: either the created
+/// message's ID, or a definitive HTTP refusal. Transport failures return
+/// `Err` instead — their result is genuinely unknown.
+enum PostOutcome {
+    Sent(String),
+    Refused(u32),
+}
+
 /// POST the reply to Discord REST as a message_reference reply to the
-/// stored event. Returns the new message's ID.
+/// stored event.
 async fn post_reply(
     token: &SecretToken,
     event: &InboxEvent,
     content: &str,
     proxy_url: Option<&str>,
-) -> Result<String> {
+) -> Result<PostOutcome> {
     let url = format!(
-        "https://discord.com/api/v10/channels/{}/messages",
+        "{}/channels/{}/messages",
+        discord_api_base(),
         event.channel_id
     );
     let mut reference = json!({
@@ -324,8 +454,13 @@ async fn post_reply(
         reference["guild_id"] = json!(gid);
     }
     let body = json!({ "content": content, "message_reference": reference }).to_string();
-    let raw = discord_post(token, &url, &event.channel_id, Some(&body), proxy_url).await?;
-    parse_post_response(&raw)
+    let raw = discord_post(token, &url, Some(&body), proxy_url).await?;
+    let status = response_status(&raw)?;
+    if status == 200 || status == 201 {
+        Ok(PostOutcome::Sent(parse_post_response(&raw)?))
+    } else {
+        Ok(PostOutcome::Refused(status))
+    }
 }
 
 /// Parse the REST response: 200/201 + a JSON body with an `id` is success;
@@ -333,10 +468,8 @@ async fn post_reply(
 /// carry API detail but never token material). The body may be framed by
 /// Content-Length or chunked transfer-encoding (Discord's edge uses both).
 pub fn parse_post_response(raw: &[u8]) -> Result<String> {
-    let head_end = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .context("Discord response has no header terminator")?;
+    let (head_end, term_len) =
+        crate::http1::find_header_end(raw).context("Discord response has no header terminator")?;
     let head = std::str::from_utf8(&raw[..head_end]).context("Discord response head not UTF-8")?;
     let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
     let status: u32 = lines
@@ -363,9 +496,9 @@ pub fn parse_post_response(raw: &[u8]) -> Result<String> {
             }
         }
     }
-    let body_bytes = &raw[head_end + 4..];
+    let body_bytes = &raw[head_end + term_len..];
     let body_vec = if chunked {
-        decode_chunked(body_bytes)?
+        crate::http1::decode_chunked(body_bytes, MAX_RESPONSE_BYTES, "Discord reply response")?
     } else if let Some(len) = content_length {
         if body_bytes.len() < len {
             bail!("Discord reply response body is truncated");
@@ -380,47 +513,6 @@ pub fn parse_post_response(raw: &[u8]) -> Result<String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .context("Discord reply response has no message id")
-}
-
-fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = data;
-    loop {
-        let (line_end, term_len) = find_line_end(rest).context("malformed chunked body")?;
-        let size_str = std::str::from_utf8(&rest[..line_end])
-            .context("chunk size is not UTF-8")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .with_context(|| format!("invalid chunk size {size_str:.20}"))?;
-        let body_start = line_end + term_len;
-        if size == 0 {
-            break;
-        }
-        if rest.len() < body_start + size {
-            bail!("chunked body is truncated");
-        }
-        out.extend_from_slice(&rest[body_start..body_start + size]);
-        if out.len() > MAX_RESPONSE_BYTES {
-            bail!("Discord reply response exceeds {MAX_RESPONSE_BYTES} bytes");
-        }
-        rest = &rest[body_start + size..];
-        if rest.starts_with(b"\r\n") {
-            rest = &rest[2..];
-        } else if rest.starts_with(b"\n") {
-            rest = &rest[1..];
-        }
-    }
-    Ok(out)
-}
-
-fn find_line_end(data: &[u8]) -> Option<(usize, usize)> {
-    if let Some(i) = data.windows(2).position(|w| w == b"\r\n") {
-        return Some((i, 2));
-    }
-    data.iter().position(|&b| b == b'\n').map(|i| (i, 1))
 }
 
 #[cfg(test)]
@@ -473,6 +565,217 @@ mod tests {
         let raw = b"HTTP/1.1 403 Forbidden\r\n\r\n{\"message\":\"Missing Access\"}";
         let err = parse_post_response(raw).unwrap_err();
         assert!(format!("{err}").contains("HTTP 403"), "{err}");
+    }
+
+    // ---- Gated-send integration tests (review F6) ----
+    //
+    // A loopback stub plays both the vending endpoint and the Discord
+    // REST base, so the tests prove the *command path* ordering: the
+    // trust gate decides before any token fetch or network activity, an
+    // empty trusted list refuses, and a failed send is audited.
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    const OWNER_ID: &str = "845835116920307722";
+
+    /// Spawn a stub HTTP server. `messages_status` decides the reply
+    /// POST outcome (201 = created, anything else = refusal).
+    async fn spawn_stub(messages_status: u16) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let hits_conn = hits_task.clone();
+                tokio::spawn(async move {
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // Read headers, then any content-length body.
+                    let mut need = 0usize;
+                    loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if need == 0 {
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                                        for line in head.lines() {
+                                            if let Some((n, v)) = line.split_once(':') {
+                                                if n.trim().eq_ignore_ascii_case("content-length") {
+                                                    need = pos
+                                                        + 4
+                                                        + v.trim().parse::<usize>().unwrap_or(0);
+                                                }
+                                            }
+                                        }
+                                        if need == 0 {
+                                            need = pos + 4;
+                                        }
+                                    }
+                                }
+                                if need > 0 && buf.len() >= need {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let response = if req.contains("/dispense") {
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 13\r\nconnection: close\r\n\r\nstub-bot-token"
+                            .to_string()
+                    } else if req.contains("/messages") {
+                        if messages_status == 201 {
+                            "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"id\":\"999\"}"
+                                .to_string()
+                        } else {
+                            format!(
+                                "HTTP/1.1 {messages_status} Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}"
+                            )
+                        }
+                    } else if req.contains("/typing") {
+                        "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(response.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), hits)
+    }
+
+    fn write_private(path: &Path, content: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Build a state dir with one inbox event by `author`, an optional
+    /// trusted file, and a recorded client config whose vendor + REST
+    /// base both point at the stub.
+    fn gated_state(
+        tag: &str,
+        author: &str,
+        trusted: Option<&[&str]>,
+        stub_base: &str,
+    ) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-client-gated-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ev = InboxEvent {
+            offset: 7,
+            timestamp: "2026-12-15T00:00:00Z".to_string(),
+            guild_id: Some("g1".to_string()),
+            channel_id: "c1".to_string(),
+            author_id: author.to_string(),
+            author_username: Some("someone".to_string()),
+            message_id: "m7".to_string(),
+            content: "ping".to_string(),
+        };
+        std::fs::write(
+            inbox_path(&dir),
+            format!("{}\n", serde_json::to_string(&ev).unwrap()),
+        )
+        .unwrap();
+        if let Some(list) = trusted {
+            write_private(
+                &crate::trusted::trusted_senders_path(&dir),
+                &serde_json::to_string(&list).unwrap(),
+            );
+        }
+        let key_file = dir.join("vendor-key.txt");
+        write_private(&key_file, "stub-client-key");
+        let source = crate::token::TokenSource::Vendor {
+            url: format!("{stub_base}/dispense"),
+            key_source: Box::new(crate::token::TokenSource::File(key_file)),
+            allow_insecure_url: true,
+        };
+        crate::client_config::record_client_config(&dir, &source, None).unwrap();
+        dir
+    }
+
+    fn audit_text(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(REPLY_AUDIT_FILE)).unwrap_or_default()
+    }
+
+    fn point_rest_at_stub(stub_base: &str) {
+        std::env::set_var(
+            "OAB_CLIENT_DISCORD_API_BASE",
+            format!("{stub_base}/api/v10"),
+        );
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+    }
+
+    #[tokio::test]
+    async fn untrusted_reply_exits_before_any_network() {
+        let _guard = ENV_LOCK.lock().await;
+        let (base, hits) = spawn_stub(201).await;
+        point_rest_at_stub(&base);
+        let dir = gated_state("untrusted", "999999999999999999", Some(&[OWNER_ID]), &base);
+        let code = run_reply(&dir, 7, "hello").await.unwrap();
+        assert_eq!(code, EXIT_DENIED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "gate must precede network");
+        assert!(audit_text(&dir).contains("denied_untrusted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_trusted_list_refuses_through_command_path() {
+        let _guard = ENV_LOCK.lock().await;
+        let (base, hits) = spawn_stub(201).await;
+        point_rest_at_stub(&base);
+        let dir = gated_state("empty", OWNER_ID, None, &base);
+        let code = run_reply(&dir, 7, "hello").await.unwrap();
+        assert_eq!(code, EXIT_DENIED);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn trusted_reply_sends_and_audits() {
+        let _guard = ENV_LOCK.lock().await;
+        let (base, hits) = spawn_stub(201).await;
+        point_rest_at_stub(&base);
+        let dir = gated_state("trusted", OWNER_ID, Some(&[OWNER_ID]), &base);
+        let code = run_reply(&dir, 7, "hello back").await.unwrap();
+        assert_eq!(code, EXIT_SENT);
+        assert!(hits.load(Ordering::SeqCst) >= 2, "vendor fetch + REST post");
+        let audit = audit_text(&dir);
+        assert!(audit.contains("\"outcome\":\"sent\""), "{audit}");
+        assert!(audit.contains("\"sent_message_id\":\"999\""), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refused_send_is_audited() {
+        let _guard = ENV_LOCK.lock().await;
+        let (base, _hits) = spawn_stub(500).await;
+        point_rest_at_stub(&base);
+        let dir = gated_state("refused", OWNER_ID, Some(&[OWNER_ID]), &base);
+        let err = run_reply(&dir, 7, "hello").await.unwrap_err();
+        assert!(format!("{err}").contains("HTTP 500"), "{err}");
+        let audit = audit_text(&dir);
+        assert!(audit.contains("\"outcome\":\"send_failed\""), "{audit}");
+        assert!(audit.contains("\"http_status\":500"), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

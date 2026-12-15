@@ -38,15 +38,37 @@ pub fn load_trusted_senders(state_dir: &Path, extra: &[String]) -> Result<Vec<St
     if path.exists() {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-        let parsed: Vec<String> = serde_json::from_str(&raw).with_context(|| {
-            format!("{} is not a JSON array of user-ID strings", path.display())
-        })?;
-        for id in parsed {
+        for id in parse_trusted(&raw, &path)? {
             push_unique(&mut out, id);
         }
     }
     for id in extra {
         push_unique(&mut out, id.clone());
+    }
+    Ok(out)
+}
+
+fn parse_trusted(raw: &str, path: &Path) -> Result<Vec<String>> {
+    serde_json::from_str(raw)
+        .with_context(|| format!("{} is not a JSON array of user-ID strings", path.display()))
+}
+
+/// Load the trusted list for the **send path** (`reply`). The file is the
+/// trust anchor for a send decision, so it is read with the secret-file
+/// discipline the crate applies to token files — owner must match the
+/// effective uid, mode must be 0600/0400, symlinks and FIFOs are refused
+/// (see `token::read_secret_file`). The daemon's own load stays lenient
+/// (it unions operator CLI flags and only *filters* with the list); the
+/// send path is where a widened list would do damage, so it is strict.
+pub fn load_trusted_senders_strict(state_dir: &Path) -> Result<Vec<String>> {
+    let path = trusted_senders_path(state_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = crate::token::read_secret_file(&path, "trusted senders file")?;
+    let mut out: Vec<String> = Vec::new();
+    for id in parse_trusted(&raw, &path)? {
+        push_unique(&mut out, id);
     }
     Ok(out)
 }

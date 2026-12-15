@@ -128,15 +128,8 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String> {
     read_bounded_utf8(file, &path.display().to_string())
 }
 
-/// Load the bot token from the configured source.
-///
-/// - `Fd`: duplicates the caller's open fd with `F_DUPFD_CLOEXEC` (so the
-///   caller's fd is never closed prematurely and invalid fds fail cleanly).
-/// - `File`: [`read_secret_file`].
-/// - `Env`: requires explicit `allow_insecure: true` (`--allow-insecure-token-env`)
-///   and logs a warning to stderr.
-/// - `Vendor`: rejected here; use `load_token_async`, which fetches the
-///   token from the vending endpoint after loading the client key.
+/// Async token load: handles every source, including `Vendor`, whose
+/// fetch is network I/O. All other sources delegate to [`load_token`].
 pub async fn load_token_async(
     source: &TokenSource,
     proxy_url: Option<&str>,
@@ -154,6 +147,15 @@ pub async fn load_token_async(
     }
 }
 
+/// Load the bot token from the configured source.
+///
+/// - `Fd`: duplicates the caller's open fd with `F_DUPFD_CLOEXEC` (so the
+///   caller's fd is never closed prematurely and invalid fds fail cleanly).
+/// - `File`: [`read_secret_file`].
+/// - `Env`: requires explicit `allow_insecure: true` (`--allow-insecure-token-env`)
+///   and logs a warning to stderr.
+/// - `Vendor`: rejected here; use `load_token_async`, which fetches the
+///   token from the vending endpoint after loading the client key.
 pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
     match source {
         TokenSource::Fd(fd) => {

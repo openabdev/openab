@@ -16,11 +16,13 @@
 //!
 //! The fetch honors the same egress-proxy resolution as the Gateway
 //! connection (`proxy::resolve_proxy`): runtimes whose only egress is an
-//! HTTP CONNECT proxy can reach a public vendor endpoint through it, with
-//! TLS end-to-end to the vendor.
+//! HTTP CONNECT proxy can reach a public vendor endpoint through it.
+//! TLS runs to the vendor, but the client trusts the system root store in
+//! addition to webpki roots (see `tls.rs`), so in TLS-intercepting egress
+//! environments the proxy operator is inside the trust base for this
+//! traffic — an explicit, documented property of those deployments.
 
 use anyhow::{bail, Context, Result};
-use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing::info;
@@ -67,7 +69,8 @@ pub async fn fetch_token(
 ) -> Result<SecretToken> {
     validate_vendor_url(vendor_url, allow_insecure)?;
     let (host, port) = vendor_host_port(vendor_url)?;
-    let path = request_path(vendor_url);
+    let path = request_path(vendor_url)?;
+    let authority = proxy::format_host_port(&host, port);
 
     let resolved = proxy::resolve_proxy(vendor_url, proxy_url, &|name| std::env::var(name).ok())
         .context("invalid proxy configuration for vendor URL")?;
@@ -75,25 +78,29 @@ pub async fn fetch_token(
     // Boot-time fetch through an egress proxy can hit a transient
     // transport failure (edge closes the tunneled connection before any
     // byte arrives). Retry transport failures a few times; a completed
-    // HTTP response — success or refusal — is never retried.
+    // HTTP response — success or refusal — is never retried. Every attempt
+    // is bounded end-to-end (30s): a stalling vendor edge must surface as
+    // an error, never hang daemon startup.
     const MAX_ATTEMPTS: u32 = 4;
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let result = if vendor_url.starts_with("https://") {
-            match connect_stream(&host, port, resolved.as_ref()).await {
-                Ok(stream) => match tls_connect(stream, &host).await {
-                    Ok(tls) => http_get(tls, &host, &path, client_key).await,
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
+        let exchange = async {
+            let stream = connect_stream(&host, port, resolved.as_ref()).await?;
+            if vendor_url.starts_with("https://") {
+                let tls = tls_connect(stream, &host).await?;
+                http_get(tls, &authority, &path, client_key).await
+            } else {
+                // http:// — only reachable with --allow-insecure-vendor-url.
+                http_get(stream, &authority, &path, client_key).await
             }
-        } else {
-            // http:// — only reachable with --allow-insecure-vendor-url.
-            match connect_stream(&host, port, resolved.as_ref()).await {
-                Ok(stream) => http_get(stream, &host, &path, client_key).await,
-                Err(e) => Err(e),
-            }
+        };
+        let result = match tokio::time::timeout(std::time::Duration::from_secs(30), exchange).await
+        {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!(
+                "timed out fetching token from vending endpoint {authority}"
+            )),
         };
         match result {
             Ok(token) => {
@@ -135,9 +142,21 @@ async fn connect_stream(
             info!(proxy = %p.endpoint(), target = %format!("{host}:{port}"), "connecting to vending endpoint via HTTP CONNECT proxy");
             proxy::connect_tunnel(p, host, port).await
         }
-        None => TcpStream::connect((host, port))
+        None => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                TcpStream::connect((host, port)),
+            )
             .await
-            .with_context(|| format!("failed to connect to vending endpoint {host}:{port}")),
+            {
+                Ok(r) => r.with_context(|| {
+                    format!("failed to connect to vending endpoint {host}:{port}")
+                }),
+                Err(_) => Err(anyhow::anyhow!(
+                    "timed out connecting to vending endpoint {host}:{port}"
+                )),
+            }
+        }
     }
 }
 
@@ -148,64 +167,69 @@ async fn tls_connect(
     let connector = crate::tls::connector();
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| anyhow::anyhow!("invalid TLS server name for vending endpoint host"))?;
-    connector
-        .connect(server_name, stream)
-        .await
-        .context("TLS handshake with vending endpoint failed")
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        connector.connect(server_name, stream),
+    )
+    .await
+    {
+        Ok(r) => r.context("TLS handshake with vending endpoint failed"),
+        Err(_) => Err(anyhow::anyhow!(
+            "timed out during TLS handshake with vending endpoint"
+        )),
+    }
 }
 
 /// Extract `(host, port)` from an http/https URL (defaults 443 / 80).
 /// (`proxy::gateway_host_port` is ws/wss-shaped, so the vendor fetch needs
 /// its own scheme defaults.)
 fn vendor_host_port(raw: &str) -> Result<(String, u16)> {
+    // Authority parsing delegates to the hardened `proxy::parse_host_port`
+    // (rejects control characters, empty/non-numeric/out-of-range ports,
+    // and unbracketed IPv6) — the vendor client must not run a looser
+    // second copy of that logic.
     let (scheme, rest) = raw.split_once("://").context("vendor URL missing scheme")?;
     let default_port = if scheme.eq_ignore_ascii_case("https") {
         443
-    } else {
+    } else if scheme.eq_ignore_ascii_case("http") {
         80
+    } else {
+        bail!("unsupported vendor URL scheme '{scheme}'");
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
         bail!("vendor URL missing host");
     }
-    if let Some(v6) = authority.strip_prefix('[') {
-        let (host, tail) = v6
-            .split_once(']')
-            .context("vendor URL has an unterminated IPv6 host")?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse().context("vendor URL has an invalid port")?,
-            None => default_port,
-        };
-        return Ok((host.to_string(), port));
-    }
-    match authority.rsplit_once(':') {
-        Some((host, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            Ok((host.to_string(), p.parse().unwrap()))
-        }
-        _ => Ok((authority.to_string(), default_port)),
-    }
+    crate::proxy::parse_host_port(authority, default_port)
 }
 
-fn request_path(raw: &str) -> String {
-    // Strip scheme and authority; keep path + query. The query is sent to the
-    // vendor but never logged by this crate.
+fn request_path(raw: &str) -> Result<String> {
+    // Strip scheme and authority; keep path + query, drop any fragment.
+    // The query is sent to the vendor but never logged by this crate.
+    // Control characters are rejected: the path goes verbatim into the
+    // request line, so CR/LF here would be request injection.
     let after_scheme = raw.split("://").nth(1).unwrap_or("");
-    match after_scheme.find('/') {
-        Some(idx) => {
-            let p = &after_scheme[idx..];
-            if p.is_empty() {
-                "/".to_string()
-            } else {
-                p.to_string()
-            }
+    let path = match after_scheme.find(['/', '?']) {
+        Some(idx) if after_scheme.as_bytes()[idx] == b'?' => {
+            format!("/{}", &after_scheme[idx..])
         }
+        Some(idx) => after_scheme[idx..].to_string(),
         None => "/".to_string(),
+    };
+    let path = path.split('#').next().unwrap_or("/").to_string();
+    if path.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        bail!("vendor URL path contains control characters");
     }
+    Ok(if path.is_empty() {
+        "/".to_string()
+    } else {
+        path
+    })
 }
 
 async fn http_get<S>(
     mut stream: S,
-    host: &str,
+    authority: &str,
     path: &str,
     client_key: &SecretToken,
 ) -> Result<SecretToken>
@@ -213,7 +237,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = format!(
-        "GET {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {}\r\naccept: text/plain\r\nconnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\naccept: text/plain\r\nconnection: close\r\n\r\n",
         client_key.as_str()
     );
     stream
@@ -251,8 +275,8 @@ where
 /// extract the token. Pure function over bytes so it is unit-testable
 /// without a network.
 pub fn parse_response(raw: &[u8]) -> Result<SecretToken> {
-    let (header_end, term_len) =
-        find_header_end(raw).context("vending endpoint response has no header terminator")?;
+    let (header_end, term_len) = crate::http1::find_header_end(raw)
+        .context("vending endpoint response has no header terminator")?;
     let head = std::str::from_utf8(&raw[..header_end])
         .context("vending endpoint response headers are not valid UTF-8")?;
     let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
@@ -283,7 +307,7 @@ pub fn parse_response(raw: &[u8]) -> Result<SecretToken> {
     }
     let body_bytes = &raw[header_end + term_len..];
     let body = if chunked {
-        decode_chunked(body_bytes)?
+        crate::http1::decode_chunked(body_bytes, MAX_TOKEN_BYTES, "vending endpoint")?
     } else if let Some(len) = content_length {
         if body_bytes.len() < len {
             bail!("vending endpoint response body is truncated");
@@ -302,62 +326,6 @@ pub fn parse_response(raw: &[u8]) -> Result<SecretToken> {
     }
     Ok(token)
 }
-
-/// Locate the end of the header block, tolerating both CRLF and bare-LF
-/// terminators (minimal stub servers). Returns (offset, terminator length).
-fn find_header_end(raw: &[u8]) -> Option<(usize, usize)> {
-    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some((i, 4));
-    }
-    raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2))
-}
-
-fn find_line_end(data: &[u8]) -> Option<(usize, usize)> {
-    if let Some(i) = data.windows(2).position(|w| w == b"\r\n") {
-        return Some((i, 2));
-    }
-    data.iter().position(|&b| b == b'\n').map(|i| (i, 1))
-}
-
-fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut rest = data;
-    loop {
-        let (line_end, term_len) =
-            find_line_end(rest).context("malformed chunked body from vending endpoint")?;
-        let size_str = std::str::from_utf8(&rest[..line_end])
-            .context("chunk size is not UTF-8")?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
-        let size = usize::from_str_radix(size_str, 16)
-            .with_context(|| format!("invalid chunk size {size_str:.20}"))?;
-        let body_start = line_end + term_len;
-        if size == 0 {
-            break;
-        }
-        if rest.len() < body_start + size {
-            bail!("chunked body from vending endpoint is truncated");
-        }
-        out.extend_from_slice(&rest[body_start..body_start + size]);
-        if out.len() > MAX_TOKEN_BYTES {
-            bail!("vendored token exceeds maximum size of {MAX_TOKEN_BYTES} bytes");
-        }
-        rest = &rest[body_start + size..];
-        // Skip the trailing CRLF after the chunk data.
-        if rest.starts_with(b"\r\n") {
-            rest = &rest[2..];
-        } else if rest.starts_with(b"\n") {
-            rest = &rest[1..];
-        }
-    }
-    Ok(out)
-}
-
-// Keep `io` referenced for the AsyncRead bound on generic streams in tests.
-#[allow(dead_code)]
-fn _assert_io(_: io::Error) {}
 
 #[cfg(test)]
 mod tests {
@@ -430,12 +398,24 @@ mod tests {
             vendor_host_port("https://[2001:db8::1]/").unwrap(),
             ("2001:db8::1".to_string(), 443)
         );
+        // Out-of-range ports and loose authorities are refused by the
+        // shared parser — never a panic, never a pass-through.
+        assert!(vendor_host_port("https://v.example.com:99999/").is_err());
+        assert!(vendor_host_port("https://v.example.com:abc/").is_err());
+        assert!(vendor_host_port("https://2001:db8::1/").is_err());
+        assert!(vendor_host_port("https://v example.com/").is_err());
     }
 
     #[test]
     fn request_path_extraction() {
-        assert_eq!(request_path("https://v.example.com/a/b?x=1"), "/a/b?x=1");
-        assert_eq!(request_path("https://v.example.com"), "/");
-        assert_eq!(request_path("https://v.example.com/"), "/");
+        assert_eq!(
+            request_path("https://v.example.com/a/b?x=1").unwrap(),
+            "/a/b?x=1"
+        );
+        assert_eq!(request_path("https://v.example.com").unwrap(), "/");
+        assert_eq!(request_path("https://v.example.com/").unwrap(), "/");
+        assert_eq!(request_path("https://v.example.com?x=1").unwrap(), "/?x=1");
+        assert_eq!(request_path("https://v.example.com/a#frag").unwrap(), "/a");
+        assert!(request_path("https://v.example.com/a\r\nInjected: 1").is_err());
     }
 }

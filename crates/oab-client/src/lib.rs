@@ -1,7 +1,9 @@
+pub mod client_config;
 pub mod filter;
 pub mod forward;
 pub mod gateway;
 pub mod hook;
+pub mod http1;
 pub mod inbox;
 pub mod lock;
 pub mod proxy;
