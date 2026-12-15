@@ -344,7 +344,9 @@ async fn connect_gateway(
     // timeout error in the reconnect path, not pin the daemon forever.
     let establish = async {
         let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
-        client_async_tls_with_config(url, tunnel, None, None)
+        let connector =
+            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(crate::tls::gateway_config()));
+        client_async_tls_with_config(url, tunnel, None, Some(connector))
             .await
             .with_context(|| {
                 format!(
