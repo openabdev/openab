@@ -134,6 +134,13 @@ struct DaemonArgs {
     #[arg(long, default_value = DEFAULT_GATEWAY_URL)]
     gateway_url: String,
 
+    /// HTTP CONNECT egress proxy for the Gateway connection
+    /// (e.g. http://proxy.example.com:3128). Overrides the HTTPS_PROXY /
+    /// https_proxy / HTTP_PROXY / http_proxy environment variables, which
+    /// are used when this flag is absent. TLS stays end-to-end to Discord.
+    #[arg(long)]
+    proxy_url: Option<String>,
+
     /// [Test-only] Allow plaintext ws:// or non-Discord gateway URLs (for local mock servers).
     #[arg(long, default_value_t = false, hide = true)]
     allow_insecure_gateway_url: bool,
@@ -232,6 +239,7 @@ async fn main() -> Result<()> {
                     invalid_session_jitter_max_ms: args.jitter_max_ms,
                 },
                 allow_insecure_ws: args.allow_insecure_gateway_url,
+                proxy_url: args.proxy_url,
             };
             run_daemon(cfg).await?;
         }

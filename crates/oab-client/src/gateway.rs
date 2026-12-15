@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::{interval, sleep, MissedTickBehavior};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream,
+    WebSocketStream,
+};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -275,6 +278,10 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     pub backoff: BackoffConfig,
     pub allow_insecure_ws: bool,
+    /// Explicit `--proxy-url`; when `None`, proxy configuration falls back
+    /// to the `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
+    /// environment variables (see `crate::proxy`).
+    pub proxy_url: Option<String>,
 }
 
 enum SessionExit {
@@ -325,6 +332,42 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
     }
 }
 
+/// Connect to the gateway, tunneling through an HTTP CONNECT egress proxy
+/// when one is configured (explicit flag or proxy environment variables).
+/// Without a proxy this is exactly the previous direct-connect path. With a
+/// proxy, TLS still runs end-to-end to the gateway host over the tunnel.
+async fn connect_gateway(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<(
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let proxy = crate::proxy::resolve_proxy(url, proxy_url, &|name| std::env::var(name).ok())
+        .with_context(|| format!("invalid proxy configuration for {url}"))?;
+    let Some(proxy) = proxy else {
+        return connect_async(url)
+            .await
+            .with_context(|| format!("WebSocket connect failed for {url}"));
+    };
+
+    let (host, port) = crate::proxy::gateway_host_port(url)?;
+    info!(
+        proxy = %proxy.endpoint(),
+        target = %format!("{host}:{port}"),
+        "connecting to Discord Gateway via HTTP CONNECT proxy"
+    );
+    let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
+    client_async_tls_with_config(url, tunnel, None, None)
+        .await
+        .with_context(|| {
+            format!(
+                "WebSocket connect failed for {url} via proxy {}",
+                proxy.endpoint()
+            )
+        })
+}
+
 async fn run_single_session(
     url: &str,
     cfg: &DaemonConfig,
@@ -332,9 +375,7 @@ async fn run_single_session(
     inbox: &mut InboxWriter,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
-    let (ws_stream, _) = connect_async(url)
-        .await
-        .with_context(|| format!("WebSocket connect failed for {url}"))?;
+    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
     let (mut write, mut read) = ws_stream.split();
 
     // Wait for op 10 HELLO
