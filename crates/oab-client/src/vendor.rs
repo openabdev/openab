@@ -129,6 +129,7 @@ fn is_transient_transport(err: &anyhow::Error) -> bool {
         || msg.contains("failed to read response")
         || msg.contains("failed to connect")
         || msg.contains("TLS handshake")
+        || msg.contains("timed out")
         || msg.contains("failed to send request")
 }
 

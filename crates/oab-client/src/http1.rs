@@ -44,14 +44,23 @@ pub fn decode_chunked(data: &[u8], max_bytes: usize, label: &str) -> Result<Vec<
         if size == 0 {
             break;
         }
-        if rest.len() < body_start + size {
+        // A single chunk larger than the cap can never be valid, and the
+        // end offset must be computed with checked arithmetic: a hostile
+        // size (e.g. 0x7fffffffffffffff) must be an error, never a panic.
+        if size > max_bytes {
+            bail!("chunked body from {label} exceeds maximum size of {max_bytes} bytes");
+        }
+        let body_end = body_start
+            .checked_add(size)
+            .context("chunk size overflows the response buffer")?;
+        if rest.len() < body_end {
             bail!("chunked body from {label} is truncated");
         }
-        out.extend_from_slice(&rest[body_start..body_start + size]);
+        out.extend_from_slice(&rest[body_start..body_end]);
         if out.len() > max_bytes {
             bail!("chunked body from {label} exceeds maximum size of {max_bytes} bytes");
         }
-        rest = &rest[body_start + size..];
+        rest = &rest[body_end..];
         // Skip the trailing CRLF after the chunk data.
         if rest.starts_with(b"\r\n") {
             rest = &rest[2..];
@@ -80,5 +89,8 @@ mod tests {
         assert!(decode_chunked(raw, 4, "test").is_err());
         assert!(decode_chunked(b"zz\r\nWiki\r\n", 1024, "test").is_err());
         assert!(decode_chunked(b"9\r\nWiki\r\n", 1024, "test").is_err());
+        // Hostile sizes must error, never panic (checked arithmetic).
+        assert!(decode_chunked(b"7fffffffffffffff\r\nWiki\r\n", usize::MAX, "test").is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nWiki\r\n", 1024, "test").is_err());
     }
 }

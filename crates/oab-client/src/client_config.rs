@@ -14,6 +14,17 @@
 //! anchors in the state dir. A source that only exists inside the
 //! daemon process (an inherited fd) is recorded as unavailable: the
 //! send commands then refuse with an explanation instead of guessing.
+//!
+//! Scope, stated plainly: removing the flags means the send commands
+//! carry no credential configuration *of their own* — the documented
+//! agent workflow cannot redirect the fetch through the commands'
+//! interface. The state files' provenance is a deployment property,
+//! not something this CLI can prove: under a same-UID (or root) agent,
+//! a fabricated state dir is indistinguishable from the operator's, so
+//! the gate's guarantee is scoped to the operator's recorded state —
+//! exactly as the PR's Accepted Residual Risks state. A hard
+//! provenance boundary requires a separate-UID mediator (the platform
+//! follow-up tracked on #1662), not another flag shape.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -128,9 +139,24 @@ pub fn record_client_config(
     source: &TokenSource,
     proxy_url: Option<&str>,
 ) -> Result<()> {
+    // The recorded proxy URL never carries credentials: proxy userinfo
+    // is a secret, and this file's contract is "shapes, never secrets".
+    // A credentialed proxy is recorded in its redacted (userinfo-free)
+    // form, with a loud warning — the send path then uses the proxy
+    // without credentials, which the operator must know about.
+    let recorded_proxy = proxy_url.map(|raw| {
+        let redacted = crate::proxy::redact_proxy_url(raw);
+        if redacted != raw {
+            tracing::warn!(
+                "proxy URL contains credentials; recording it in client_config.json \
+                 WITHOUT userinfo — reply/typing will use the proxy unauthenticated"
+            );
+        }
+        redacted
+    });
     let cfg = ClientConfig {
         token_source: SourceSpec::describe(source),
-        proxy_url: proxy_url.map(str::to_string),
+        proxy_url: recorded_proxy,
     };
     let raw = serde_json::to_string_pretty(&cfg)?;
     let path = client_config_path(state_dir);
@@ -221,6 +247,21 @@ mod tests {
         record_client_config(&dir, &TokenSource::Fd(9), None).unwrap();
         let cfg = load_client_config(&dir).unwrap();
         assert!(cfg.token_source.to_source().is_err());
+    }
+
+    #[test]
+    fn proxy_credentials_are_never_recorded() {
+        let dir = tmp_state("proxyredact");
+        record_client_config(
+            &dir,
+            &TokenSource::File(PathBuf::from("/run/secrets/token")),
+            Some("http://user:hunter2@127.0.0.1:3128"),
+        )
+        .unwrap();
+        let cfg = load_client_config(&dir).unwrap();
+        assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:3128"));
+        let raw = std::fs::read_to_string(client_config_path(&dir)).unwrap();
+        assert!(!raw.contains("hunter2"), "credentials must not persist");
     }
 
     #[test]

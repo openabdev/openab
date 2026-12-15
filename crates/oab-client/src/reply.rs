@@ -10,7 +10,9 @@
 //! The bot token comes from the token source the *daemon* recorded in
 //! `client_config.json` (see `client_config`): this command accepts no
 //! token-source or proxy flags, so a caller cannot redirect the token
-//! fetch — or the vending client key — to an endpoint of its choosing.
+//! fetch — or the vending client key — through the command's own
+//! interface. (The guarantee is scoped to the operator's recorded
+//! state; `client_config` states the provenance scope plainly.)
 //! Every attempt — sent, refused, or lost in transport — appends one
 //! line to `reply_audit.jsonl`.
 
@@ -259,10 +261,16 @@ pub fn audit_shows_sent(state_dir: &Path, offset: u64) -> bool {
     })
 }
 
-/// Base URL for Discord REST. `OAB_CLIENT_DISCORD_API_BASE` overrides it
-/// for local testing only; the http form is refused for non-loopback
-/// hosts in `discord_post`, so the override cannot redirect the bot
-/// token off Discord in production.
+/// Base URL for Discord REST. In release builds this is fixed to
+/// Discord: an environment override would let any caller redirect the
+/// bot token to an arbitrary origin, so the `OAB_CLIENT_DISCORD_API_BASE`
+/// seam exists only in test builds (where it points at a loopback stub).
+#[cfg(not(test))]
+fn discord_api_base() -> String {
+    "https://discord.com/api/v10".to_string()
+}
+
+#[cfg(test)]
 fn discord_api_base() -> String {
     std::env::var("OAB_CLIENT_DISCORD_API_BASE")
         .ok()

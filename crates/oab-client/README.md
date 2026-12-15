@@ -72,9 +72,15 @@ flowchart TB
   transport — is written to `reply_audit.jsonl`.
 - **Send commands take no credential configuration.** `reply` / `typing`
   accept no token-source or proxy flags at all: they read the token
-  source the daemon recorded in `client_config.json` at startup. A
-  caller therefore cannot redirect the token fetch — or the vending
-  client key — to an endpoint of its choosing.
+  source the daemon recorded in `client_config.json` at startup, so the
+  commands' own interface offers no way to redirect the token fetch —
+  or the vending client key — to an endpoint of the caller's choosing.
+  The guarantee is scoped to the operator's recorded state: the state
+  files' provenance is a deployment property (the operator's wrapper
+  pins the state dir), and under a same-UID/root agent a fabricated
+  state dir is indistinguishable from the real one — see the PR's
+  Accepted Residual Risks. A hard provenance boundary needs a
+  separate-UID mediator, not another flag shape.
 
 ## Token sources (exactly one)
 
