@@ -357,15 +357,27 @@ async fn connect_gateway(
         target = %format!("{host}:{port}"),
         "connecting to Discord Gateway via HTTP CONNECT proxy"
     );
-    let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
-    client_async_tls_with_config(url, tunnel, None, None)
-        .await
-        .with_context(|| {
-            format!(
-                "WebSocket connect failed for {url} via proxy {}",
-                proxy.endpoint()
-            )
-        })
+    // Bound the whole proxied establishment (CONNECT + TLS + WebSocket
+    // handshake): a proxy that stalls at any stage must surface as a
+    // timeout error in the reconnect path, not pin the daemon forever.
+    let establish = async {
+        let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
+        client_async_tls_with_config(url, tunnel, None, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "WebSocket connect failed for {url} via proxy {}",
+                    proxy.endpoint()
+                )
+            })
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), establish).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "timed out establishing gateway connection via proxy {}",
+            proxy.endpoint()
+        ),
+    }
 }
 
 async fn run_single_session(

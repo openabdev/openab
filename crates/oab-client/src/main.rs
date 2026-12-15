@@ -138,6 +138,11 @@ struct DaemonArgs {
     /// (e.g. http://proxy.example.com:3128). Overrides the HTTPS_PROXY /
     /// https_proxy / HTTP_PROXY / http_proxy environment variables, which
     /// are used when this flag is absent. TLS stays end-to-end to Discord.
+    /// For env-derived proxies, NO_PROXY / no_proxy bypasses the proxy for
+    /// the Gateway host (and the bypass is logged); an explicit --proxy-url
+    /// is never bypassed. Warning: credentials embedded in a proxy URL are
+    /// visible in the process list, and proxy auth over http:// is sent to
+    /// the proxy in cleartext — prefer credential-free proxy URLs.
     #[arg(long)]
     proxy_url: Option<String>,
 

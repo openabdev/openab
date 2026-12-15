@@ -18,13 +18,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// A parsed HTTP proxy endpoint.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` is implemented manually: the struct holds the proxy credential
+/// (`auth_header`), and no formatting of this type may ever print it.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub host: String,
     pub port: u16,
     /// `Proxy-Authorization` header value (`Basic ...`), if the proxy URL
     /// carried userinfo. Never logged.
     auth_header: Option<String>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "auth_header",
+                &self.auth_header.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -71,8 +87,18 @@ impl ProxyConfig {
     }
 
     /// `host:port` of the proxy itself, safe to log (no credentials).
+    /// IPv6 literal hosts are bracketed so the result stays dialable.
     pub fn endpoint(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        format_host_port(&self.host, self.port)
+    }
+}
+
+/// Format `host:port`, bracketing IPv6 literals (`[::1]:3128`).
+pub fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 
@@ -149,18 +175,19 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// Strip any userinfo from a proxy URL so it is safe to put in error messages.
+/// Handles scheme-less input too (`user:secret@host:3128`): the authority is
+/// everything up to the first `/`, `?` or `#`, with or without a scheme.
 pub fn redact_proxy_url(raw: &str) -> String {
-    match raw.split_once("://") {
-        Some((scheme, rest)) => {
-            let (authority, tail) = match rest.find(['/', '?', '#']) {
-                Some(idx) => (&rest[..idx], &rest[idx..]),
-                None => (rest, ""),
-            };
-            let hostport = authority.rsplit('@').next().unwrap_or(authority);
-            format!("{scheme}://{hostport}{tail}")
-        }
-        None => raw.to_string(),
-    }
+    let (prefix, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), raw),
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{prefix}{hostport}{tail}")
 }
 
 /// Extract `(host, port)` from a gateway URL (`wss://` default 443, `ws://` 80).
@@ -207,99 +234,154 @@ pub fn no_proxy_matches(no_proxy: &str, host: &str) -> bool {
     false
 }
 
+/// Look up an env var, treating present-but-empty (or whitespace-only)
+/// values as unset. Sandboxes commonly export empty proxy variables; an
+/// empty value must never block fall-through to the next variable.
+fn env_nonempty(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    env(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 /// Resolve the effective proxy for a gateway URL.
 ///
 /// Precedence: explicit `--proxy-url` flag > `HTTPS_PROXY` > `https_proxy` >
-/// `HTTP_PROXY` > `http_proxy`. Returns `None` when no proxy is configured
-/// or when `NO_PROXY` / `no_proxy` bypasses the proxy for the gateway host.
+/// `HTTP_PROXY` > `http_proxy`; empty values count as unset at every step.
+/// Returns `None` when no proxy is configured, or when `NO_PROXY` /
+/// `no_proxy` bypasses the proxy for the gateway host. An explicit
+/// `--proxy-url` is the operator's direct instruction and is **not**
+/// bypassed by ambient `NO_PROXY`; an env-derived proxy that is bypassed
+/// is logged, so the egress choice is never silent.
 pub fn resolve_proxy(
     gateway_url: &str,
     explicit: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<ProxyConfig>> {
-    let raw = match explicit {
-        Some(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-        _ => ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-            .iter()
-            .find_map(|name| env(name))
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty()),
+    let (raw, from_flag) = match explicit {
+        Some(v) if !v.trim().is_empty() => (Some(v.trim().to_string()), true),
+        _ => (
+            ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+                .iter()
+                .find_map(|name| env_nonempty(env, name)),
+            false,
+        ),
     };
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let (host, _port) = gateway_host_port(gateway_url)?;
-    let no_proxy = env("NO_PROXY")
-        .or_else(|| env("no_proxy"))
-        .unwrap_or_default();
-    if no_proxy_matches(&no_proxy, &host) {
-        return Ok(None);
+    if !from_flag {
+        let (host, _port) = gateway_host_port(gateway_url)?;
+        let no_proxy = env_nonempty(env, "NO_PROXY")
+            .or_else(|| env_nonempty(env, "no_proxy"))
+            .unwrap_or_default();
+        if no_proxy_matches(&no_proxy, &host) {
+            tracing::info!(
+                gateway_host = %host,
+                "NO_PROXY bypasses the environment proxy for this gateway; connecting directly"
+            );
+            return Ok(None);
+        }
     }
     Ok(Some(ProxyConfig::parse(&raw)?))
 }
 
+/// Default bound for each stage of tunnel establishment (TCP connect,
+/// CONNECT write, CONNECT response). The caller additionally bounds the
+/// whole establishment (tunnel + TLS + WebSocket handshake) end-to-end.
+const CONNECT_STAGE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Open a TCP tunnel through the proxy to `target_host:target_port` using
 /// HTTP CONNECT. On success the returned stream is positioned at the first
-/// byte after the proxy's response headers, ready for the TLS handshake.
+/// byte after the proxy's final response headers, ready for the TLS
+/// handshake.
 pub async fn connect_tunnel(
     proxy: &ProxyConfig,
     target_host: &str,
     target_port: u16,
 ) -> Result<TcpStream> {
-    let target = format!("{target_host}:{target_port}");
-    let mut stream = TcpStream::connect(proxy.endpoint())
-        .await
-        .with_context(|| {
-            format!(
-                "proxy CONNECT failed: cannot reach proxy at {}",
+    connect_tunnel_with_timeout(proxy, target_host, target_port, CONNECT_STAGE_TIMEOUT).await
+}
+
+async fn connect_tunnel_with_timeout(
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    stage_timeout: Duration,
+) -> Result<TcpStream> {
+    let target = format_host_port(target_host, target_port);
+    let mut stream =
+        match tokio::time::timeout(stage_timeout, TcpStream::connect(proxy.endpoint())).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "proxy CONNECT failed: cannot reach proxy at {}",
+                        proxy.endpoint()
+                    )
+                })
+            }
+            Err(_) => bail!(
+                "proxy CONNECT failed: timed out connecting to proxy at {}",
                 proxy.endpoint()
-            )
-        })?;
+            ),
+        };
 
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth) = &proxy.auth_header {
         request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
     request.push_str("\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .context("proxy CONNECT failed: cannot send CONNECT request")?;
-
-    // Read the response header block byte-by-byte so no tunneled bytes are consumed.
-    let mut header = Vec::with_capacity(1024);
-    let mut byte = [0u8; 1];
-    let read_header = async {
-        while !header.ends_with(b"\r\n\r\n") {
-            if header.len() > 16 * 1024 {
-                bail!("proxy CONNECT failed: response headers too large");
-            }
-            let n = stream.read(&mut byte).await?;
-            if n == 0 {
-                bail!("proxy CONNECT failed: proxy closed the connection");
-            }
-            header.push(byte[0]);
+    match tokio::time::timeout(stage_timeout, stream.write_all(request.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return Err(err).context("proxy CONNECT failed: cannot send CONNECT request")
         }
-        anyhow::Ok(())
+        Err(_) => bail!("proxy CONNECT failed: timed out sending CONNECT request"),
+    }
+
+    // Read response header blocks byte-by-byte so no tunneled bytes are
+    // consumed. Informational (1xx) blocks precede the final response and
+    // are consumed and discarded (RFC 9110 §15.2); any 2xx final response
+    // switches to tunnel mode (RFC 9110 §9.3.6). The whole exchange shares
+    // one deadline and one header budget across all blocks.
+    let mut header: Vec<u8> = Vec::with_capacity(1024);
+    let mut byte = [0u8; 1];
+    let mut total_read: usize = 0;
+    let read_responses = async {
+        loop {
+            header.clear();
+            while !header.ends_with(b"\r\n\r\n") {
+                total_read += 1;
+                if total_read > 32 * 1024 {
+                    bail!("proxy CONNECT failed: response headers too large");
+                }
+                let n = stream.read(&mut byte).await?;
+                if n == 0 {
+                    bail!("proxy CONNECT failed: proxy closed the connection");
+                }
+                header.push(byte[0]);
+            }
+            let header_text = String::from_utf8_lossy(&header);
+            let status_line = header_text.lines().next().unwrap_or("").to_string();
+            let status: u16 = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            match status {
+                100..=199 => continue,
+                200..=299 => return anyhow::Ok(()),
+                _ => bail!(
+                    "proxy CONNECT failed: proxy at {} refused tunnel to {target} (HTTP {status})",
+                    proxy.endpoint()
+                ),
+            }
+        }
     };
-    match tokio::time::timeout(Duration::from_secs(15), read_header).await {
+    match tokio::time::timeout(stage_timeout, read_responses).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(err),
         Err(_) => bail!("proxy CONNECT failed: timed out waiting for proxy response"),
-    }
-
-    let header_text = String::from_utf8_lossy(&header);
-    let status_line = header_text.lines().next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if status != 200 {
-        bail!(
-            "proxy CONNECT failed: proxy at {} refused tunnel to {target} (HTTP {status})",
-            proxy.endpoint()
-        );
     }
     Ok(stream)
 }
@@ -440,6 +522,142 @@ mod tests {
         tunnel.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"x");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn debug_and_errors_never_leak_credentials() {
+        let p = ProxyConfig::parse("http://user:topsecret@proxy.example.com:3128").unwrap();
+        let dbg = format!("{p:?}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(!dbg.contains("Basic"), "{dbg}");
+        // Scheme-less input must not leak its password through parse errors.
+        let err = ProxyConfig::parse("user:topsecret@proxy.example.com:3128").unwrap_err();
+        assert!(!format!("{err}").contains("topsecret"), "{err}");
+        assert!(!format!("{err:?}").contains("topsecret"), "{err:?}");
+    }
+
+    #[test]
+    fn redact_strips_schemeless_userinfo() {
+        assert_eq!(
+            redact_proxy_url("user:secret@proxy.example.com:3128"),
+            "proxy.example.com:3128"
+        );
+    }
+
+    #[test]
+    fn ipv6_endpoint_is_bracketed() {
+        let p = ProxyConfig::parse("http://[::1]:3128").unwrap();
+        assert_eq!(p.endpoint(), "[::1]:3128");
+        assert_eq!(format_host_port("::1", 443), "[::1]:443");
+        assert_eq!(format_host_port("example.com", 443), "example.com:443");
+    }
+
+    #[test]
+    fn resolve_empty_env_values_fall_through() {
+        // Empty HTTPS_PROXY must not shadow a valid http_proxy.
+        let env = env_from(&[
+            ("HTTPS_PROXY", ""),
+            ("http_proxy", "http://lower-proxy:3128"),
+        ]);
+        let p = resolve_proxy("wss://gateway.discord.gg/?v=10", None, &env)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.endpoint(), "lower-proxy:3128");
+
+        // Empty NO_PROXY must not shadow a valid no_proxy.
+        let env = env_from(&[
+            ("HTTPS_PROXY", "http://env-proxy:3128"),
+            ("NO_PROXY", ""),
+            ("no_proxy", "gateway.discord.gg"),
+        ]);
+        assert!(resolve_proxy("wss://gateway.discord.gg/?v=10", None, &env)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn resolve_explicit_proxy_ignores_no_proxy() {
+        let env = env_from(&[("NO_PROXY", "gateway.discord.gg")]);
+        let p = resolve_proxy(
+            "wss://gateway.discord.gg/?v=10",
+            Some("http://flag-proxy:9000"),
+            &env,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.endpoint(), "flag-proxy:9000");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_consumes_interim_100_then_200() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection Established\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut one = [0u8; 1];
+            sock.read_exact(&mut one).await.unwrap();
+            sock.write_all(&one).await.unwrap();
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let mut tunnel = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap();
+        tunnel.write_all(b"y").await.unwrap();
+        let mut out = [0u8; 1];
+        tunnel.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"y");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_accepts_204_and_preserves_tunnel_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // 204 + the first tunnel byte sent in the same flush: the byte
+            // belongs to the tunnel stream and must reach the caller.
+            sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\nZ")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let mut tunnel = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap();
+        let mut out = [0u8; 1];
+        tunnel.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"Z");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_stalled_proxy_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            // Hold the connection open without ever answering CONNECT.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_tunnel_with_timeout(
+            &proxy,
+            "gateway.discord.gg",
+            443,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err}").contains("timed out"), "{err}");
     }
 
     #[tokio::test]
