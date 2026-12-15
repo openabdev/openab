@@ -82,6 +82,29 @@ flowchart TB
   Accepted Residual Risks. A hard provenance boundary needs a
   separate-UID mediator, not another flag shape.
 
+## Capability boundary: Receive vs Reply vs Initiate
+
+Before building an automation around `oab-client`, identify which of the three modes your workflow needs. `oab-client` covers **Receive** and **Reply** only; **Initiate** belongs to a separate Discord REST path.
+
+| Mode | What it does | Component | Gate / Policy | Credentials required |
+| --- | --- | --- | --- | --- |
+| **Receive** | Intake `@mention` events and wake the agent session | `oab-client daemon` + `wait` / `ack` | `--allowed-author` and pre-inbox `trusted_senders.json` (when non-empty) | Bot token for Gateway `IDENTIFY` (supplied via `--token-vendor-url`, `--token-file`, or `--token-fd`) |
+| **Reply** | Send typing indicator or reply to an **existing** inbox event | `oab-client typing` / `oab-client reply` | `trusted_senders.json` (`0600`); target channel/message bound from `inbox.jsonl`; audited to `reply_audit.jsonl` | Same bot-token source recorded by `daemon` in `client_config.json` (note: inherited `--token-fd` cannot be reused by later processes) |
+| **Initiate** | Proactively post a channel message, open a new thread, and `@mention` another bot | **Separate Discord REST path** (not `oab-client`) | Operator-governed REST / proxy policy (independent of `oab-client`) | `Authorization: Bot <token>` over HTTPS (`https://discord.com/api/v10`), e.g. via a header-injecting egress secret proxy |
+
+- **Receive**: `daemon` listens on Discord Gateway WSS, filters `MESSAGE_CREATE` events by `--allowed-author` and `trusted_senders.json`, writes accepted events to `inbox.jsonl`, and signals `wait` over `notify.sock`.
+- **Reply**: `reply` and `typing` only target events already recorded in `inbox.jsonl` whose author is in `trusted_senders.json`. The agent cannot specify an arbitrary channel, message, or recipient through `oab-client`.
+- **Initiate (outside `oab-client`)**: Opening a new thread and mentioning another bot to dispatch work is intentionally **not** an `oab-client` capability. Use a separate Discord REST client/proxy against `https://discord.com/api/v10`:
+  - **Endpoints**:
+    - `POST /channels/{channel.id}/messages` — post a top-level message in a channel or a message inside a thread (with `@mention` in `content` and optional `allowed_mentions`).
+    - `POST /channels/{channel.id}/messages/{message.id}/threads` — start a thread from an existing message (or `POST /channels/{channel.id}/threads` to start a thread without a parent message).
+  - **Required Discord Bot Permissions** (on the target channel/guild):
+    - `Send Messages`
+    - `Create Public Threads` (and/or `Create Private Threads` when creating private threads)
+    - `Send Messages in Threads`
+    - `Read Message History` (when referencing prior messages)
+  - **Credential shape**: Because Discord REST authenticates via the `Authorization: Bot <token>` HTTP header (unlike Gateway `IDENTIFY`), a header-injecting secret proxy can supply the token without exposing it to the agent.
+
 ## Token sources (exactly one)
 
 | Source | Flags | Notes |
