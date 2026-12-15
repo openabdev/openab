@@ -12,6 +12,12 @@ pub struct MentionFilter {
     pub allow_all_authors: bool,
     pub allowed_authors: Vec<String>,
     pub trusted_bots: Vec<String>,
+    /// Trusted *human* senders (#1663). When non-empty, a human mention
+    /// passes only if its author is on this list — every other human
+    /// mention is discarded before it reaches the inbox, regardless of
+    /// the broader author allowlist above (which governs attention, this
+    /// one governs authority). Empty = gate disabled (previous behavior).
+    pub trusted_senders: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -56,12 +62,33 @@ impl MentionFilter {
         if !self.allow_all_authors
             && self.allowed_authors.is_empty()
             && self.trusted_bots.is_empty()
+            && self.trusted_senders.is_empty()
         {
             bail!(
-                "fail-closed: at least one --allowed-author (or --trusted-bot) is required unless --allow-all-authors is explicitly set"
+                "fail-closed: at least one --allowed-author (or --trusted-bot / --trusted-sender) is required unless --allow-all-authors is explicitly set"
             );
         }
         Ok(())
+    }
+
+    /// Does this message structurally mention the bot (or a watched role)?
+    /// Used only to log discards of real mention attempts, not chatter.
+    pub fn structurally_mentions_bot(&self, msg: &DiscordMessage) -> bool {
+        msg.mentions.iter().any(|u| u.id == self.bot_id)
+            || self
+                .role_id
+                .as_ref()
+                .is_some_and(|rid| msg.mention_roles.iter().any(|r| r == rid))
+    }
+
+    /// True when the trusted-sender gate (#1663) is the reason this human
+    /// mention is dropped: the gate is configured and the author is not
+    /// on it. Gateway logs these as discards; other rejections stay quiet.
+    pub fn discarded_by_trust_gate(&self, msg: &DiscordMessage) -> bool {
+        !msg.author.bot
+            && msg.author.id != self.bot_id
+            && !self.trusted_senders.is_empty()
+            && !self.trusted_senders.iter().any(|id| id == &msg.author.id)
     }
 
     pub fn matches(&self, msg: &DiscordMessage) -> bool {
@@ -82,7 +109,20 @@ impl MentionFilter {
             }
         } else if !self.allow_all_authors
             && !self.allowed_authors.iter().any(|id| id == &msg.author.id)
+            && !self.trusted_senders.iter().any(|id| id == &msg.author.id)
         {
+            // Trusted senders satisfy the author gate on their own: the
+            // trust list is the stronger, narrower configuration, so an
+            // operator who sets only --trusted-sender gets a working
+            // daemon whose trust gate below does the discarding.
+            return false;
+        }
+
+        // Trusted-sender gate (#1663): when configured, only listed human
+        // senders' mentions survive; all others are discarded here, before
+        // the inbox. This applies on top of the author allowlist — being
+        // allowed to wake the agent is not being trusted to be answered.
+        if self.discarded_by_trust_gate(msg) {
             return false;
         }
 
@@ -133,6 +173,7 @@ mod tests {
             allow_all_authors: false,
             allowed_authors: vec!["user-42".to_string()],
             trusted_bots: vec![],
+            trusted_senders: vec![],
         }
     }
 
@@ -286,6 +327,46 @@ mod tests {
         msg.content = "```<@bot-123>```".to_string();
         msg.mentions.clear();
         assert!(!filter.matches(&msg));
+    }
+
+    #[test]
+    fn trusted_sender_gate_discards_unlisted_humans() {
+        let mut filter = sample_filter();
+        filter.allow_all_authors = true;
+        filter.allowed_authors.clear();
+        filter.trusted_senders = vec!["user-42".to_string()];
+
+        // The trusted sender still matches.
+        assert!(filter.matches(&sample_msg()));
+        assert!(!filter.discarded_by_trust_gate(&sample_msg()));
+
+        // Any other human is discarded by the trust gate, even though
+        // --allow-all-authors would otherwise let them through.
+        let mut msg = sample_msg();
+        msg.author.id = "user-99".to_string();
+        assert!(!filter.matches(&msg));
+        assert!(filter.discarded_by_trust_gate(&msg));
+    }
+
+    #[test]
+    fn trusted_sender_gate_disabled_when_list_empty() {
+        let mut filter = sample_filter();
+        filter.allow_all_authors = true;
+        filter.allowed_authors.clear();
+        let mut msg = sample_msg();
+        msg.author.id = "user-99".to_string();
+        assert!(filter.trusted_senders.is_empty());
+        assert!(filter.matches(&msg));
+        assert!(!filter.discarded_by_trust_gate(&msg));
+    }
+
+    #[test]
+    fn trusted_senders_alone_satisfy_startup_validation() {
+        let mut filter = sample_filter();
+        filter.allowed_authors.clear();
+        filter.trusted_senders = vec!["user-42".to_string()];
+        assert!(filter.validate().is_ok());
+        assert!(filter.matches(&sample_msg()));
     }
 
     #[test]

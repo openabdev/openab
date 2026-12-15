@@ -45,7 +45,19 @@ impl fmt::Display for SecretToken {
 pub enum TokenSource {
     Fd(RawFd),
     File(PathBuf),
-    Env { var: String, allow_insecure: bool },
+    Env {
+        var: String,
+        allow_insecure: bool,
+    },
+    /// Fetch the token at startup from an authenticated vending endpoint
+    /// (openab #1662). The client key is itself loaded from `key_source`
+    /// (fd / 0600 file) via the synchronous loader; the fetch is async and
+    /// is performed by `load_token_async`, not `load_token`.
+    Vendor {
+        url: String,
+        key_source: Box<TokenSource>,
+        allow_insecure_url: bool,
+    },
 }
 
 fn read_bounded_utf8<R: Read>(reader: R, label: &str) -> Result<String> {
@@ -123,6 +135,25 @@ pub fn read_secret_file(path: &Path, what: &str) -> Result<String> {
 /// - `File`: [`read_secret_file`].
 /// - `Env`: requires explicit `allow_insecure: true` (`--allow-insecure-token-env`)
 ///   and logs a warning to stderr.
+/// - `Vendor`: rejected here; use `load_token_async`, which fetches the
+///   token from the vending endpoint after loading the client key.
+pub async fn load_token_async(
+    source: &TokenSource,
+    proxy_url: Option<&str>,
+) -> Result<SecretToken> {
+    match source {
+        TokenSource::Vendor {
+            url,
+            key_source,
+            allow_insecure_url,
+        } => {
+            let key = load_token(key_source)?;
+            crate::vendor::fetch_token(url, &key, proxy_url, *allow_insecure_url).await
+        }
+        _ => load_token(source),
+    }
+}
+
 pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
     match source {
         TokenSource::Fd(fd) => {
@@ -160,6 +191,9 @@ pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
             let val = std::env::var(var)
                 .with_context(|| format!("token environment variable {var} is not set"))?;
             SecretToken::new(val)
+        }
+        TokenSource::Vendor { .. } => {
+            bail!("vendor token source requires the async loader (load_token_async)")
         }
     }
 }
