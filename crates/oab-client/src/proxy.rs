@@ -49,17 +49,18 @@ impl ProxyConfig {
     /// plaintext; the tunneled WSS traffic stays TLS-encrypted).
     pub fn parse(raw: &str) -> Result<Self> {
         let raw = raw.trim();
-        let Some((scheme, rest)) = raw.split_once("://") else {
-            bail!("proxy URL missing scheme: {}", redact_proxy_url(raw));
+        let Some((scheme, rest)) = split_valid_scheme(raw) else {
+            if raw.contains("://") {
+                bail!("unsupported proxy URL scheme (only http:// CONNECT proxies are supported)");
+            }
+            bail!("proxy URL missing scheme (expected http://host[:port])");
         };
         if !scheme.eq_ignore_ascii_case("http") {
-            bail!(
-                "unsupported proxy URL scheme '{scheme}' (only http:// CONNECT proxies are supported)"
-            );
+            bail!("unsupported proxy URL scheme (only http:// CONNECT proxies are supported)");
         }
         let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         if authority.is_empty() {
-            bail!("proxy URL missing host: {}", redact_proxy_url(raw));
+            bail!("proxy URL missing host");
         }
 
         let (userinfo, hostport) = match authority.rsplit_once('@') {
@@ -77,7 +78,7 @@ impl ProxyConfig {
 
         let (host, port) = parse_host_port(hostport, 8080)?;
         if host.is_empty() {
-            bail!("proxy URL missing host: {}", redact_proxy_url(raw));
+            bail!("proxy URL missing host");
         }
         Ok(Self {
             host,
@@ -102,30 +103,66 @@ pub fn format_host_port(host: &str, port: u16) -> String {
     }
 }
 
-fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn split_valid_scheme(raw: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    is_valid_scheme(scheme).then_some((scheme, rest))
+}
+
+fn parse_port_str(p: &str) -> Result<u16> {
+    if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+        bail!("invalid port in authority");
+    }
+    p.parse::<u16>().context("invalid port in authority")
+}
+
+/// Strictly parse an authority (`host[:port]` or `[ipv6][:port]`).
+/// Rejects ASCII control characters, whitespace, unbracketed IPv6 literals,
+/// trailing characters after a closing bracket, and empty or non-numeric ports.
+pub(crate) fn parse_host_port(authority: &str, default_port: u16) -> Result<(String, u16)> {
+    if authority.is_empty() {
+        bail!("authority missing host");
+    }
+    if authority
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        bail!("authority contains control or whitespace characters");
+    }
     if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: [::1]:3128
         let Some(end) = rest.find(']') else {
-            bail!("invalid IPv6 host in proxy URL");
+            bail!("invalid IPv6 host in authority");
         };
         let host = &rest[..end];
-        let port = match rest[end + 1..].strip_prefix(':') {
-            Some(p) => p
-                .parse::<u16>()
-                .with_context(|| format!("invalid proxy port '{p}'"))?,
-            None => default_port,
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            bail!("invalid IPv6 host in authority");
+        }
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            parse_port_str(p)?
+        } else {
+            bail!("unexpected trailing characters after IPv6 host");
         };
         return Ok((host.to_string(), port));
     }
-    match authority.rsplit_once(':') {
-        Some((host, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            let port = p
-                .parse::<u16>()
-                .with_context(|| format!("invalid proxy port '{p}'"))?;
-            Ok((host.to_string(), port))
-        }
-        _ => Ok((authority.to_string(), default_port)),
+    if authority.contains('[') || authority.contains(']') {
+        bail!("unexpected bracket in host");
     }
+    if let Some((host, p)) = authority.split_once(':') {
+        if host.is_empty() {
+            bail!("authority missing host");
+        }
+        let port = parse_port_str(p)?;
+        return Ok((host.to_string(), port));
+    }
+    Ok((authority.to_string(), default_port))
 }
 
 /// Minimal standard-alphabet base64 encoder (keeps the crate dependency-free).
@@ -178,7 +215,7 @@ fn percent_decode(s: &str) -> String {
 /// Handles scheme-less input too (`user:secret@host:3128`): the authority is
 /// everything up to the first `/`, `?` or `#`, with or without a scheme.
 pub fn redact_proxy_url(raw: &str) -> String {
-    let (prefix, rest) = match raw.split_once("://") {
+    let (prefix, rest) = match split_valid_scheme(raw) {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), raw),
     };
@@ -186,48 +223,106 @@ pub fn redact_proxy_url(raw: &str) -> String {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
+    if authority.is_empty() || tail.contains('@') {
+        return format!("{prefix}<redacted>");
+    }
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     format!("{prefix}{hostport}{tail}")
 }
 
 /// Extract `(host, port)` from a gateway URL (`wss://` default 443, `ws://` 80).
 pub fn gateway_host_port(raw: &str) -> Result<(String, u16)> {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        bail!("gateway URL missing scheme: {raw}");
+    let Some((scheme, rest)) = split_valid_scheme(raw) else {
+        bail!("gateway URL missing or invalid scheme");
     };
     let default_port = if scheme.eq_ignore_ascii_case("wss") {
         443
-    } else {
+    } else if scheme.eq_ignore_ascii_case("ws") {
         80
+    } else {
+        bail!("unsupported gateway URL scheme '{scheme}' (expected wss://)");
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        bail!("gateway URL missing host: {raw}");
+        bail!("gateway URL missing host or contains userinfo");
     }
     parse_host_port(authority, default_port)
 }
 
-/// Does `NO_PROXY` bypass the proxy for `host`?
+fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = entry.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = &rest[..end];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let p = after.strip_prefix(':')?;
+        let port = parse_port_str(p).ok()?;
+        return Some((host, Some(port)));
+    }
+    if entry.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((entry, None));
+    }
+    if let Some((host, p)) = entry.split_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = parse_port_str(p).ok()?;
+        return Some((host, Some(port)));
+    }
+    Some((entry, None))
+}
+
+/// Does `NO_PROXY` bypass the proxy for `(host, port)`?
 /// Entries are comma/space separated; matching is case-insensitive, a
 /// leading dot matches subdomains, a bare entry matches the host itself and
-/// its subdomains, and `*` matches everything.
-pub fn no_proxy_matches(no_proxy: &str, host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+/// its subdomains, a `:port` suffix scopes the match to that port, IPv6
+/// literals (bracketed or bare) are matched as literals, and `*` matches
+/// everything. CIDR entries are not supported.
+pub fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
+    let target_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let target_ipv6 = target_host.parse::<std::net::Ipv6Addr>().ok();
+
     for entry in no_proxy.split([',', ' ']) {
-        let entry = entry.trim().trim_end_matches('.').to_ascii_lowercase();
+        let entry = entry.trim().to_ascii_lowercase();
         if entry.is_empty() {
             continue;
         }
         if entry == "*" {
             return true;
         }
-        // Strip an optional :port suffix from the entry.
-        let entry_host = match entry.rsplit_once(':') {
-            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => h.to_string(),
-            _ => entry.clone(),
+        let Some((entry_host, entry_port)) = parse_no_proxy_entry(&entry) else {
+            continue;
         };
-        let entry_host = entry_host.trim_start_matches('.');
-        if host == entry_host || host.ends_with(&format!(".{entry_host}")) {
+        if let Some(ep) = entry_port {
+            if ep != port {
+                continue;
+            }
+        }
+        if let Ok(entry_ip) = entry_host.parse::<std::net::Ipv6Addr>() {
+            if target_ipv6 == Some(entry_ip) {
+                return true;
+            }
+            continue;
+        }
+        if target_ipv6.is_some() {
+            continue;
+        }
+        let entry_host = entry_host.trim_start_matches('.').trim_end_matches('.');
+        if entry_host.is_empty() {
+            continue;
+        }
+        if target_host == entry_host || target_host.ends_with(&format!(".{entry_host}")) {
             return true;
         }
     }
@@ -270,11 +365,11 @@ pub fn resolve_proxy(
         return Ok(None);
     };
     if !from_flag {
-        let (host, _port) = gateway_host_port(gateway_url)?;
+        let (host, port) = gateway_host_port(gateway_url)?;
         let no_proxy = env_nonempty(env, "NO_PROXY")
             .or_else(|| env_nonempty(env, "no_proxy"))
             .unwrap_or_default();
-        if no_proxy_matches(&no_proxy, &host) {
+        if no_proxy_matches(&no_proxy, &host, port) {
             tracing::info!(
                 gateway_host = %host,
                 "NO_PROXY bypasses the environment proxy for this gateway; connecting directly"
@@ -423,6 +518,12 @@ mod tests {
 
         assert!(ProxyConfig::parse("socks5://127.0.0.1:1080").is_err());
         assert!(ProxyConfig::parse("127.0.0.1:3128").is_err());
+        // F3: malformed proxy authorities must fail at parse time.
+        assert!(ProxyConfig::parse("http://proxy.example:abc").is_err());
+        assert!(ProxyConfig::parse("http://proxy.example:").is_err());
+        assert!(ProxyConfig::parse("http://[::1]x:3128").is_err());
+        assert!(ProxyConfig::parse("http://[::1]:abc").is_err());
+        assert!(ProxyConfig::parse("http://::1").is_err());
     }
 
     #[test]
@@ -439,20 +540,37 @@ mod tests {
 
     #[test]
     fn no_proxy_matching_rules() {
-        assert!(no_proxy_matches("gateway.discord.gg", "gateway.discord.gg"));
-        assert!(no_proxy_matches(".discord.gg", "gateway.discord.gg"));
-        assert!(no_proxy_matches("discord.gg", "gateway.discord.gg"));
-        assert!(no_proxy_matches("*", "anything.example.com"));
+        assert!(no_proxy_matches(
+            "gateway.discord.gg",
+            "gateway.discord.gg",
+            443
+        ));
+        assert!(no_proxy_matches(".discord.gg", "gateway.discord.gg", 443));
+        assert!(no_proxy_matches("discord.gg", "gateway.discord.gg", 443));
+        assert!(no_proxy_matches("*", "anything.example.com", 443));
         assert!(no_proxy_matches(
             "localhost, gateway.discord.gg:443",
-            "gateway.discord.gg"
+            "gateway.discord.gg",
+            443
         ));
-        assert!(!no_proxy_matches("example.com", "gateway.discord.gg"));
-        assert!(!no_proxy_matches("", "gateway.discord.gg"));
+        assert!(!no_proxy_matches(
+            "gateway.discord.gg:8443",
+            "gateway.discord.gg",
+            443
+        ));
+        assert!(!no_proxy_matches("example.com", "gateway.discord.gg", 443));
+        assert!(!no_proxy_matches("", "gateway.discord.gg", 443));
         assert!(!no_proxy_matches(
             "discord.gg.evil.com",
-            "gateway.discord.gg"
+            "gateway.discord.gg",
+            443
         ));
+        // IPv6 literals (bracketed and bare) and port-scoped IPv6.
+        assert!(no_proxy_matches("::1", "::1", 443));
+        assert!(no_proxy_matches("[::1]", "::1", 443));
+        assert!(no_proxy_matches("[::1]:443", "::1", 443));
+        assert!(!no_proxy_matches("[::1]:8443", "::1", 443));
+        assert!(no_proxy_matches("2001:db8::1", "2001:db8::1", 443));
     }
 
     #[test]
@@ -535,10 +653,40 @@ mod tests {
         let dbg = format!("{p:?}");
         assert!(!dbg.contains("topsecret"), "{dbg}");
         assert!(!dbg.contains("Basic"), "{dbg}");
-        // Scheme-less input must not leak its password through parse errors.
-        let err = ProxyConfig::parse("user:topsecret@proxy.example.com:3128").unwrap_err();
-        assert!(!format!("{err}").contains("topsecret"), "{err}");
-        assert!(!format!("{err:?}").contains("topsecret"), "{err:?}");
+        // Scheme-less and malformed inputs must not leak credentials across
+        // either the error chain or redact_proxy_url.
+        for bad in [
+            "user:topsecret@proxy.example.com:3128",
+            "//user:topsecret@proxy.example.com:3128",
+            "http:///user:topsecret@proxy.example.com:3128",
+            "user:topsecret@evil://proxy",
+        ] {
+            let redacted = redact_proxy_url(bad);
+            assert!(
+                !redacted.contains("topsecret"),
+                "redact_proxy_url({bad:?}) leaked: {redacted}"
+            );
+            let err = ProxyConfig::parse(bad).unwrap_err();
+            let alt = format!("{err:#}");
+            let dbg = format!("{err:?}");
+            assert!(!alt.contains("topsecret"), "{bad:?} -> {alt}");
+            assert!(!dbg.contains("topsecret"), "{bad:?} -> {dbg}");
+        }
+    }
+
+    #[test]
+    fn gateway_host_port_rejects_control_chars_and_malformed_authorities() {
+        for bad in [
+            "wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json",
+            "wss://gateway.discord.gg\n/?v=10",
+            "wss://gateway.discord.gg /?v=10",
+            "wss://gateway.discord.gg:/?v=10",
+            "wss://gateway.discord.gg:abc/?v=10",
+            "wss://::1/?v=10",
+            "wss://[::1]x:443/?v=10",
+        ] {
+            assert!(gateway_host_port(bad).is_err(), "expected err for {bad:?}");
+        }
     }
 
     #[test]

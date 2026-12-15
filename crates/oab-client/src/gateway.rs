@@ -191,7 +191,7 @@ impl GatewayState {
 /// or `*.discord.gg`). Plaintext `ws://` and non-Discord hosts are permitted only
 /// when `allow_insecure_ws` is explicitly enabled for local mock testing.
 pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
-    let Some((scheme, rest)) = raw.split_once("://") else {
+    let Some((scheme, _)) = raw.split_once("://") else {
         bail!("gateway URL missing scheme: {raw}");
     };
     let scheme_lower = scheme.to_ascii_lowercase();
@@ -206,27 +206,9 @@ pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
         }
     }
 
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        bail!("gateway URL missing host: {raw}");
-    }
-    if authority.contains('@') {
-        bail!("gateway URL must not contain userinfo: {raw}");
-    }
+    let (host, _port) = crate::proxy::gateway_host_port(raw)?;
 
-    let host = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            bail!("invalid IPv6 host in gateway URL: {raw}");
-        };
-        &authority[1..end]
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        bail!("gateway URL missing host: {raw}");
-    }
-
-    if !allow_insecure_ws && !is_allowed_discord_host(host) {
+    if !allow_insecure_ws && !is_allowed_discord_host(&host) {
         bail!("gateway host '{host}' is not in the Discord gateway allowlist");
     }
 
@@ -689,11 +671,29 @@ mod tests {
     }
 
     #[test]
+    fn gateway_url_validation_rejects_crlf_and_malformed_authorities() {
+        let injected = "wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json";
+        assert!(validate_gateway_url(injected, false).is_err());
+        assert!(validate_gateway_url(injected, true).is_err());
+        assert!(validate_gateway_url("wss://gateway.discord.gg:abc/?v=10", false).is_err());
+        assert!(validate_gateway_url("wss://gateway.discord.gg:/?v=10", false).is_err());
+        assert!(validate_gateway_url("wss://::1/?v=10", true).is_err());
+        assert!(validate_gateway_url("wss://[::1]x:443/?v=10", true).is_err());
+    }
+
+    #[test]
     fn malicious_resume_gateway_url_is_rejected_before_connecting() {
         let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
         st.on_ready(
             "sess-1".to_string(),
             Some("wss://evil.attacker.example".to_string()),
+        );
+        assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
+        assert_eq!(st.resume_gateway_url, None);
+
+        st.on_ready(
+            "sess-1".to_string(),
+            Some("wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json".to_string()),
         );
         assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
         assert_eq!(st.resume_gateway_url, None);

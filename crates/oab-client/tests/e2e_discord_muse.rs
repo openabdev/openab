@@ -16,6 +16,23 @@ fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_oab-client")
 }
 
+/// Build an `oab-client` command with ambient proxy environment variables
+/// cleared so tests remain hermetic even when `HTTPS_PROXY` etc. are set.
+fn oab_cmd() -> Command {
+    let mut cmd = Command::new(bin_path());
+    for var in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
@@ -128,7 +145,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
 
     // Spawn oab-client daemon
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -155,7 +172,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     );
 
     // Spawn oab-client wait BEFORE sending the mention
-    let wait_child = Command::new(bin_path())
+    let wait_child = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -206,7 +223,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     assert_eq!(unread[0].content, "ping <@bot-123> please check");
 
     // hook-check while in_flight within grace MUST be silent (no duplicate delivery)
-    let hook_out = Command::new(bin_path())
+    let hook_out = oab_cmd()
         .args([
             "hook-check",
             "--state-dir",
@@ -226,7 +243,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     );
 
     // Ack offset 1 -> advances watermark and clears in_flight
-    let ack_out = Command::new(bin_path())
+    let ack_out = oab_cmd()
         .args([
             "ack",
             "--state-dir",
@@ -240,7 +257,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     assert_eq!(read_in_flight(state_dir.path()).unwrap(), None);
 
     // Spawn a second waiter (inbox is empty -> blocks on UDS)
-    let mut wait2 = Command::new(bin_path())
+    let mut wait2 = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -261,7 +278,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     }
 
     // While waiter 2 is alive -> hook-check is silent ("waiter_alive")
-    let hook_alive = Command::new(bin_path())
+    let hook_alive = oab_cmd()
         .args([
             "hook-check",
             "--state-dir",
@@ -281,7 +298,7 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
     wait2.kill().unwrap();
     wait2.wait().unwrap();
 
-    let hook_dead = Command::new(bin_path())
+    let hook_dead = oab_cmd()
         .args([
             "hook-check",
             "--state-dir",
@@ -322,7 +339,7 @@ async fn e2e_wait_level_triggered_precheck_catches_existing_unread() {
         .unwrap();
 
     // Start wait AFTER event was already written -> pre-check must return immediately
-    let out = Command::new(bin_path())
+    let out = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -373,7 +390,7 @@ async fn e2e_f2_ack_upper_bound_clamp_then_new_message_surfaces_on_wait() {
     writer.append_message(&sample_msg("m2")).unwrap();
 
     // Ack 50 (> max_offset 2) -> must clamp to 2
-    let ack_out = Command::new(bin_path())
+    let ack_out = oab_cmd()
         .args([
             "ack",
             "--state-dir",
@@ -390,7 +407,7 @@ async fn e2e_f2_ack_upper_bound_clamp_then_new_message_surfaces_on_wait() {
 
     // Append 3rd message -> wait must surface offset 3 (NOT time out at 124)
     writer.append_message(&sample_msg("m3")).unwrap();
-    let wait_out = Command::new(bin_path())
+    let wait_out = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -502,7 +519,7 @@ async fn e2e_f3_seq_not_advanced_on_inbox_write_failure_and_replays_on_resume() 
     });
 
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -558,7 +575,7 @@ async fn e2e_f4_trust_boundary_4_cases_and_malicious_fixture_transcript() {
     let token_file = make_token_file(&state_dir, "mock-tok-f4");
 
     // Case 3: Unconfigured scope (no --guild-id/--channel-id and no --allow-all-scopes) fails closed at startup
-    let fail_closed = Command::new(bin_path())
+    let fail_closed = oab_cmd()
         .args([
             "daemon",
             "--state-dir",
@@ -574,7 +591,7 @@ async fn e2e_f4_trust_boundary_4_cases_and_malicious_fixture_transcript() {
     assert!(String::from_utf8_lossy(&fail_closed.stderr).contains("fail-closed"));
 
     // Case 3b (R2-F2): Configured scope but no --allowed-author and no --allow-all-authors fails closed at startup
-    let fail_closed_author = Command::new(bin_path())
+    let fail_closed_author = oab_cmd()
         .args([
             "daemon",
             "--state-dir",
@@ -685,7 +702,7 @@ async fn e2e_f4_trust_boundary_4_cases_and_malicious_fixture_transcript() {
     });
 
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -720,7 +737,7 @@ async fn e2e_f4_trust_boundary_4_cases_and_malicious_fixture_transcript() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let wait_out = Command::new(bin_path())
+    let wait_out = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -806,7 +823,7 @@ async fn e2e_f7_gateway_resilience_pre_hello_close_zero_hb_and_malformed_frame()
     });
 
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -964,7 +981,7 @@ async fn e2e_er1_reconnect_op7_op9_true_then_false_switches_resume_url_and_deliv
     });
 
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -1012,7 +1029,7 @@ async fn e2e_er3_wait_timeout_exit_124_and_token_fd_cross_process_spawn() {
     let state_dir = TempDir::new().unwrap();
 
     // 1. wait --timeout-secs 1 exits with code 124 and {"status":"timeout"}
-    let wait_out = Command::new(bin_path())
+    let wait_out = oab_cmd()
         .args([
             "wait",
             "--state-dir",
@@ -1064,7 +1081,7 @@ async fn e2e_er3_wait_timeout_exit_124_and_token_fd_cross_process_spawn() {
     });
 
     let _daemon = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -1124,7 +1141,7 @@ async fn e2e_r2_f4_second_daemon_on_same_state_dir_fails_fast() {
     });
 
     let _daemon1 = ChildGuard(
-        Command::new(bin_path())
+        oab_cmd()
             .args([
                 "daemon",
                 "--state-dir",
@@ -1159,7 +1176,7 @@ async fn e2e_r2_f4_second_daemon_on_same_state_dir_fails_fast() {
     assert!(lock_path.exists(), "daemon.lock must be created by daemon1");
 
     // Second daemon on the same state_dir MUST fail fast before connecting
-    let daemon2 = Command::new(bin_path())
+    let daemon2 = oab_cmd()
         .args([
             "daemon",
             "--state-dir",
@@ -1186,4 +1203,194 @@ async fn e2e_r2_f4_second_daemon_on_same_state_dir_fails_fast() {
         "unexpected stderr: {stderr}"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn e2e_f1_cli_gateway_url_crlf_rejected_before_proxy_connect() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "mock-tok-f1-cli");
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = proxy_listener.accept().await {
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let out = oab_cmd()
+        .env("HTTPS_PROXY", format!("http://{proxy_addr}"))
+        .args([
+            "daemon",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+            "--bot-id",
+            "bot-123",
+            "--allow-all-scopes",
+            "--allow-all-authors",
+            "--gateway-url",
+            "wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json",
+            "--token-file",
+            token_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        0,
+        "stub proxy must not receive any connection on invalid CLI gateway URL"
+    );
+    proxy_task.abort();
+}
+
+#[tokio::test]
+async fn e2e_f1_resume_gateway_url_crlf_rejected_and_connect_stays_clean() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "mock-tok-f1-resume");
+
+    // Mock Discord Gateway WS server
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+
+    let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw_task = tokio::spawn(async move {
+        // Session 1: send READY with malicious CRLF resume_gateway_url, then op 7 Reconnect.
+        let (tcp1, _) = gw_listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _identify = ws1.next().await.unwrap().unwrap();
+        ws1.send(Message::Text(
+            json!({
+                "op": 0,
+                "t": "READY",
+                "s": 1,
+                "d": {
+                    "session_id": "sess-f1",
+                    "resume_gateway_url": format!("ws://{gw_addr}\r\nX-Injected: yes")
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws1.send(Message::Text(json!({"op": 7, "d": null}).to_string()))
+            .await
+            .unwrap();
+        let _ = ws1.close(None).await;
+
+        // Session 2: daemon must reconnect to the original safe base_url and RESUME.
+        let (tcp2, _) = gw_listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let resume_msg = ws2.next().await.unwrap().unwrap();
+        let resume: Value = serde_json::from_str(resume_msg.to_text().unwrap()).unwrap();
+        assert_eq!(resume["op"], 6);
+        assert_eq!(resume["d"]["session_id"], "sess-f1");
+        let _ = resumed_tx.send(());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    // Stub HTTP CONNECT proxy forwarding to gw_addr while recording raw CONNECT bytes.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let recorded_connects: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded_connects);
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_bg);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 1];
+                while !buf.ends_with(b"\r\n\r\n") {
+                    if client.read_exact(&mut b).await.is_err() {
+                        return;
+                    }
+                    buf.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                recorded.lock().unwrap().push(req);
+                if client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if let Ok(mut upstream) = tokio::net::TcpStream::connect(gw_addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let _daemon = ChildGuard(
+        oab_cmd()
+            .env("HTTPS_PROXY", format!("http://{proxy_addr}"))
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--allow-all-scopes",
+                "--allow-all-authors",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), resumed_rx)
+        .await
+        .expect("timed out waiting for proxied RESUME after op 7")
+        .unwrap();
+
+    let connects = recorded_connects.lock().unwrap().clone();
+    assert_eq!(
+        connects.len(),
+        2,
+        "expected 2 CONNECT tunnels: {connects:?}"
+    );
+    let expected = format!("CONNECT {gw_addr} HTTP/1.1\r\nHost: {gw_addr}\r\n\r\n");
+    for req in &connects {
+        assert_eq!(req, &expected);
+        assert!(
+            !req.contains("X-Injected"),
+            "injected header in CONNECT: {req:?}"
+        );
+    }
+
+    proxy_task.abort();
+    gw_task.abort();
 }

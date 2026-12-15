@@ -88,6 +88,39 @@ impl TokenArgs {
     }
 }
 
+/// Wrapper for `--proxy-url` whose `Debug` and `Display` implementations
+/// redact embedded userinfo so raw credentials cannot leak via `{:?}` logging.
+#[derive(Clone)]
+struct RedactedProxyUrl(String);
+
+impl RedactedProxyUrl {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for RedactedProxyUrl {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(s.to_string()))
+    }
+}
+
+impl std::fmt::Debug for RedactedProxyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RedactedProxyUrl")
+            .field(&oab_client::proxy::redact_proxy_url(&self.0))
+            .finish()
+    }
+}
+
+impl std::fmt::Display for RedactedProxyUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&oab_client::proxy::redact_proxy_url(&self.0))
+    }
+}
+
 #[derive(Args, Debug)]
 struct DaemonArgs {
     /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
@@ -139,12 +172,13 @@ struct DaemonArgs {
     /// https_proxy / HTTP_PROXY / http_proxy environment variables, which
     /// are used when this flag is absent. TLS stays end-to-end to Discord.
     /// For env-derived proxies, NO_PROXY / no_proxy bypasses the proxy for
-    /// the Gateway host (and the bypass is logged); an explicit --proxy-url
-    /// is never bypassed. Warning: credentials embedded in a proxy URL are
-    /// visible in the process list, and proxy auth over http:// is sent to
-    /// the proxy in cleartext — prefer credential-free proxy URLs.
+    /// the Gateway host (and the bypass is logged; CIDR entries are not
+    /// supported); an explicit --proxy-url is never bypassed. Warning:
+    /// credentials embedded in a proxy URL are visible in the process list,
+    /// and proxy auth over http:// is sent to the proxy in cleartext — prefer
+    /// credential-free proxy URLs.
     #[arg(long)]
-    proxy_url: Option<String>,
+    proxy_url: Option<RedactedProxyUrl>,
 
     /// [Test-only] Allow plaintext ws:// or non-Discord gateway URLs (for local mock servers).
     #[arg(long, default_value_t = false, hide = true)]
@@ -244,7 +278,7 @@ async fn main() -> Result<()> {
                     invalid_session_jitter_max_ms: args.jitter_max_ms,
                 },
                 allow_insecure_ws: args.allow_insecure_gateway_url,
-                proxy_url: args.proxy_url,
+                proxy_url: args.proxy_url.map(|u| u.as_str().to_string()),
             };
             run_daemon(cfg).await?;
         }
@@ -334,4 +368,29 @@ fn check_and_mark_unread(state_dir: &std::path::Path) -> Result<Option<String>> 
         "inbox": inbox_path(state_dir),
     });
     Ok(Some(summary.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_args_debug_redacts_proxy_credentials() {
+        let cli = Cli::try_parse_from([
+            "oab-client",
+            "daemon",
+            "--bot-id",
+            "123",
+            "--allow-all-scopes",
+            "--allow-all-authors",
+            "--token-file",
+            "/dev/null",
+            "--proxy-url",
+            "http://user:topsecret@proxy.example.com:3128",
+        ])
+        .unwrap();
+        let dbg = format!("{cli:?}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(dbg.contains("proxy.example.com:3128"), "{dbg}");
+    }
 }
