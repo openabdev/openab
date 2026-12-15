@@ -1,14 +1,14 @@
-//! Shared rustls client configuration.
+//! TLS configurations for HTTPS and proxied Gateway connections.
 //!
-//! Roots = the webpki root set PLUS the host's native (system) roots.
-//! The native half matters on hosts whose egress goes through a
-//! TLS-intercepting proxy with its own CA installed in the system store
-//! (corporate proxies; the Muse sandbox egress CA that fronts
-//! discord.com is one). A client anchored only in webpki roots fails
-//! such a handshake with UnknownIssuer even though the host OS trusts
-//! the chain. Native roots are loaded best-effort: individual bad
-//! entries are skipped, and a host with no readable store simply falls
-//! back to the webpki set.
+//! For vendor and Discord REST requests, [`client_config`] trusts WebPKI
+//! roots plus the host's native roots. Native roots allow HTTPS through
+//! TLS-intercepting proxies whose CA is in the system store. Invalid
+//! entries are skipped. If the store is unavailable, only WebPKI roots
+//! remain.
+//!
+//! For the proxied Gateway WebSocket, `gateway_config` trusts only
+//! WebPKI roots, matching tokio-tungstenite's configured trust store.
+//! Direct Gateway connections use tokio-tungstenite's default connector.
 
 use std::sync::Arc;
 
