@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::{interval, sleep, MissedTickBehavior};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream,
+    WebSocketStream,
+};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
@@ -188,8 +191,8 @@ impl GatewayState {
 /// or `*.discord.gg`). Plaintext `ws://` and non-Discord hosts are permitted only
 /// when `allow_insecure_ws` is explicitly enabled for local mock testing.
 pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
-    let Some((scheme, rest)) = raw.split_once("://") else {
-        bail!("gateway URL missing scheme: {raw}");
+    let Some((scheme, _)) = raw.split_once("://") else {
+        bail!("gateway URL missing scheme (expected wss://)");
     };
     let scheme_lower = scheme.to_ascii_lowercase();
     match scheme_lower.as_str() {
@@ -198,32 +201,14 @@ pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
         "ws" => {
             bail!("plaintext ws:// gateway URL is rejected in production (use wss://)");
         }
-        other => {
-            bail!("unsupported gateway URL scheme '{other}' (expected wss://)");
+        _ => {
+            bail!("unsupported gateway URL scheme (expected wss://)");
         }
     }
 
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        bail!("gateway URL missing host: {raw}");
-    }
-    if authority.contains('@') {
-        bail!("gateway URL must not contain userinfo: {raw}");
-    }
+    let (host, _port) = crate::proxy::gateway_host_port(raw)?;
 
-    let host = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            bail!("invalid IPv6 host in gateway URL: {raw}");
-        };
-        &authority[1..end]
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() {
-        bail!("gateway URL missing host: {raw}");
-    }
-
-    if !allow_insecure_ws && !is_allowed_discord_host(host) {
+    if !allow_insecure_ws && !is_allowed_discord_host(&host) {
         bail!("gateway host '{host}' is not in the Discord gateway allowlist");
     }
 
@@ -275,6 +260,10 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     pub backoff: BackoffConfig,
     pub allow_insecure_ws: bool,
+    /// Explicit `--proxy-url`; when `None`, proxy configuration falls back
+    /// to the `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
+    /// environment variables (see `crate::proxy`).
+    pub proxy_url: Option<String>,
 }
 
 enum SessionExit {
@@ -325,6 +314,54 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
     }
 }
 
+/// Connect to the gateway, tunneling through an HTTP CONNECT egress proxy
+/// when one is configured (explicit flag or proxy environment variables).
+/// Without a proxy this is exactly the previous direct-connect path. With a
+/// proxy, TLS still runs end-to-end to the gateway host over the tunnel.
+async fn connect_gateway(
+    url: &str,
+    proxy_url: Option<&str>,
+) -> Result<(
+    WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+)> {
+    let proxy = crate::proxy::resolve_proxy(url, proxy_url, &|name| std::env::var(name).ok())
+        .with_context(|| format!("invalid proxy configuration for {url}"))?;
+    let Some(proxy) = proxy else {
+        return connect_async(url)
+            .await
+            .with_context(|| format!("WebSocket connect failed for {url}"));
+    };
+
+    let (host, port) = crate::proxy::gateway_host_port(url)?;
+    info!(
+        proxy = %proxy.endpoint(),
+        target = %crate::proxy::format_host_port(&host, port),
+        "connecting to Discord Gateway via HTTP CONNECT proxy"
+    );
+    // Bound the whole proxied establishment (CONNECT + TLS + WebSocket
+    // handshake): a proxy that stalls at any stage must surface as a
+    // timeout error in the reconnect path, not pin the daemon forever.
+    let establish = async {
+        let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
+        client_async_tls_with_config(url, tunnel, None, None)
+            .await
+            .with_context(|| {
+                format!(
+                    "WebSocket connect failed for {url} via proxy {}",
+                    proxy.endpoint()
+                )
+            })
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), establish).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "timed out establishing gateway connection via proxy {}",
+            proxy.endpoint()
+        ),
+    }
+}
+
 async fn run_single_session(
     url: &str,
     cfg: &DaemonConfig,
@@ -332,9 +369,7 @@ async fn run_single_session(
     inbox: &mut InboxWriter,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
-    let (ws_stream, _) = connect_async(url)
-        .await
-        .with_context(|| format!("WebSocket connect failed for {url}"))?;
+    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
     let (mut write, mut read) = ws_stream.split();
 
     // Wait for op 10 HELLO
@@ -636,11 +671,45 @@ mod tests {
     }
 
     #[test]
+    fn gateway_url_missing_scheme_does_not_leak_credentials() {
+        for bad in [
+            "user:topsecret@gateway.discord.gg",
+            "user:topsecret@wss://gateway.discord.gg",
+        ] {
+            let err = validate_gateway_url(bad, false).unwrap_err();
+            let alt = format!("{err:#}");
+            let dbg = format!("{err:?}");
+            assert!(!alt.contains("topsecret"), "{bad:?} -> {alt}");
+            assert!(!alt.contains("user:topsecret"), "{bad:?} -> {alt}");
+            assert!(!dbg.contains("topsecret"), "{bad:?} -> {dbg}");
+            assert!(!dbg.contains("user:topsecret"), "{bad:?} -> {dbg}");
+        }
+    }
+
+    #[test]
+    fn gateway_url_validation_rejects_crlf_and_malformed_authorities() {
+        let injected = "wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json";
+        assert!(validate_gateway_url(injected, false).is_err());
+        assert!(validate_gateway_url(injected, true).is_err());
+        assert!(validate_gateway_url("wss://gateway.discord.gg:abc/?v=10", false).is_err());
+        assert!(validate_gateway_url("wss://gateway.discord.gg:/?v=10", false).is_err());
+        assert!(validate_gateway_url("wss://::1/?v=10", true).is_err());
+        assert!(validate_gateway_url("wss://[::1]x:443/?v=10", true).is_err());
+    }
+
+    #[test]
     fn malicious_resume_gateway_url_is_rejected_before_connecting() {
         let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
         st.on_ready(
             "sess-1".to_string(),
             Some("wss://evil.attacker.example".to_string()),
+        );
+        assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
+        assert_eq!(st.resume_gateway_url, None);
+
+        st.on_ready(
+            "sess-1".to_string(),
+            Some("wss://gateway.discord.gg:443\r\nX-Injected: yes/?v=10&encoding=json".to_string()),
         );
         assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
         assert_eq!(st.resume_gateway_url, None);
