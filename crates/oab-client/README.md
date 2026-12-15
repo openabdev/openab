@@ -51,6 +51,16 @@ flowchart TB
     REST -->|"reply appears in channel"| Operator
 ```
 
+## Version ↔ feature matrix
+
+Pick the release that matches your host and workflow requirements before deploying. Each row states what the release supports and where to **stop and upgrade** rather than improvising workarounds.
+
+| Release | Proxy support | Vendor token source | Trusted-sender / reply | Explicit stopping point |
+| --- | --- | --- | --- | --- |
+| [`oab-client-v0.1.0`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.1.0) | None (direct Gateway WSS only) | None (`--token-fd`, `--token-file`, `--token-env` only) | None (`daemon`, `wait`, `ack`, `hook-check`, `forward` only) | **Stop here** if you only need direct-egress mention intake with an operator-supplied token. If you need an HTTP `CONNECT` egress proxy, a token vending endpoint, or sender-gated `reply`/`typing`, stop and upgrade to `v0.2.1` instead of writing custom wrappers. |
+| [`oab-client-v0.2.0`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.0) | HTTP `CONNECT` (`--proxy-url`, `HTTPS_PROXY`/`HTTP_PROXY`, `NO_PROXY`) | `--token-vendor-url` + `--token-vendor-key-fd` / `--token-vendor-key-file` | `--trusted-sender` / `trusted_senders.json` gate + `reply`, `typing`, `reply_audit.jsonl` | **Stop here** if TLS handshakes behind your proxy or vending endpoint time out (ALPN missing on `ClientHello`, fixed in `v0.2.1`) — upgrade to `v0.2.1` rather than disabling TLS verification. Note: `v0.2.0` ships the vending consumer only; initial client-key enrollment/approval depends on the operator's vending deployment. |
+| [`oab-client-v0.2.1`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.1) *(latest)* | HTTP `CONNECT` + explicit `http/1.1` ALPN on HTTPS and proxied Gateway TLS | Same as `v0.2.0` (with ALPN fix on vendor HTTPS) | Same as `v0.2.0` | **Stop here** if your workflow requires **initiating** new Discord threads or mentioning other bots — `oab-client` only covers receiving mentions and sender-gated replies to existing events (initiation uses a separate Discord REST path). Also, an inherited `--token-fd` daemon cannot share its FD with later `reply`/`typing` invocations; use `--token-file` or `--token-vendor-url` when `reply`/`typing` is required. |
+
 ## Why it is shaped this way
 
 - **The token is a payload secret, not a header secret.** Discord Gateway
