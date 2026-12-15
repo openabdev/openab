@@ -70,6 +70,12 @@ impl ProxyConfig {
 
         let auth_header = match userinfo {
             Some(ui) if !ui.is_empty() => {
+                if ui
+                    .chars()
+                    .any(|c| c.is_ascii_control() || c.is_whitespace())
+                {
+                    bail!("proxy URL userinfo contains control or whitespace characters");
+                }
                 let decoded = percent_decode(ui);
                 Some(format!("Basic {}", base64_encode(decoded.as_bytes())))
             }
@@ -672,6 +678,25 @@ mod tests {
             assert!(!alt.contains("topsecret"), "{bad:?} -> {alt}");
             assert!(!dbg.contains("topsecret"), "{bad:?} -> {dbg}");
         }
+    }
+
+    #[test]
+    fn userinfo_rejects_control_chars_and_whitespace_and_accepts_valid_userinfo() {
+        for bad in [
+            "http://user:pass\r\nX-Injected: yes@proxy.example.com:3128",
+            "http://user:pass\n@proxy.example.com:3128",
+            "http://user:pa ss@proxy.example.com:3128",
+            "http://us\ter:pass@proxy.example.com:3128",
+        ] {
+            assert!(ProxyConfig::parse(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let valid = ProxyConfig::parse("http://alice:s3cr3t_!@proxy.example.com:3128").unwrap();
+        assert_eq!(valid.endpoint(), "proxy.example.com:3128");
+        assert_eq!(
+            valid.auth_header.as_deref(),
+            Some("Basic YWxpY2U6czNjcjN0XyE=")
+        );
     }
 
     #[test]

@@ -192,7 +192,7 @@ impl GatewayState {
 /// when `allow_insecure_ws` is explicitly enabled for local mock testing.
 pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
     let Some((scheme, _)) = raw.split_once("://") else {
-        bail!("gateway URL missing scheme: {raw}");
+        bail!("gateway URL missing scheme (expected wss://)");
     };
     let scheme_lower = scheme.to_ascii_lowercase();
     match scheme_lower.as_str() {
@@ -668,6 +668,17 @@ mod tests {
 
         // Test-only opt-in allows local mock ws://
         assert!(validate_gateway_url("ws://127.0.0.1:9000", true).is_ok());
+    }
+
+    #[test]
+    fn gateway_url_missing_scheme_does_not_leak_credentials() {
+        let err = validate_gateway_url("user:topsecret@gateway.discord.gg", false).unwrap_err();
+        let alt = format!("{err:#}");
+        let dbg = format!("{err:?}");
+        assert!(!alt.contains("topsecret"), "{alt}");
+        assert!(!alt.contains("user:topsecret"), "{alt}");
+        assert!(!dbg.contains("topsecret"), "{dbg}");
+        assert!(!dbg.contains("user:topsecret"), "{dbg}");
     }
 
     #[test]
