@@ -201,8 +201,8 @@ pub fn validate_gateway_url(raw: &str, allow_insecure_ws: bool) -> Result<()> {
         "ws" => {
             bail!("plaintext ws:// gateway URL is rejected in production (use wss://)");
         }
-        other => {
-            bail!("unsupported gateway URL scheme '{other}' (expected wss://)");
+        _ => {
+            bail!("unsupported gateway URL scheme (expected wss://)");
         }
     }
 
@@ -672,13 +672,18 @@ mod tests {
 
     #[test]
     fn gateway_url_missing_scheme_does_not_leak_credentials() {
-        let err = validate_gateway_url("user:topsecret@gateway.discord.gg", false).unwrap_err();
-        let alt = format!("{err:#}");
-        let dbg = format!("{err:?}");
-        assert!(!alt.contains("topsecret"), "{alt}");
-        assert!(!alt.contains("user:topsecret"), "{alt}");
-        assert!(!dbg.contains("topsecret"), "{dbg}");
-        assert!(!dbg.contains("user:topsecret"), "{dbg}");
+        for bad in [
+            "user:topsecret@gateway.discord.gg",
+            "user:topsecret@wss://gateway.discord.gg",
+        ] {
+            let err = validate_gateway_url(bad, false).unwrap_err();
+            let alt = format!("{err:#}");
+            let dbg = format!("{err:?}");
+            assert!(!alt.contains("topsecret"), "{bad:?} -> {alt}");
+            assert!(!alt.contains("user:topsecret"), "{bad:?} -> {alt}");
+            assert!(!dbg.contains("topsecret"), "{bad:?} -> {dbg}");
+            assert!(!dbg.contains("user:topsecret"), "{bad:?} -> {dbg}");
+        }
     }
 
     #[test]

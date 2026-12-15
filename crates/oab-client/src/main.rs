@@ -392,5 +392,11 @@ mod tests {
         let dbg = format!("{cli:?}");
         assert!(!dbg.contains("topsecret"), "{dbg}");
         assert!(dbg.contains("proxy.example.com:3128"), "{dbg}");
+        let Commands::Daemon(daemon_args) = cli.command else {
+            panic!("expected Daemon")
+        };
+        let disp = format!("{}", daemon_args.proxy_url.unwrap());
+        assert!(!disp.contains("topsecret"), "{disp}");
+        assert!(disp.contains("proxy.example.com:3128"), "{disp}");
     }
 }
