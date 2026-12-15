@@ -298,3 +298,14 @@ release-pr.yml 和 tag-on-merge.yml 使用 GitHub App token 來建立 PR 和推�
 - **Stable release 必須先有 pre-release**：promote-stable 會查找 `v{version}-*` 的 pre-release tag，找不到就失敗
 - **promote 用 version tag 找 image**：不依賴 commit SHA，pre-release 和 stable 可以在不同 commit 上
 - **外部用戶不會裝到 pre-release**：`helm install` 預設只拿 stable 版本，pre-release 需明確指定 `--version`
+
+## `oab-client` Release Checklist
+
+`oab-client` ships on its own tag prefix (`oab-client-v*`) via `.github/workflows/oab-client-release.yml`. Before tagging a new `oab-client-v*` release:
+
+- [ ] Bump `version` in `crates/oab-client/Cargo.toml` and update `crates/oab-client/Cargo.lock` so locked builds match the tag version (`verify-tag` enforces exact equality).
+- [ ] Run pre-tag locked verification in `crates/oab-client`: `cargo test --locked` and `cargo metadata --locked` (or `cargo check --locked`) to ensure `Cargo.lock` is in sync before tagging.
+- [ ] Update the **Version ↔ feature matrix** in [crates/oab-client/README.md](crates/oab-client/README.md#version--feature-matrix) with the new release's capabilities (proxy support, vendor token source, trusted-sender/reply, inbox consumption/delivery) and its explicit stopping point.
+- [ ] Verify the landing-page link in [README.md](README.md#standalone-discord-client-oab-client) still points to the matrix.
+- [ ] Tag `oab-client-v<version>` and push to trigger `.github/workflows/oab-client-release.yml`.
+- [ ] Post-tag verification: inspect each platform job (`build` for Linux, `build-darwin` / fallback `build-darwin-fallback`) and confirm all expected release tarballs + `SHA256SUMS` are attached to the GitHub Release (a release can succeed via `build-darwin-fallback` even if the overall workflow run status is red).

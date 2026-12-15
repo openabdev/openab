@@ -51,6 +51,16 @@ flowchart TB
     REST -->|"reply appears in channel"| Operator
 ```
 
+## Version ↔ feature matrix
+
+Pick the release that matches your host and workflow requirements before deploying. Each row states what the release supports and where to **stop and upgrade** rather than improvising workarounds. (`v0.2.0` is superseded by `v0.2.1`.)
+
+| Release | Proxy support | Vendor token source | Trusted-sender / reply | Inbox consumption / delivery | Explicit stopping point |
+| --- | --- | --- | --- | --- | --- |
+| [`oab-client-v0.1.0`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.1.0) | None (direct Gateway WSS only) | None (`--token-fd`, `--token-file`, `--token-env` only) | None (`daemon`, `wait`, `ack`, `hook-check` only) | Local file inbox (`inbox.jsonl`) + UDS `wait`/`ack` only (`forward` requires `v0.2.0+`) | **Stop here** only if you have direct egress, an operator-supplied token, and UDS `wait`/`ack` intake. If you need an HTTP `CONNECT` egress proxy, a token vending endpoint, `forward` webhook delivery, or sender-gated `reply`/`typing` → **upgrade to `v0.2.1`** instead of writing custom wrappers. |
+| [`oab-client-v0.2.0`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.0) *(superseded by `v0.2.1`)* | HTTP `CONNECT` (`--proxy-url`, `HTTPS_PROXY`/`HTTP_PROXY`, `NO_PROXY`) | `--token-vendor-url` + `--token-vendor-key-fd` / `--token-vendor-key-file` | `--trusted-sender` / `trusted_senders.json` gate + `reply`, `typing`, `reply_audit.jsonl` | Local file inbox + UDS `wait`/`ack`, plus `forward` HTTPS webhook delivery (ordered, at-least-once, mutually exclusive with `wait`) | **Superseded by `v0.2.1`.** Known issue: TLS handshakes behind `CONNECT` proxies or vending endpoints may time out without `http/1.1` ALPN (fixed in `v0.2.1`) — upgrade to `v0.2.1` rather than disabling TLS verification. Shares the `v0.2.x` boundaries below (vending consumer only; no initiation; inherited FD sources non-reusable across `reply`/`typing`). |
+| [`oab-client-v0.2.1`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.1) *(latest)* | HTTP `CONNECT` + explicit `http/1.1` ALPN on HTTPS and proxied Gateway TLS | Same as `v0.2.0` (with ALPN fix on vendor HTTPS) | Same as `v0.2.0` | Same as `v0.2.0` (`wait`/`ack` or `forward` webhook delivery) | **Stop here** if your workflow requires **initiating** new Discord threads or outbound bot-to-bot dispatch (`oab-client` only receives mentions and replies to existing events, though reply content itself can contain mention markup — initiation uses a separate Discord REST path). Also, inherited `--token-fd` and `--token-vendor-key-fd` sources cannot be reused by later `reply`/`typing` invocations; pair `--token-vendor-url` with `--token-vendor-key-file` (or use `--token-file`) when `reply`/`typing` is needed. |
+
 ## Why it is shaped this way
 
 - **The token is a payload secret, not a header secret.** Discord Gateway
@@ -175,6 +185,7 @@ unchanged.
 | `wait` | Block until new inbox events arrive (level-triggered; safe to re-arm). |
 | `ack` | Advance the read watermark. |
 | `hook-check` | Report waiter liveness / in-flight state for supervisor hooks. |
+| `forward` | Ordered, at-least-once HTTPS webhook delivery of inbox events (mutually exclusive with `wait`; `v0.2.0+`). |
 | `typing` | Fire the channel typing indicator for a stored event — the receipt signal. `--sustain-secs N` re-fires every ~7 s until the reply for that offset is recorded as sent. |
 | `reply` | Send a reply to a stored event, gated by the trusted-sender list, with an audit trail. |
 

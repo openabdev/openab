@@ -59,6 +59,7 @@ webhook platforms and `WS/webhook` for Feishu/Lark.
 - **Thread-based multi-turn** — auto-creates threads; no @mention needed for follow-ups
 - **Multi-agent collaboration** — bot-to-bot messaging for coordinated workflows ([docs/multi-agent.md](docs/multi-agent.md))
 - **Agent control plane (preview)** — standalone `openab-cp` service for direct agent-to-agent delegation over WebSocket, with identity-bound registration and CP-authoritative policy; runtime client and facade land in follow-up releases ([docs/control-plane.md](docs/control-plane.md))
+- **Sandboxed host Discord client (`oab-client`)** — standalone CLI that turns trusted Discord mentions into a local file-based inbox with egress-proxy, token-vending, and sender-gated `reply`/`typing` support ([crates/oab-client/README.md](crates/oab-client/README.md#version--feature-matrix))
 - **Agent-controlled reply-to** — agents choose which message to reply to via `[[reply_to:id]]` directive, enabling clear conversation threads in multi-bot channels ([docs/output-directives.md](docs/output-directives.md))
 - **Edit-streaming** — live-updates the Discord message every 1.5s as tokens arrive
 - **Emoji status reactions** — 👀→🤔→🔥/👨‍💻/⚡→👍+random mood face
@@ -298,6 +299,10 @@ oabctl create my-bot && oabctl apply -f my-bot/manifest.yaml --wait
 
 See **[docs/oabctl.md](docs/oabctl.md)** for the full guide — installation,
 manifest schema, ingress/webhooks, secrets, and bootstrap.
+
+## Standalone Discord Client (`oab-client`)
+
+Running an agent inside a sandboxed VM (without hosting the full `openab` broker) and want it to receive trusted Discord mentions or send sender-gated replies? See **[crates/oab-client/README.md](crates/oab-client/README.md)** and its **[Version ↔ Feature Matrix](crates/oab-client/README.md#version--feature-matrix)** to pick the right `oab-client-v*` release for your environment before starting.
 
 ## Inspired By
 
