@@ -431,7 +431,9 @@ pub fn ack_offset(state_dir: &Path, requested: u64) -> Result<AckResult> {
     })
 }
 
-/// Atomically persist the acked watermark. ONLY `oab-client ack` calls this.
+/// Atomically persist the acked watermark. Callers must hold
+/// [`crate::lock::WatermarkLock`]: `oab-client ack` (via [`ack_offset`]) and
+/// `oab-client forward`'s forward-only ack do.
 pub fn write_watermark(state_dir: &Path, offset: u64) -> Result<()> {
     ensure_state_dir(state_dir)?;
     let path = watermark_path(state_dir);

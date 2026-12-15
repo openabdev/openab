@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub const WAITER_LOCK_FILE: &str = "waiter.lock";
 pub const DAEMON_LOCK_FILE: &str = "daemon.lock";
+pub const WATERMARK_LOCK_FILE: &str = "watermark.lock";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaiterInfo {
@@ -90,6 +91,65 @@ impl DaemonLock {
             "another oab-client daemon is already active on this state_dir",
         )?;
         Ok(Self { _file: file })
+    }
+}
+
+/// Blocking exclusive `flock` that serializes every watermark update
+/// (`oab-client ack` and `forward`'s acks), so a read-check-write cannot
+/// interleave with another writer and the shared temp file is never written
+/// by two processes at once. Released on drop or process death.
+pub struct WatermarkLock {
+    _file: File,
+}
+
+impl WatermarkLock {
+    fn open(state_dir: &Path) -> Result<(File, PathBuf)> {
+        ensure_state_dir(state_dir)?;
+        let path = state_dir.join(WATERMARK_LOCK_FILE);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("failed to open watermark lock {}", path.display()))?;
+        Ok((file, path))
+    }
+
+    /// Non-blocking attempt: `Ok(None)` while another process holds it, so an
+    /// async caller can keep watching for shutdown between attempts.
+    pub fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
+        let (file, path) = Self::open(state_dir)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Some(Self { _file: file }));
+            }
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                ErrorKind::WouldBlock => return Ok(None),
+                ErrorKind::Interrupted => continue,
+                _ => {
+                    return Err(err).with_context(|| format!("flock failed on {}", path.display()))
+                }
+            }
+        }
+    }
+
+    /// Blocking acquisition, for the one-shot `oab-client ack`.
+    pub fn acquire(state_dir: &Path) -> Result<Self> {
+        let (file, path) = Self::open(state_dir)?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != ErrorKind::Interrupted {
+                return Err(err).with_context(|| format!("flock failed on {}", path.display()));
+            }
+        }
     }
 }
 
