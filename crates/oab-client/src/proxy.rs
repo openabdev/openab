@@ -355,7 +355,12 @@ async fn connect_tunnel_with_timeout(
                 if total_read > 32 * 1024 {
                     bail!("proxy CONNECT failed: response headers too large");
                 }
-                let n = stream.read(&mut byte).await?;
+                let n = stream.read(&mut byte).await.map_err(|err| {
+                    anyhow::Error::new(err).context(format!(
+                        "proxy CONNECT failed: error reading response from proxy at {}",
+                        proxy.endpoint()
+                    ))
+                })?;
                 if n == 0 {
                     bail!("proxy CONNECT failed: proxy closed the connection");
                 }
@@ -658,6 +663,29 @@ mod tests {
         .await
         .unwrap_err();
         assert!(format!("{err}").contains("timed out"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_reset_mid_response_keeps_proxy_context() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Read only one byte of the CONNECT request, then drop the
+            // socket: closing with unread data in the receive buffer makes
+            // the kernel answer RST, so the client's pending read fails
+            // with ConnectionReset instead of a clean EOF.
+            let mut one = [0u8; 1];
+            sock.read_exact(&mut one).await.unwrap();
+            drop(sock);
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("proxy CONNECT failed"), "{msg}");
+        assert!(msg.contains(&proxy.endpoint()), "{msg}");
     }
 
     #[tokio::test]

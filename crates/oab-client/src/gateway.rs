@@ -354,7 +354,7 @@ async fn connect_gateway(
     let (host, port) = crate::proxy::gateway_host_port(url)?;
     info!(
         proxy = %proxy.endpoint(),
-        target = %format!("{host}:{port}"),
+        target = %crate::proxy::format_host_port(&host, port),
         "connecting to Discord Gateway via HTTP CONNECT proxy"
     );
     // Bound the whole proxied establishment (CONNECT + TLS + WebSocket
