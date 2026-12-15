@@ -84,23 +84,26 @@ flowchart TB
 
 ## Capability boundary: Receive vs Reply vs Initiate
 
-Before building an automation around `oab-client`, identify which of the three modes your workflow needs. `oab-client` covers **Receive** and **Reply** only; **Initiate** belongs to a separate Discord REST path.
+Before building an automation around `oab-client`, identify which of the three modes your workflow needs. `oab-client` covers **Receive** and **Reply** only (`v0.2.0+` for `forward`, `reply`, and `typing`; `v0.1.0` covers Receive via `daemon` + `wait`/`ack` only — see the `Version ↔ feature matrix` above / in `crates/oab-client/README.md`); **Initiate** belongs to a separate Discord REST path.
 
 | Mode | What it does | Component | Gate / Policy | Credentials required |
 | --- | --- | --- | --- | --- |
-| **Receive** | Intake `@mention` events and wake the agent session | `oab-client daemon` + `wait` / `ack` | `--allowed-author` and pre-inbox `trusted_senders.json` (when non-empty) | Bot token for Gateway `IDENTIFY` (supplied via `--token-vendor-url`, `--token-file`, or `--token-fd`) |
-| **Reply** | Send typing indicator or reply to an **existing** inbox event | `oab-client typing` / `oab-client reply` | `trusted_senders.json` (`0600`); target channel/message bound from `inbox.jsonl`; audited to `reply_audit.jsonl` | Same bot-token source recorded by `daemon` in `client_config.json` (note: inherited `--token-fd` cannot be reused by later processes) |
+| **Receive** | Intake `@mention` events and wake the agent session or deliver via webhook | `oab-client daemon` + `wait` / `ack`, or `forward` (`v0.2.0+`) | `--allowed-author` + union of `trusted_senders.json` and `--trusted-sender` flags; **empty trusted list = gate off** (falls back to `--allowed-author`) | Bot token for Gateway `IDENTIFY` (`--token-vendor-url`, `--token-file`, `--token-fd`, or `--token-env` + `--allow-insecure-token-env`) |
+| **Typing** | Send typing indicator for an **existing** inbox event (`v0.2.0+`) | `oab-client typing` | Target channel bound from `inbox.jsonl`; **not** trusted-sender gated and **not** written to `reply_audit.jsonl` | Same bot-token source recorded by `daemon` in `client_config.json` (inherited `--token-fd` and `--token-vendor-key-fd` cannot be reused by later processes) |
+| **Reply** | Send a reply to an **existing** inbox event (`v0.2.0+`) | `oab-client reply` | `trusted_senders.json` **file-only** (`0600` or `0400`; **empty/missing file = fail-closed**); target channel/message bound from `inbox.jsonl`; audited to `reply_audit.jsonl` | Same bot-token source recorded by `daemon` in `client_config.json` (inherited `--token-fd` and `--token-vendor-key-fd` cannot be reused by later processes) |
 | **Initiate** | Proactively post a channel message, open a new thread, and `@mention` another bot | **Separate Discord REST path** (not `oab-client`) | Operator-governed REST / proxy policy (independent of `oab-client`) | `Authorization: Bot <token>` over HTTPS (`https://discord.com/api/v10`), e.g. via a header-injecting egress secret proxy |
 
-- **Receive**: `daemon` listens on Discord Gateway WSS, filters `MESSAGE_CREATE` events by `--allowed-author` and `trusted_senders.json`, writes accepted events to `inbox.jsonl`, and signals `wait` over `notify.sock`.
-- **Reply**: `reply` and `typing` only target events already recorded in `inbox.jsonl` whose author is in `trusted_senders.json`. The agent cannot specify an arbitrary channel, message, or recipient through `oab-client`.
+- **Receive**: `daemon` listens on Discord Gateway WSS, filters `MESSAGE_CREATE` events by `--allowed-author` and the combined trusted list (`trusted_senders.json` ∪ `--trusted-sender`, gate off when empty), writes accepted events to `inbox.jsonl`, and either signals `wait` over `notify.sock` or delivers ordered, at-least-once webhooks via `forward`.
+- **Typing & Reply**: `typing` is inbox-bound (targets an event in `inbox.jsonl`) but intentionally **not** trusted-sender gated and **not** audited. `reply` is strictly gated by `trusted_senders.json` alone (`0600`/`0400`, fail-closed when empty/missing) and writes every attempt to `reply_audit.jsonl`. In `reply`, target channel and message are bound from `inbox.jsonl`, while the reply content itself is caller-supplied.
 - **Initiate (outside `oab-client`)**: Opening a new thread and mentioning another bot to dispatch work is intentionally **not** an `oab-client` capability. Use a separate Discord REST client/proxy against `https://discord.com/api/v10`:
   - **Endpoints**:
-    - `POST /channels/{channel.id}/messages` — post a top-level message in a channel or a message inside a thread (with `@mention` in `content` and optional `allowed_mentions`).
-    - `POST /channels/{channel.id}/messages/{message.id}/threads` — start a thread from an existing message (or `POST /channels/{channel.id}/threads` to start a thread without a parent message).
+    - `POST /channels/{channel.id}/messages` — post a top-level message in a channel, or post inside an existing thread by passing the **thread ID** as `{channel.id}`. A single-bot `@mention` in `content` does not require `MENTION_EVERYONE`.
+    - `POST /channels/{channel.id}/messages/{message.id}/threads` — start a public/announcement thread from an existing message (text/announcement channels; does not apply to forum/media channels).
+    - `POST /channels/{channel.id}/threads` — start a thread without a parent message. Note: in text channels this defaults to a **private thread** (`type: 12`) unless `type: 11` (`PUBLIC_THREAD`) is specified; for private threads, the target bot must be added via `PUT /channels/{thread.id}/thread-members/{user.id}` or it will never see the mention. In forum/media channels, this endpoint embeds the initial `message` object directly and ignores `Create Public Threads`.
   - **Required Discord Bot Permissions** (on the target channel/guild):
+    - `View Channel` (baseline)
     - `Send Messages`
-    - `Create Public Threads` (and/or `Create Private Threads` when creating private threads)
+    - `Create Public Threads` (and/or `Create Private Threads` when creating private threads; forum/media posts use `Send Messages`)
     - `Send Messages in Threads`
     - `Read Message History` (when referencing prior messages)
   - **Credential shape**: Because Discord REST authenticates via the `Authorization: Bot <token>` HTTP header (unlike Gateway `IDENTIFY`), a header-injecting secret proxy can supply the token without exposing it to the agent.
