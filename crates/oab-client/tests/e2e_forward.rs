@@ -245,6 +245,8 @@ fn spawn_forward_key(
         .arg(state_dir)
         .arg("--webhook-url-file")
         .arg(&url_file);
+    // Kept open until after spawn so the pre_exec hook can dup it.
+    let mut key_src: Option<fs::File> = None;
     match key_via {
         KeyVia::File => {
             cmd.arg("--webhook-key-file").arg(&key_file);
@@ -253,16 +255,23 @@ fn spawn_forward_key(
             let key = fs::File::open(&key_file).unwrap();
             let src = key.as_raw_fd();
             cmd.args(["--webhook-key-fd", "3"]);
-            // SAFETY: dup2 is async-signal-safe; `key` outlives the spawn.
+            // SAFETY: dup2/fcntl are async-signal-safe; `key` stays open
+            // until after spawn. dup2(3, 3) would keep FD_CLOEXEC, so that
+            // case clears the flag instead.
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::dup2(src, 3) < 0 {
+                    let rc = if src == 3 {
+                        libc::fcntl(3, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(src, 3)
+                    };
+                    if rc < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
                     Ok(())
                 });
             }
-            std::mem::forget(key);
+            key_src = Some(key);
         }
         KeyVia::None => {}
     }
@@ -290,6 +299,7 @@ fn spawn_forward_key(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(key_src);
     ChildGuard(Some(child))
 }
 
@@ -911,6 +921,7 @@ fn zero_or_inverted_timing_flags_are_rejected() {
         &["--timeout-secs", "0"][..],
         &["--recheck-secs", "0"][..],
         &["--min-backoff-ms", "0"][..],
+        &["--max-backoff-ms", "0"][..],
         &["--min-backoff-ms", "500", "--max-backoff-ms", "100"][..],
     ] {
         let out = Command::new(bin_path())
@@ -922,7 +933,15 @@ fn zero_or_inverted_timing_flags_are_rejected() {
             .output()
             .unwrap();
         assert!(!out.status.success(), "{bad:?} was accepted");
-        // Rejected before taking the consumer lock.
-        assert!(!is_waiter_alive(dir.path()).unwrap());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("invalid value") || stderr.contains("must be at least"),
+            "{bad:?}: no validation diagnostic in {stderr}"
+        );
+        // Rejected before `forward` ever opened the consumer lock.
+        assert!(
+            !dir.path().join("waiter.lock").exists(),
+            "{bad:?}: waiter.lock was created"
+        );
     }
 }
