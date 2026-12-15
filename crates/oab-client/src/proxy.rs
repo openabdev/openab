@@ -255,6 +255,40 @@ pub fn gateway_host_port(raw: &str) -> Result<(String, u16)> {
     parse_host_port(authority, default_port)
 }
 
+/// Extract `(host, port)` from an http/https URL (defaults 443 / 80).
+/// The non-Gateway HTTPS clients (vending fetch, Discord REST) resolve
+/// their proxy through `resolve_proxy`, which needs the target authority
+/// for `NO_PROXY` evaluation on https URLs too.
+pub fn url_host_port(raw: &str) -> Result<(String, u16)> {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        bail!("URL missing scheme");
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else {
+        bail!("unsupported URL scheme '{scheme}' (expected http/https)");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        bail!("URL missing host or contains userinfo");
+    }
+    parse_host_port(authority, default_port)
+}
+
+/// Host/port of any URL this crate dials, for `NO_PROXY` evaluation:
+/// ws/wss URLs go through the Gateway parser, http/https through
+/// `url_host_port`.
+fn target_host_port(raw: &str) -> Result<(String, u16)> {
+    let scheme = raw.split("://").next().unwrap_or("");
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        url_host_port(raw)
+    } else {
+        gateway_host_port(raw)
+    }
+}
+
 fn parse_no_proxy_entry(entry: &str) -> Option<(&str, Option<u16>)> {
     if let Some(rest) = entry.strip_prefix('[') {
         let end = rest.find(']')?;
@@ -371,7 +405,7 @@ pub fn resolve_proxy(
         return Ok(None);
     };
     if !from_flag {
-        let (host, port) = gateway_host_port(gateway_url)?;
+        let (host, port) = target_host_port(gateway_url)?;
         let no_proxy = env_nonempty(env, "NO_PROXY")
             .or_else(|| env_nonempty(env, "no_proxy"))
             .unwrap_or_default();

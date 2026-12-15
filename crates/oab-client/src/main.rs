@@ -8,7 +8,7 @@ use oab_client::inbox::{
     ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
 use oab_client::lock::{WaiterLock, WatermarkLock};
-use oab_client::token::{load_token, read_secret_file, TokenSource};
+use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
 use std::os::fd::RawFd;
@@ -34,6 +34,10 @@ enum Commands {
     Daemon(Box<DaemonArgs>),
     /// Acquire waiter flock, pre-check inbox, and block on UDS until new events arrive.
     Wait(WaitArgs),
+    /// Reply to a stored inbox event, gated by the trusted-sender list (#1663).
+    Reply(ReplyArgs),
+    /// Fire the typing indicator for a stored inbox event (receipt signal).
+    Typing(TypingArgs),
     /// Advance the persistent watermark to <offset> and clear/update in_flight state.
     Ack(AckArgs),
     /// Evaluate the 3-way hook check (waiter alive / in-flight grace / wake delivery or re-arm).
@@ -73,10 +77,52 @@ struct TokenArgs {
     /// Explicitly opt in to reading `--token-env` (insecure: readable via /proc/<pid>/environ).
     #[arg(long, default_value_t = false)]
     allow_insecure_token_env: bool,
+
+    /// Fetch the bot token from an authenticated vending endpoint (#1662)
+    /// instead of holding it locally. Requires `--token-vendor-key-fd` or
+    /// `--token-vendor-key-file` for the per-workload client key.
+    #[arg(long, group = "token_source")]
+    token_vendor_url: Option<String>,
+
+    /// Read the vending client key from an open file descriptor.
+    #[arg(long)]
+    token_vendor_key_fd: Option<RawFd>,
+
+    /// Read the vending client key from a 0600 regular file.
+    #[arg(long)]
+    token_vendor_key_file: Option<PathBuf>,
+
+    /// Allow a plain http:// vending URL (local stub testing only).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_vendor_url: bool,
 }
 
 impl TokenArgs {
     fn to_source(&self) -> Result<TokenSource> {
+        if let Some(url) = &self.token_vendor_url {
+            if self.token_fd.is_some() || self.token_file.is_some() || self.token_env.is_some() {
+                anyhow::bail!(
+                    "--token-vendor-url cannot be combined with --token-fd/--token-file/--token-env"
+                );
+            }
+            let key_source = if let Some(fd) = self.token_vendor_key_fd {
+                TokenSource::Fd(fd)
+            } else if let Some(path) = &self.token_vendor_key_file {
+                TokenSource::File(path.clone())
+            } else {
+                anyhow::bail!(
+                    "--token-vendor-url requires --token-vendor-key-fd or --token-vendor-key-file"
+                );
+            };
+            return Ok(TokenSource::Vendor {
+                url: url.clone(),
+                key_source: Box::new(key_source),
+                allow_insecure_url: self.allow_insecure_vendor_url,
+            });
+        }
+        if self.token_vendor_key_fd.is_some() || self.token_vendor_key_file.is_some() {
+            anyhow::bail!("--token-vendor-key-* requires --token-vendor-url");
+        }
         if let Some(fd) = self.token_fd {
             Ok(TokenSource::Fd(fd))
         } else if let Some(path) = &self.token_file {
@@ -87,7 +133,9 @@ impl TokenArgs {
                 allow_insecure: self.allow_insecure_token_env,
             })
         } else {
-            anyhow::bail!("one of --token-fd, --token-file, or --token-env is required")
+            anyhow::bail!(
+                "one of --token-fd, --token-file, --token-env, or --token-vendor-url is required"
+            )
         }
     }
 }
@@ -167,6 +215,13 @@ struct DaemonArgs {
     #[arg(long = "trusted-bot")]
     trusted_bots: Vec<String>,
 
+    /// Trusted human sender user IDs (repeatable, #1663). Unioned with
+    /// `<state-dir>/trusted_senders.json`. When the combined list is
+    /// non-empty, mentions from any other human are discarded before
+    /// they reach the inbox.
+    #[arg(long = "trusted-sender")]
+    trusted_senders: Vec<String>,
+
     /// Discord Gateway WSS URL.
     #[arg(long, default_value = DEFAULT_GATEWAY_URL)]
     gateway_url: String,
@@ -227,6 +282,45 @@ struct AckArgs {
 
     /// Highest processed inbox offset to acknowledge.
     offset: u64,
+}
+
+#[derive(Args, Debug)]
+struct ReplyArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Inbox offset of the event to reply to. The author is read from the
+    /// stored event and checked against `<state-dir>/trusted_senders.json`;
+    /// there is deliberately no flag to supply or widen the trusted list.
+    #[arg(long)]
+    offset: u64,
+
+    /// Reply text (max 2000 characters).
+    #[arg(long)]
+    content: String,
+    // Deliberately NO token-source or proxy flags: the send commands read
+    // the token source the daemon recorded in client_config.json, so a
+    // caller cannot redirect the token fetch (or the vending client key)
+    // to an endpoint of its choosing.
+}
+
+#[derive(Args, Debug)]
+struct TypingArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// Inbox offset of the event whose channel gets the typing indicator.
+    /// The channel is read from the stored event.
+    #[arg(long)]
+    offset: u64,
+
+    /// Keep re-firing the indicator (every ~7s) for this many seconds,
+    /// stopping early once a reply for the offset is recorded as sent.
+    #[arg(long)]
+    sustain_secs: Option<u64>,
+    // No token-source or proxy flags either — see ReplyArgs.
 }
 
 #[derive(Args, Debug)]
@@ -299,6 +393,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Daemon(args) => {
+            let trusted_senders =
+                oab_client::trusted::load_trusted_senders(&args.state_dir, &args.trusted_senders)?;
             let filter = MentionFilter {
                 bot_id: args.bot_id,
                 guild_id: args.guild_id,
@@ -309,6 +405,7 @@ async fn main() -> Result<()> {
                 allow_all_authors: args.allow_all_authors,
                 allowed_authors: args.allowed_authors,
                 trusted_bots: args.trusted_bots,
+                trusted_senders,
             };
             filter.validate()?;
             oab_client::gateway::validate_gateway_url(
@@ -316,7 +413,18 @@ async fn main() -> Result<()> {
                 args.allow_insecure_gateway_url,
             )?;
             let source = args.token.to_source()?;
-            let token = load_token(&source)?;
+            let token =
+                load_token_async(&source, args.proxy_url.as_ref().map(|u| u.as_str())).await?;
+            // Record the token-source shape for the send commands:
+            // reply/typing read client_config.json and take no token
+            // flags of their own (by design — see client_config.rs).
+            if let Err(e) = oab_client::client_config::record_client_config(
+                &args.state_dir,
+                &source,
+                args.proxy_url.as_ref().map(|u| u.as_str()),
+            ) {
+                eprintln!("warning: failed to record client config for reply/typing: {e:#}");
+            }
             let cfg = DaemonConfig {
                 gateway_url: args.gateway_url,
                 token,
@@ -353,6 +461,21 @@ async fn main() -> Result<()> {
                     "clamped": res.clamped,
                 })
             );
+        }
+        Commands::Reply(args) => {
+            let code =
+                oab_client::reply::run_reply(&args.state_dir, args.offset, &args.content).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Commands::Typing(args) => {
+            let code =
+                oab_client::reply::run_typing(&args.state_dir, args.offset, args.sustain_secs)
+                    .await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::HookCheck(args) => {
             let decision = evaluate_hook(&args.state_dir, args.grace_secs)?;

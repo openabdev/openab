@@ -1,9 +1,15 @@
+pub mod client_config;
 pub mod filter;
 pub mod forward;
 pub mod gateway;
 pub mod hook;
+pub mod http1;
 pub mod inbox;
 pub mod lock;
 pub mod proxy;
+pub mod reply;
+pub mod tls;
 pub mod token;
+pub mod trusted;
 pub mod uds;
+pub mod vendor;

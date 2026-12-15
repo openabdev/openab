@@ -546,6 +546,11 @@ async fn handle_dispatch(
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordMessage>(d) {
                     Ok(msg) => {
+                        if cfg.filter.discarded_by_trust_gate(&msg)
+                            && cfg.filter.structurally_mentions_bot(&msg)
+                        {
+                            info!(author_id = %msg.author.id, message_id = %msg.id, "discarded mention from untrusted sender");
+                        }
                         if cfg.filter.matches(&msg) {
                             match inbox.append_message_bounded(&msg)? {
                                 AppendOutcome::Appended(ev) => {
