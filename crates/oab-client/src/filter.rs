@@ -258,6 +258,28 @@ mod tests {
     }
 
     #[test]
+    fn allowed_authors_gate_role_mentions_and_dms_too() {
+        // The author gate runs before mention matching, so a role mention or a
+        // DM from a non-allowlisted human is rejected like a direct mention.
+        let mut filter = sample_filter();
+        filter.allow_dm = true;
+
+        let mut role = sample_msg();
+        role.mentions.clear();
+        role.mention_roles = vec!["role-9".to_string()];
+        assert!(filter.matches(&role));
+        role.author.id = "user-99".to_string();
+        assert!(!filter.matches(&role));
+
+        let mut dm = sample_msg();
+        dm.guild_id = None;
+        dm.mentions.clear();
+        assert!(filter.matches(&dm));
+        dm.author.id = "user-99".to_string();
+        assert!(!filter.matches(&dm));
+    }
+
+    #[test]
     fn code_block_literal_without_structured_mention_is_rejected() {
         let filter = sample_filter();
         let mut msg = sample_msg();

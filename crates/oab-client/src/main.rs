@@ -1,13 +1,14 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use oab_client::filter::MentionFilter;
+use oab_client::forward::{run_forward, ForwardConfig, ForwardExit, Shutdown, WebhookUrl};
 use oab_client::gateway::{run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL};
 use oab_client::hook::evaluate_hook;
 use oab_client::inbox::{
     ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
-use oab_client::lock::WaiterLock;
-use oab_client::token::{load_token, TokenSource};
+use oab_client::lock::{WaiterLock, WatermarkLock};
+use oab_client::token::{load_token, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
 use std::os::fd::RawFd;
@@ -37,6 +38,9 @@ enum Commands {
     Ack(AckArgs),
     /// Evaluate the 3-way hook check (waiter alive / in-flight grace / wake delivery or re-arm).
     HookCheck(HookCheckArgs),
+    /// Deliver inbox events, in order, to a runtime's inbound HTTP webhook and
+    /// ack each one after a 2xx. Exclusive with `wait` on the same state dir.
+    Forward(ForwardArgs),
 }
 
 fn default_state_dir() -> PathBuf {
@@ -190,6 +194,53 @@ struct HookCheckArgs {
     grace_secs: u64,
 }
 
+#[derive(Args, Debug)]
+struct ForwardArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+
+    /// File holding the webhook URL. The path and query may carry a
+    /// credential, so only scheme and host are ever logged. Checked like the
+    /// key file: a regular file (not a symlink) owned by you, with no group
+    /// or other permission bits (e.g. 0600 or 0400), at most 8 KiB.
+    #[arg(long)]
+    webhook_url_file: PathBuf,
+
+    /// Read the webhook bearer key from an open file descriptor.
+    #[arg(long, group = "webhook_key")]
+    webhook_key_fd: Option<RawFd>,
+
+    /// Read the webhook bearer key from a file path (same checks as
+    /// --webhook-url-file).
+    #[arg(long, group = "webhook_key")]
+    webhook_key_file: Option<PathBuf>,
+
+    /// Per-request timeout in seconds (at least 1).
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout_secs: u64,
+
+    /// While the inbox is drained, re-check it this often in case a notify
+    /// was lost (at least 1). An interval, not a delivery deadline.
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    recheck_secs: u64,
+
+    /// Minimum retry backoff in milliseconds (at least 1).
+    #[arg(long, default_value_t = 1_000, value_parser = clap::value_parser!(u64).range(1..))]
+    min_backoff_ms: u64,
+
+    /// Maximum retry backoff in milliseconds (at least --min-backoff-ms).
+    #[arg(long, default_value_t = 300_000, value_parser = clap::value_parser!(u64).range(1..))]
+    max_backoff_ms: u64,
+
+    /// Allow a plain-http webhook URL on a loopback host (tests only).
+    #[arg(long, default_value_t = false, hide = true)]
+    allow_insecure_loopback_http: bool,
+}
+
+/// Exit code when `forward` stops on a non-retryable answer.
+const EXIT_FORWARD_STOPPED: i32 = 3;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -242,6 +293,8 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Ack(args) => {
+            // Serialized with `forward`'s acks; blocks while one is in progress.
+            let _guard = WatermarkLock::acquire(&args.state_dir)?;
             let res = ack_offset(&args.state_dir, args.offset)?;
             println!(
                 "{}",
@@ -258,8 +311,55 @@ async fn main() -> Result<()> {
             let decision = evaluate_hook(&args.state_dir, args.grace_secs)?;
             println!("{}", serde_json::to_string(&decision)?);
         }
+        Commands::Forward(args) => {
+            let code = run_forward_cmd(args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
     }
     Ok(())
+}
+
+async fn run_forward_cmd(args: ForwardArgs) -> Result<i32> {
+    if args.max_backoff_ms < args.min_backoff_ms {
+        anyhow::bail!("--max-backoff-ms must be at least --min-backoff-ms");
+    }
+    // Armed before anything else so a signal is never lost mid-request.
+    let shutdown = Shutdown::install()?;
+    // Same checks as the key file: the URL can carry the receiver credential.
+    let raw_url = read_secret_file(&args.webhook_url_file, "webhook URL file")?;
+    let url = WebhookUrl::parse(&raw_url, args.allow_insecure_loopback_http)?;
+    drop(raw_url);
+    let key = match (args.webhook_key_fd, &args.webhook_key_file) {
+        (Some(fd), _) => Some(load_token(&TokenSource::Fd(fd)).context("webhook key")?),
+        (None, Some(path)) => {
+            Some(load_token(&TokenSource::File(path.clone())).context("webhook key")?)
+        }
+        (None, None) => None,
+    };
+    let cfg = ForwardConfig {
+        state_dir: args.state_dir,
+        url,
+        key,
+        request_timeout: Duration::from_secs(args.timeout_secs),
+        recheck: Duration::from_secs(args.recheck_secs),
+        min_backoff: Duration::from_millis(args.min_backoff_ms),
+        max_backoff: Duration::from_millis(args.max_backoff_ms),
+    };
+    match run_forward(cfg, shutdown).await? {
+        ForwardExit::Interrupted => Ok(130),
+        ForwardExit::Stopped {
+            offset,
+            http_status,
+        } => {
+            println!(
+                "{}",
+                json!({ "status": "stopped", "offset": offset, "http_status": http_status })
+            );
+            Ok(EXIT_FORWARD_STOPPED)
+        }
+    }
 }
 
 async fn run_wait(args: WaitArgs) -> Result<i32> {

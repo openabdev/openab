@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 /// Maximum accepted token file/fd payload size (8 KiB).
@@ -60,12 +60,67 @@ fn read_bounded_utf8<R: Read>(reader: R, label: &str) -> Result<String> {
     String::from_utf8(buf).with_context(|| format!("token from {label} is not valid UTF-8"))
 }
 
+/// Read a secret-bearing file (the bot token, a webhook URL or key) with the
+/// same checks for every caller: opened with `O_NOFOLLOW | O_NONBLOCK`
+/// (symlinks and FIFOs are refused before any read), then, on the opened
+/// descriptor, a regular file owned by the effective UID, no group/other
+/// permission bits (for example `0600` or `0400`), at most [`MAX_TOKEN_BYTES`], and valid
+/// UTF-8. `what` names the file in errors (for example `"token file"`); the
+/// path may appear in errors, the content never does.
+pub fn read_secret_file(path: &Path, what: &str) -> Result<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids hanging on a FIFO before fstat.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to open {what} {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {what} {}", path.display()))?;
+    if !meta.file_type().is_file() {
+        bail!("{what} {} must be a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "{what} {} owner uid {} does not match effective uid {}",
+                path.display(),
+                meta.uid(),
+                euid
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            bail!(
+                "{what} {} has overly permissive mode {:04o}; expected 0600 or 0400",
+                path.display(),
+                mode
+            );
+        }
+    }
+    if meta.len() > MAX_TOKEN_BYTES as u64 {
+        bail!(
+            "{what} {} exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_TOKEN_BYTES
+        );
+    }
+    read_bounded_utf8(file, &path.display().to_string())
+}
+
 /// Load the bot token from the configured source.
 ///
 /// - `Fd`: duplicates the caller's open fd with `F_DUPFD_CLOEXEC` (so the
 ///   caller's fd is never closed prematurely and invalid fds fail cleanly).
-/// - `File`: opens with `O_NOFOLLOW | O_NONBLOCK`, enforces regular file,
-///   current effective UID ownership, `0600` (no group/other bits), and <= 8 KiB.
+/// - `File`: [`read_secret_file`].
 /// - `Env`: requires explicit `allow_insecure: true` (`--allow-insecure-token-env`)
 ///   and logs a warning to stderr.
 pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
@@ -88,55 +143,7 @@ pub fn load_token(source: &TokenSource) -> Result<SecretToken> {
             let raw = read_bounded_utf8(file, &format!("fd {fd}"))?;
             SecretToken::new(raw)
         }
-        TokenSource::File(path) => {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                // O_NOFOLLOW rejects symlinks; O_NONBLOCK avoids hanging on a FIFO before fstat.
-                opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let file = opts
-                .open(path)
-                .with_context(|| format!("failed to open token file {}", path.display()))?;
-            let meta = file
-                .metadata()
-                .with_context(|| format!("failed to stat token file {}", path.display()))?;
-            if !meta.file_type().is_file() {
-                bail!("token file {} must be a regular file", path.display());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let euid = unsafe { libc::geteuid() };
-                if meta.uid() != euid {
-                    bail!(
-                        "token file {} owner uid {} does not match effective uid {}",
-                        path.display(),
-                        meta.uid(),
-                        euid
-                    );
-                }
-                let mode = meta.mode() & 0o777;
-                if (mode & 0o077) != 0 {
-                    bail!(
-                        "token file {} has overly permissive mode {:04o}; expected 0600 or 0400",
-                        path.display(),
-                        mode
-                    );
-                }
-            }
-            if meta.len() > MAX_TOKEN_BYTES as u64 {
-                bail!(
-                    "token file {} exceeds maximum size of {} bytes",
-                    path.display(),
-                    MAX_TOKEN_BYTES
-                );
-            }
-            let raw = read_bounded_utf8(file, &path.display().to_string())?;
-            SecretToken::new(raw)
-        }
+        TokenSource::File(path) => SecretToken::new(read_secret_file(path, "token file")?),
         TokenSource::Env {
             var,
             allow_insecure,
@@ -245,6 +252,30 @@ mod tests {
         .unwrap();
         assert_eq!(tok.as_str(), "env-secret");
         std::env::remove_var(var);
+    }
+
+    #[test]
+    fn read_secret_file_refuses_symlinks_and_names_the_file_kind() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let real = dir.path().join("real");
+        std::fs::write(&real, "https://h.example/secret-path\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_secret_file(&real, "webhook URL file").unwrap(),
+            "https://h.example/secret-path\n"
+        );
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_secret_file(&link, "webhook URL file").is_err());
+
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let err = read_secret_file(&real, "webhook URL file")
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("webhook URL file "), "{err}");
+        assert!(err.contains("permissive mode"), "{err}");
+        assert!(!err.contains("secret-path"), "{err}");
     }
 
     #[test]
