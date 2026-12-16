@@ -306,6 +306,6 @@ release-pr.yml 和 tag-on-merge.yml 使用 GitHub App token 來建立 PR 和推�
 - [ ] Bump `version` in `crates/oab-client/Cargo.toml` and update `crates/oab-client/Cargo.lock` so locked builds match the tag version (`verify-tag` enforces exact equality).
 - [ ] Run pre-tag locked verification in `crates/oab-client`: `cargo test --locked` and `cargo metadata --locked` (or `cargo check --locked`) to ensure `Cargo.lock` is in sync before tagging.
 - [ ] Update the **Version ↔ feature matrix** in [crates/oab-client/README.md](crates/oab-client/README.md#version--feature-matrix) with the new release's capabilities (proxy support, vendor token source, trusted-sender/reply, inbox consumption/delivery) and its explicit stopping point.
-- [ ] Verify the landing-page link in [README.md](README.md#standalone-discord-client-oab-client) still points to the matrix.
+- [ ] Verify the landing-page link in [README.md](README.md#standalone-discord-client-oab-client) still points to the matrix and Muse VM quickstart, and confirm `.github/workflows/oab-client-release.yml` links the GitHub Release page to the versioned `crates/oab-client/README.md`.
 - [ ] Tag `oab-client-v<version>` and push to trigger `.github/workflows/oab-client-release.yml`.
 - [ ] Post-tag verification: inspect each platform job (`build` for Linux, `build-darwin` / fallback `build-darwin-fallback`) and confirm all expected release tarballs + `SHA256SUMS` are attached to the GitHub Release (a release can succeed via `build-darwin-fallback` even if the overall workflow run status is red).

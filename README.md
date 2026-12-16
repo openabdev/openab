@@ -302,7 +302,7 @@ manifest schema, ingress/webhooks, secrets, and bootstrap.
 
 ## Standalone Discord Client (`oab-client`)
 
-Running an agent inside a sandboxed VM (without hosting the full `openab` broker) and want it to receive trusted Discord mentions or send sender-gated replies? See **[crates/oab-client/README.md](crates/oab-client/README.md)** and its **[Version ↔ Feature Matrix](crates/oab-client/README.md#version--feature-matrix)** to pick the right `oab-client-v*` release for your environment before starting.
+Running an agent inside a sandboxed VM (without hosting the full `openab` broker) and want it to receive trusted Discord mentions or send sender-gated replies? See **[crates/oab-client/README.md](crates/oab-client/README.md)** — start with the **[Version ↔ Feature Matrix](crates/oab-client/README.md#version--feature-matrix)** to pick the right `oab-client-v*` release, then follow **[Quickstart on a fresh Muse VM](crates/oab-client/README.md#quickstart-on-a-fresh-muse-vm-v021)** for credential-free preflight, first client-key enrollment, and `wait`/`reply`/`ack` handoff.
 
 ## Inspired By
 

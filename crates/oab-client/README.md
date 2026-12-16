@@ -61,6 +61,75 @@ Pick the release that matches your host and workflow requirements before deployi
 | [`oab-client-v0.2.0`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.0) *(superseded by `v0.2.1`)* | HTTP `CONNECT` (`--proxy-url`, `HTTPS_PROXY`/`HTTP_PROXY`, `NO_PROXY`) | `--token-vendor-url` + `--token-vendor-key-fd` / `--token-vendor-key-file` | `--trusted-sender` / `trusted_senders.json` gate + `reply`, `typing`, `reply_audit.jsonl` | Local file inbox + UDS `wait`/`ack`, plus `forward` HTTPS webhook delivery (ordered, at-least-once, mutually exclusive with `wait`) | **Superseded by `v0.2.1`.** Known issue: TLS handshakes behind `CONNECT` proxies or vending endpoints may time out without `http/1.1` ALPN (fixed in `v0.2.1`) — upgrade to `v0.2.1` rather than disabling TLS verification. Shares the `v0.2.x` boundaries below (vending consumer only; no initiation; inherited FD sources non-reusable across `reply`/`typing`). |
 | [`oab-client-v0.2.1`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.1) *(latest)* | HTTP `CONNECT` + explicit `http/1.1` ALPN on HTTPS and proxied Gateway TLS | Same as `v0.2.0` (with ALPN fix on vendor HTTPS) | Same as `v0.2.0` | Same as `v0.2.0` (`wait`/`ack` or `forward` webhook delivery) | **Stop here** if your workflow requires **initiating** new Discord threads or outbound bot-to-bot dispatch (`oab-client` only receives mentions and replies to existing events, though reply content itself can contain mention markup — initiation uses a separate Discord REST path). Also, inherited `--token-fd` and `--token-vendor-key-fd` sources cannot be reused by later `reply`/`typing` invocations; pair `--token-vendor-url` with `--token-vendor-key-file` (or use `--token-file`) when `reply`/`typing` is needed. |
 
+## Quickstart on a fresh Muse VM (`v0.2.1`)
+
+Follow these four steps in order. **Never** ask for or paste a Discord bot token or client key in chat.
+
+### 1. Credential-free preflight (verify binary before touching secrets)
+
+Download the release archive and `SHA256SUMS` from [`oab-client-v0.2.1`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.1) (replace `<platform>` with `linux-amd64`, `linux-arm64`, or `darwin-arm64`):
+
+```sh
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/oab-client-0.2.1-<platform>.tar.gz
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf oab-client-0.2.1-<platform>.tar.gz
+./oab-client --version
+./oab-client --help
+./oab-client daemon --help
+```
+
+**Explicit stopping point:** Confirm `--version` prints `oab-client 0.2.1` and `daemon --help` lists `--token-vendor-url`, `--token-vendor-key-file`, `--proxy-url`, and the `reply` subcommand. If any prerequisite is missing, **stop here and upgrade** rather than falling back to environment-variable tokens or asking for the bot token in chat.
+
+### 2. First client-key enrollment & state dir setup
+
+The operator provisions a per-VM `<client-key>` out-of-band (see [Minimal Worker deployment contract](#minimal-worker-deployment-contract) and [Client-key lifecycle](#client-key-lifecycle)) and places it on the VM as a `0600` file owned by the daemon user:
+
+```sh
+install -d -m 0700 /var/lib/oab-client
+# Operator delivers <client-key> out-of-band into vendor.key (never via agent chat):
+chmod 0600 /var/lib/oab-client/vendor.key
+# Operator seeds the trusted-sender allowlist (required for `oab-client reply`):
+printf '["<TRUSTED_HUMAN_USER_ID>"]\n' > /var/lib/oab-client/trusted_senders.json
+chmod 0600 /var/lib/oab-client/trusted_senders.json
+```
+
+### 3. Scoped daemon launch & `READY` verification
+
+Start `oab-client daemon` with explicit guild, channel, human-author, and optional bot allowlists (use `--proxy-url http://<proxy-host>:3128` or `HTTPS_PROXY` if the VM egresses through an HTTP `CONNECT` proxy):
+
+```sh
+oab-client daemon \
+  --state-dir /var/lib/oab-client \
+  --bot-id <BOT_USER_ID> \
+  --guild-id <GUILD_ID> \
+  --channel-id <CHANNEL_ID> \
+  --allowed-author <TRUSTED_HUMAN_USER_ID> \
+  --trusted-bot <TRUSTED_BOT_USER_ID> \
+  --trusted-sender <TRUSTED_HUMAN_USER_ID> \
+  --token-vendor-url https://<worker-host>.example/dispense \
+  --token-vendor-key-file /var/lib/oab-client/vendor.key
+```
+
+Checkpoint before continuing:
+- Confirm the daemon logs `READY` (indicating Gateway `IDENTIFY` succeeded; the dispensed bot token stays in RAM only).
+- Confirm `/var/lib/oab-client/client_config.json` (`0600`) was written with the vendor source so later `reply`/`typing` calls can fetch the token.
+
+### 4. Hand off inbox events to Muse (`wait` / `reply` / `ack`)
+
+In `wait` mode (mutually exclusive with `forward`), the agent supervisor blocks on `wait`, reads new events from `/var/lib/oab-client/inbox.jsonl` (each line includes `offset`), optionally sends a sender-gated reply, advances the watermark with `ack`, and re-arms `wait`:
+
+```sh
+# 1) Block until one or more unread events arrive (exits 0 on wake, 124 on --timeout-secs)
+oab-client wait --state-dir /var/lib/oab-client --timeout-secs 60
+
+# 2) (Optional) Reply to a trusted-sender event at <OFFSET>
+oab-client reply --state-dir /var/lib/oab-client --offset <OFFSET> --content "Ack, working on it."
+
+# 3) Advance watermark only after processing <OFFSET> (positional <OFFSET> argument)
+oab-client ack --state-dir /var/lib/oab-client <OFFSET>
+```
+
 ## Why it is shaped this way
 
 - **The token is a payload secret, not a header secret.** Discord Gateway
