@@ -170,8 +170,9 @@ the wire protocol is the same.
 ## Trusted senders
 
 ```sh
-# state dir file — the operator's source of truth
+# state dir file — the operator's source of truth (must be mode 0600 or 0400)
 echo '["845835116920307722"]' > <state-dir>/trusted_senders.json
+chmod 0600 <state-dir>/trusted_senders.json
 # …or repeatable daemon flags (unioned with the file)
 oab-client daemon --trusted-sender 845835116920307722 …
 ```
