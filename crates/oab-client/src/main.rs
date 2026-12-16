@@ -439,7 +439,16 @@ async fn main() -> Result<()> {
                 allow_insecure_ws: args.allow_insecure_gateway_url,
                 proxy_url: args.proxy_url.map(|u| u.as_str().to_string()),
             };
-            run_daemon(cfg).await?;
+            install_daemon_panic_hook();
+            if let Err(err) = run_daemon(cfg).await {
+                tracing::error!(
+                    pid = std::process::id(),
+                    error = %err,
+                    "oab-client daemon exited with error"
+                );
+                return Err(err);
+            }
+            tracing::info!(pid = std::process::id(), "oab-client daemon exited");
         }
         Commands::Wait(args) => {
             let code = run_wait(args).await?;
@@ -489,6 +498,30 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn install_daemon_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        tracing::error!(
+            pid = std::process::id(),
+            location = %location,
+            payload = %payload,
+            "oab-client daemon panicked"
+        );
+        prev(info);
+    }));
 }
 
 async fn run_forward_cmd(args: ForwardArgs) -> Result<i32> {

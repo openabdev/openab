@@ -478,11 +478,60 @@ enum SessionExit {
     Backoff,
 }
 
+#[derive(Clone)]
+pub(crate) struct DaemonShutdown {
+    rx: tokio::sync::watch::Receiver<Option<&'static str>>,
+}
+
+impl DaemonShutdown {
+    pub fn install() -> Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+        let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+        let mut sighup = signal(SignalKind::hangup()).context("install SIGHUP handler")?;
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let sig_name = tokio::select! {
+                _ = sigint.recv() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+                _ = sighup.recv() => "SIGHUP",
+            };
+            let _ = tx.send(Some(sig_name));
+        });
+        Ok(Self { rx })
+    }
+
+    #[cfg(test)]
+    pub fn from_channel() -> (tokio::sync::watch::Sender<Option<&'static str>>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self { rx })
+    }
+
+    pub async fn wait(&mut self) -> &'static str {
+        let _ = self.rx.wait_for(|v| v.is_some()).await;
+        self.rx.borrow().unwrap_or("UNKNOWN")
+    }
+}
+
 pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
+    let shutdown = DaemonShutdown::install()?;
+    run_daemon_inner(cfg, shutdown, None).await
+}
+
+pub(crate) async fn run_daemon_inner(
+    cfg: DaemonConfig,
+    mut shutdown: DaemonShutdown,
+    tls_connector: Option<tokio_tungstenite::Connector>,
+) -> Result<()> {
     cfg.filter.validate()?;
     validate_gateway_url(&cfg.gateway_url, cfg.allow_insecure_ws)?;
     let _daemon_lock = DaemonLock::acquire(&cfg.state_dir)?;
     let mut inbox = InboxWriter::open(&cfg.state_dir)?;
+    info!(
+        pid = std::process::id(),
+        state_dir = %cfg.state_dir.display(),
+        "oab-client daemon started"
+    );
     let mut state = GatewayState::new_with_policy(
         cfg.gateway_url.clone(),
         cfg.backoff.clone(),
@@ -511,35 +560,85 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
         },
     };
 
+    let mut consecutive_errors: u32 = 0;
+
     loop {
         let url = state.connect_url().to_string();
         info!(url = %url, resuming = state.should_resume(), "connecting to Discord Gateway");
 
-        match run_single_session(&url, &cfg, &mut state, &mut inbox, &mut checkpoint).await {
+        let session_result = tokio::select! {
+            sig = shutdown.wait() => {
+                warn!(
+                    pid = std::process::id(),
+                    signal = sig,
+                    "oab-client daemon received termination signal; flushing session and exiting"
+                );
+                checkpoint
+                    .flush_if_dirty(&cfg.state_dir, &state, &inbox)
+                    .await;
+                return Ok(());
+            }
+            res = run_single_session(
+                &url,
+                &cfg,
+                &mut state,
+                &mut inbox,
+                &mut checkpoint,
+                tls_connector.clone(),
+            ) => res,
+        };
+
+        let delay_to_sleep = match session_result {
             Ok(SessionExit::ReconnectImmediately) => {
+                consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
+                None
             }
             Ok(SessionExit::ReconnectWithDelay(delay)) => {
+                consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
-                sleep(delay).await;
+                Some(delay)
             }
             Ok(SessionExit::Backoff) => {
+                consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
                 let wait_ms = state.next_backoff_ms();
                 warn!(
                     wait_ms,
                     "gateway session ended; backing off before reconnect"
                 );
-                sleep(Duration::from_millis(wait_ms)).await;
+                Some(Duration::from_millis(wait_ms))
             }
             Err(err) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
                 state.awaiting_heartbeat_ack = false;
                 checkpoint
                     .flush_if_dirty(&cfg.state_dir, &state, &inbox)
                     .await;
+                if consecutive_errors >= 3 && state.resume_gateway_url.is_some() {
+                    warn!(
+                        consecutive_errors,
+                        "repeated gateway errors on resume_gateway_url; falling back to base gateway URL"
+                    );
+                    state.resume_gateway_url = None;
+                }
                 let wait_ms = state.next_backoff_ms();
                 warn!(error = %err, wait_ms, "gateway error; backing off before reconnect");
-                sleep(Duration::from_millis(wait_ms)).await;
+                Some(Duration::from_millis(wait_ms))
+            }
+        };
+
+        if let Some(delay) = delay_to_sleep {
+            tokio::select! {
+                sig = shutdown.wait() => {
+                    warn!(
+                        pid = std::process::id(),
+                        signal = sig,
+                        "oab-client daemon received termination signal during backoff; exiting"
+                    );
+                    return Ok(());
+                }
+                _ = sleep(delay) => {}
             }
         }
     }
@@ -547,11 +646,12 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
 
 /// Connect to the gateway, tunneling through an HTTP CONNECT egress proxy
 /// when one is configured (explicit flag or proxy environment variables).
-/// Without a proxy this is exactly the previous direct-connect path. With a
-/// proxy, TLS still runs end-to-end to the gateway host over the tunnel.
+/// Without a proxy this is bounded-timeout direct connect. With a proxy,
+/// TLS still runs end-to-end to the gateway host over the tunnel.
 async fn connect_gateway(
     url: &str,
     proxy_url: Option<&str>,
+    tls_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<(
     WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::handshake::client::Response,
@@ -559,9 +659,25 @@ async fn connect_gateway(
     let proxy = crate::proxy::resolve_proxy(url, proxy_url, &|name| std::env::var(name).ok())
         .with_context(|| format!("invalid proxy configuration for {url}"))?;
     let Some(proxy) = proxy else {
-        return connect_async(url)
-            .await
-            .with_context(|| format!("WebSocket connect failed for {url}"));
+        let establish = async {
+            match tls_connector {
+                Some(connector) => tokio_tungstenite::connect_async_tls_with_config(
+                    url,
+                    None,
+                    false,
+                    Some(connector),
+                )
+                .await
+                .with_context(|| format!("WebSocket connect failed for {url}")),
+                None => connect_async(url)
+                    .await
+                    .with_context(|| format!("WebSocket connect failed for {url}")),
+            }
+        };
+        return match tokio::time::timeout(std::time::Duration::from_secs(30), establish).await {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!("timed out establishing gateway connection to {url}"),
+        };
     };
 
     let (host, port) = crate::proxy::gateway_host_port(url)?;
@@ -575,8 +691,9 @@ async fn connect_gateway(
     // timeout error in the reconnect path, not pin the daemon forever.
     let establish = async {
         let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
-        let connector =
-            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(crate::tls::gateway_config()));
+        let connector = tls_connector.unwrap_or_else(|| {
+            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(crate::tls::gateway_config()))
+        });
         client_async_tls_with_config(url, tunnel, None, Some(connector))
             .await
             .with_context(|| {
@@ -601,9 +718,10 @@ async fn run_single_session(
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
     checkpoint: &mut SessionCheckpoint,
+    tls_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
-    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
+    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref(), tls_connector).await?;
     let (mut write, mut read) = ws_stream.split();
 
     // Wait for op 10 HELLO
@@ -1191,5 +1309,232 @@ mod tests {
         let unread = read_unread(dir.path(), read_watermark(dir.path()).unwrap()).unwrap();
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0].message_id, "m101");
+    }
+
+    #[tokio::test]
+    async fn tls_unexpected_eof_triggers_backoff_reconnect_and_resume() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+        use tokio_tungstenite::accept_async;
+
+        const CERT_DER: &[u8] = &[
+            0x30, 0x82, 0x01, 0x6a, 0x30, 0x82, 0x01, 0x0f, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02,
+            0x14, 0x69, 0x0e, 0x52, 0xa6, 0xb9, 0x38, 0xc3, 0x98, 0x16, 0x0c, 0xc9, 0xe6, 0xff,
+            0x79, 0xbd, 0x52, 0x59, 0xf1, 0x01, 0xce, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48,
+            0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55,
+            0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30,
+            0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x31, 0x36, 0x31, 0x35, 0x34, 0x30, 0x30,
+            0x36, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x36, 0x31, 0x31, 0x32, 0x32, 0x31, 0x35,
+            0x34, 0x30, 0x30, 0x36, 0x5a, 0x30, 0x14, 0x31, 0x12, 0x30, 0x10, 0x06, 0x03, 0x55,
+            0x04, 0x03, 0x0c, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30,
+            0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+            0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xe8, 0x3f,
+            0xf7, 0x9d, 0x6a, 0xa3, 0xe2, 0x18, 0xa3, 0xd3, 0x49, 0x42, 0xaa, 0xa3, 0xa4, 0x32,
+            0xa3, 0x86, 0xf5, 0x7a, 0x60, 0xa8, 0xf5, 0x4a, 0x3f, 0x9f, 0x6c, 0xf7, 0x97, 0x2b,
+            0x00, 0xc0, 0xfb, 0x6f, 0x21, 0x5b, 0x1a, 0x99, 0x16, 0xfc, 0xff, 0x3d, 0x51, 0xd0,
+            0x43, 0x60, 0x18, 0x31, 0x91, 0x2d, 0x11, 0xbc, 0x18, 0xf1, 0x7b, 0xa0, 0x3f, 0xc5,
+            0x9a, 0x47, 0x85, 0x23, 0x1f, 0xf9, 0xa3, 0x3d, 0x30, 0x3b, 0x30, 0x1a, 0x06, 0x03,
+            0x55, 0x1d, 0x11, 0x04, 0x13, 0x30, 0x11, 0x82, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c,
+            0x68, 0x6f, 0x73, 0x74, 0x87, 0x04, 0x7f, 0x00, 0x00, 0x01, 0x30, 0x1d, 0x06, 0x03,
+            0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0xb8, 0x2d, 0xaa, 0x4c, 0x87, 0x04, 0x6b,
+            0xec, 0x85, 0xdd, 0xd9, 0xbe, 0x6a, 0xca, 0x6a, 0xe1, 0x69, 0x4a, 0xfd, 0x78, 0x30,
+            0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x49, 0x00,
+            0x30, 0x46, 0x02, 0x21, 0x00, 0x9e, 0xae, 0x51, 0x2e, 0x2b, 0x09, 0x6b, 0xfa, 0xc9,
+            0x93, 0x9d, 0x5e, 0xb4, 0x35, 0x42, 0x02, 0x80, 0x9d, 0x54, 0x3d, 0xf3, 0xcf, 0xd3,
+            0xdd, 0x5c, 0x05, 0xdc, 0x86, 0x15, 0x5c, 0xcc, 0x73, 0x02, 0x21, 0x00, 0xb3, 0x12,
+            0x5d, 0x6b, 0x5a, 0xc1, 0x14, 0xb8, 0x94, 0x2e, 0xb0, 0x17, 0x60, 0x68, 0x19, 0xb0,
+            0x3f, 0xba, 0x1e, 0xb1, 0x8d, 0x7e, 0x2d, 0x1d, 0x26, 0xa8, 0x9d, 0x32, 0x02, 0x6b,
+            0x6e, 0xfb,
+        ];
+        const KEY_DER: &[u8] = &[
+            0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
+            0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04,
+            0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20, 0x57, 0xfd, 0x5e, 0xed, 0x3a, 0x98,
+            0x00, 0x80, 0x1a, 0xf5, 0x94, 0xef, 0x8d, 0x26, 0xe7, 0x69, 0x88, 0x48, 0x6d, 0x1c,
+            0x16, 0x3b, 0xac, 0x97, 0xd6, 0x94, 0xb5, 0x80, 0x3e, 0xde, 0x97, 0xf6, 0xa1, 0x44,
+            0x03, 0x42, 0x00, 0x04, 0xe8, 0x3f, 0xf7, 0x9d, 0x6a, 0xa3, 0xe2, 0x18, 0xa3, 0xd3,
+            0x49, 0x42, 0xaa, 0xa3, 0xa4, 0x32, 0xa3, 0x86, 0xf5, 0x7a, 0x60, 0xa8, 0xf5, 0x4a,
+            0x3f, 0x9f, 0x6c, 0xf7, 0x97, 0x2b, 0x00, 0xc0, 0xfb, 0x6f, 0x21, 0x5b, 0x1a, 0x99,
+            0x16, 0xfc, 0xff, 0x3d, 0x51, 0xd0, 0x43, 0x60, 0x18, 0x31, 0x91, 0x2d, 0x11, 0xbc,
+            0x18, 0xf1, 0x7b, 0xa0, 0x3f, 0xc5, 0x9a, 0x47, 0x85, 0x23, 0x1f, 0xf9,
+        ];
+
+        let cert = CertificateDer::from(CERT_DER.to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY_DER.to_vec()));
+
+        let server_cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("valid test server TLS config");
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).expect("add test root cert");
+        let client_cfg = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(client_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: IDENTIFY -> READY -> MESSAGE_CREATE -> abrupt TCP drop (no TLS close_notify)
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let tls1 = acceptor.accept(tcp1).await.unwrap();
+            let mut ws1 = accept_async(tls1).await.unwrap();
+            ws1.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let auth1_txt = match ws1.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected IDENTIFY text, got {other:?}"),
+            };
+            let auth1: Value = serde_json::from_str(&auth1_txt).unwrap();
+            assert_eq!(auth1["op"], 2, "first connection must send op 2 IDENTIFY");
+
+            ws1.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {"session_id": "tls-eof-sess-1"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 2,
+                    "t": "MESSAGE_CREATE",
+                    "d": {
+                        "id": "msg-before-eof",
+                        "channel_id": "ch1",
+                        "guild_id": "g1",
+                        "author": {"id": "u1", "username": "alice", "bot": false},
+                        "content": "<@999> before tls eof",
+                        "timestamp": "2026-12-16T00:00:00Z",
+                        "mentions": [{"id": "999"}],
+                        "mention_roles": []
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait briefly for client to process MESSAGE_CREATE, then drop TCP/TLS without close_notify.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(ws1);
+
+            // Connection 2: must reconnect and send op 6 RESUME with session_id + seq=2
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let tls2 = acceptor.accept(tcp2).await.unwrap();
+            let mut ws2 = accept_async(tls2).await.unwrap();
+            ws2.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let auth2_txt = match ws2.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected RESUME text, got {other:?}"),
+            };
+            let auth2: Value = serde_json::from_str(&auth2_txt).unwrap();
+            assert_eq!(
+                auth2["op"], 6,
+                "reconnect after TLS EOF must send op 6 RESUME"
+            );
+            assert_eq!(auth2["d"]["session_id"], "tls-eof-sess-1");
+            assert_eq!(auth2["d"]["seq"], 2);
+
+            ws2.send(Message::Text(
+                json!({"op": 0, "s": 3, "t": "RESUMED", "d": {}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws2.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 4,
+                    "t": "MESSAGE_CREATE",
+                    "d": {
+                        "id": "msg-after-eof",
+                        "channel_id": "ch1",
+                        "guild_id": "g1",
+                        "author": {"id": "u1", "username": "alice", "bot": false},
+                        "content": "<@999> after tls eof",
+                        "timestamp": "2026-12-16T00:00:05Z",
+                        "mentions": [{"id": "999"}],
+                        "mention_roles": []
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            gateway_url: format!("wss://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("ch1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: dir.path().to_path_buf(),
+            backoff: BackoffConfig {
+                min_backoff_ms: 50,
+                max_backoff_ms: 200,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: None,
+        };
+
+        let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let daemon_task =
+            tokio::spawn(async move { run_daemon_inner(cfg, shutdown, Some(connector)).await });
+
+        // Wait until both messages appear in inbox.jsonl
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let unread = crate::inbox::read_unread(dir.path(), 0).unwrap_or_default();
+            if unread.len() >= 2 {
+                assert_eq!(unread[0].message_id, "msg-before-eof");
+                assert_eq!(unread[1].message_id, "msg-after-eof");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for reconnect/resume after TLS unexpected-EOF; unread={unread:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = shutdown_tx.send(Some("TEST_DONE"));
+        daemon_task.await.unwrap().unwrap();
+        server_task.await.unwrap();
     }
 }
