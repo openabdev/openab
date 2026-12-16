@@ -21,10 +21,11 @@
 //!   waiting to retry, `forward` does not ack the event and restarts from the
 //!   operator's watermark, so the rewound range (that event included) is
 //!   delivered again, as far as its records are still in the inbox: the
-//!   daemon's capacity compaction drops events at or below the watermark it
-//!   reads, and does so without [`WatermarkLock`], so a rewind into history
-//!   it already removed (or removes concurrently) cannot be replayed.
-//!   All watermark writes are serialized by
+//!   daemon's capacity compaction holds [`WatermarkLock`] while reading the
+//!   watermark and compacting events at or below it, so a concurrent rewind
+//!   cannot race with compaction (only history already compacted before the
+//!   rewind cannot be replayed).
+//!   All watermark writes and compactions are serialized by
 //!   [`WatermarkLock`]. Any answer that is neither success nor retryable stops
 //!   the process without an ack, so a misconfiguration never silently drops
 //!   events.
