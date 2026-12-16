@@ -38,6 +38,9 @@ jobs:
             const PENDING_LABEL = 'stale-close-pending';
             const HANDLED_LABEL = 'auto-closed-stale';
             const CLOSING_LABEL = 'closing-soon';
+            // Maintainer-controlled exemption for intentionally long-lived issues
+            // without a PR (e.g. community vote collection with a fixed deadline).
+            const EXEMPT_LABEL = 'no-auto-close';
             const MARKER = '<!-- openab-close-unlinked-stale -->';
             // The GITHUB_TOKEN posts comments as this identity; markers from
             // any other author are untrusted (the marker string is public).
@@ -105,7 +108,8 @@ jobs:
               live.state === 'OPEN'
               && live.closedByPullRequestsReferences.totalCount === 0
               && !live.labelNames.includes(HANDLED_LABEL)
-              && !live.labelNames.includes(CLOSING_LABEL);
+              && !live.labelNames.includes(CLOSING_LABEL)
+              && !live.labelNames.includes(EXEMPT_LABEL);
 
             // Trusted, transaction-bound marker lookup over ALL comments:
             // only comments authored by the workflow identity count, and when
@@ -202,6 +206,7 @@ jobs:
               for (const [name, description] of [
                 [PENDING_LABEL, 'Stale-close transaction in progress; recovered on next run if interrupted'],
                 [HANDLED_LABEL, 'Closed by stale automation; reopening grants a permanent exemption'],
+                [EXEMPT_LABEL, 'Exempt from stale auto-close (e.g. vote collection with a fixed deadline)'],
               ]) {
                 try {
                   await github.rest.issues.createLabel({
@@ -313,7 +318,7 @@ jobs:
 
             // ── Phase 2: process new candidates ──
             // node-security issues are owned by node-security-check.yml, which closes them itself.
-            const query = `${repoQ} is:issue state:open -linked:pr -label:${HANDLED_LABEL} -label:${PENDING_LABEL} -label:${CLOSING_LABEL} -label:node-security created:<${cutoff}`;
+            const query = `${repoQ} is:issue state:open -linked:pr -label:${HANDLED_LABEL} -label:${PENDING_LABEL} -label:${CLOSING_LABEL} -label:${EXEMPT_LABEL} -label:node-security created:<${cutoff}`;
             core.info(`query: ${query}${DRY_RUN ? ' (dry run)' : ''}`);
             const result = await searchIssues(query, { sort: 'created', order: 'asc' });
             for (const issue of result.items) {

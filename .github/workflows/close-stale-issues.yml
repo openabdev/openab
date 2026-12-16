@@ -15,6 +15,8 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
+            // Keep in sync with EXEMPT_LABEL in close-unlinked-stale-issues.yml and stale-issue.yml.
+            const EXEMPT_LABEL = 'no-auto-close';
             const staleDays = 3;
             const cutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000);
 
@@ -27,6 +29,7 @@ jobs:
 
             for (const issue of issues.data) {
               if (issue.pull_request) continue;
+              if (issue.labels.some(l => l.name === EXEMPT_LABEL)) continue;
 
               const { data: events } = await github.rest.issues.listEvents({
                 ...context.repo,
@@ -42,6 +45,16 @@ jobs:
 
               const labeledAt = new Date(labelEvent.created_at);
               if (labeledAt > cutoff) continue;
+
+              // Re-read live issue state and labels before destructive steps so a
+              // mid-run EXEMPT_LABEL addition (or close / closing-soon removal) aborts.
+              const { data: live } = await github.rest.issues.get({
+                ...context.repo,
+                issue_number: issue.number
+              });
+              if (live.state !== 'open') continue;
+              const liveLabels = live.labels.map(l => l.name);
+              if (!liveLabels.includes(label) || liveLabels.includes(EXEMPT_LABEL)) continue;
 
               await github.rest.issues.createComment({
                 ...context.repo,
