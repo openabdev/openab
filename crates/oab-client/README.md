@@ -140,6 +140,27 @@ deployment is a Cloudflare Worker:
 - keys are per-workload and individually revocable, and every dispense can
   be logged on the Worker side.
 
+### Minimal Worker deployment contract
+
+Use placeholders only; each deployer provisions their own Worker and keys (the `oab-client` release ships the client binary only, with no embedded keys or hosted vendor).
+
+| Component | Contract |
+| --- | --- |
+| **Route** | `GET https://<worker-host>.example/dispense` (HTTPS required; `--allow-insecure-vendor-url` is for local stub testing only; embedded `userinfo@` in the URL is rejected). |
+| **Request header** | `Authorization: Bearer <client-key>` |
+| **Success response** | `200 OK`, `cache-control: no-store`, plain-text body containing the raw bot token (no interior whitespace, ≤ 64 KiB). |
+| **Refusal response** | Any non-`200` HTTP status (e.g. `401`, `403`, `429`) is treated by `oab-client` as a **final refusal** and is never retried (only transient transport failures before a completed HTTP response are retried). |
+| **Worker bindings** | `BOT_TOKEN` (write-only **Secret binding** holding the Discord bot token) + `CLIENT_KEY_HASHES` (secret/KV/config storing **only SHA-256 digests** of active client keys, compared in constant time). |
+| **Client custody** | `oab-client` holds the dispensed bot token in RAM only (`SecretToken`), never writes it to disk, and never logs the token or URL query strings. |
+
+### Client-key lifecycle
+
+1. **Provision**: Generate a high-entropy per-workload `<client-key>`, compute its SHA-256 digest, and register `{ workload_id, key_sha256 }` in the Worker's active key-hash set.
+2. **Deliver to a fresh VM**: Deliver the `<client-key>` out-of-band to the VM as a `0600` (or `0400`) regular file owned by the daemon user (`--token-vendor-key-file PATH`), or via an inherited FD (`--token-vendor-key-fd N`, which cannot be reused by later `reply`/`typing` invocations). Checkpoint: start `oab-client daemon`, confirm `client_config.json` (`0600`) records the vendor source, and verify `READY`.
+3. **Rotate**: Register the **new** key's SHA-256 digest on the Worker first (overlap window), deliver the new key file to the VM, restart `daemon` and verify `READY`, then remove the **old** key's digest from the Worker.
+4. **Revoke**: Remove the target key's SHA-256 digest from the Worker. Any subsequent `GET` with that key immediately fails closed (`401`/`403`).
+5. **VM replacement**: Issue a **new** client key for the replacement VM and **revoke** the retired VM's key (see [VM replacement & recovery](#vm-replacement--recovery)).
+
 ### Explicit approval (designed)
 
 Key presentation alone does not have to complete a dispense. In the
