@@ -148,17 +148,17 @@ Use placeholders only; each deployer provisions their own Worker and keys (the `
 | --- | --- |
 | **Route** | `GET https://<worker-host>.example/dispense` (HTTPS required; `--allow-insecure-vendor-url` is for local stub testing only; embedded `userinfo@` in the URL is rejected). |
 | **Request header** | `Authorization: Bearer <client-key>` |
-| **Success response** | `200 OK`, `cache-control: no-store`, plain-text body containing the raw bot token (no interior whitespace, ≤ 64 KiB). |
+| **Success response** | `200 OK`, `cache-control: no-store` (advisory for HTTP intermediaries; not enforced by `oab-client`), plain-text body containing the raw bot token (no interior whitespace, token body ≤ **8 KiB**; whole HTTP response including headers ≤ **64 KiB**). |
 | **Refusal response** | Any non-`200` HTTP status (e.g. `401`, `403`, `429`) is treated by `oab-client` as a **final refusal** and is never retried (only transient transport failures before a completed HTTP response are retried). |
-| **Worker bindings** | `BOT_TOKEN` (write-only **Secret binding** holding the Discord bot token) + `CLIENT_KEY_HASHES` (secret/KV/config storing **only SHA-256 digests** of active client keys, compared in constant time). |
-| **Client custody** | `oab-client` holds the dispensed bot token in RAM only (`SecretToken`), never writes it to disk, and never logs the token or URL query strings. |
+| **Worker bindings** | `BOT_TOKEN` (write-only **Secret binding** holding the Discord bot token) + `CLIENT_KEY_HASHES` (storing **only SHA-256 digests** of active client keys, compared in constant time). For immediate revocation, use strongly consistent storage (e.g. Durable Objects or D1); if using Cloudflare KV, expect eventual consistency (up to ~60 s propagation). |
+| **Client custody** | `oab-client` holds the dispensed bot token in RAM only (`SecretToken`), never writes it to disk, and never logs the full vendor URL (only `vendor_host` on success), query strings, client key, or bot token. |
 
 ### Client-key lifecycle
 
-1. **Provision**: Generate a high-entropy per-workload `<client-key>`, compute its SHA-256 digest, and register `{ workload_id, key_sha256 }` in the Worker's active key-hash set.
+1. **Provision**: Generate a fresh per-workload `<client-key>` with **≥ 128 bits of entropy** (256 bits / 32 random bytes recommended), encoded in a Bearer-safe character set with no interior whitespace (e.g. `base64url` or `hex`, ≤ 8 KiB). Compute its SHA-256 digest and register `{ workload_id, key_sha256 }` in the Worker's active key-hash store.
 2. **Deliver to a fresh VM**: Deliver the `<client-key>` out-of-band to the VM as a `0600` (or `0400`) regular file owned by the daemon user (`--token-vendor-key-file PATH`), or via an inherited FD (`--token-vendor-key-fd N`, which cannot be reused by later `reply`/`typing` invocations). Checkpoint: start `oab-client daemon`, confirm `client_config.json` (`0600`) records the vendor source, and verify `READY`.
-3. **Rotate**: Register the **new** key's SHA-256 digest on the Worker first (overlap window), deliver the new key file to the VM, restart `daemon` and verify `READY`, then remove the **old** key's digest from the Worker.
-4. **Revoke**: Remove the target key's SHA-256 digest from the Worker. Any subsequent `GET` with that key immediately fails closed (`401`/`403`).
+3. **Rotate**: Register the **new** key's SHA-256 digest on the Worker first (overlap window), deliver the new key file to the VM, restart `daemon` and verify `READY` on the new key, then remove the **old** key's digest from the Worker and verify the old key is rejected (`401`/`403`) after store propagation. **Invariants:** never remove the old key hash before the new key is verified `READY` on the VM, and never reuse an old key after rotation.
+4. **Revoke**: Remove the target key's SHA-256 digest from the Worker (and wait for propagation if using eventually consistent KV; confirm `401`/`403` at a cutover verification checkpoint). **Blast radius:** revoking a client key blocks **new** `/dispense` calls (daemon boot, `reply`, `typing`); an **already-running `daemon`** holding the bot token in RAM continues running until restarted or until the bot token itself is rotated on Discord.
 5. **VM replacement**: Issue a **new** client key for the replacement VM and **revoke** the retired VM's key (see [VM replacement & recovery](#vm-replacement--recovery)).
 
 ### Explicit approval (designed)
