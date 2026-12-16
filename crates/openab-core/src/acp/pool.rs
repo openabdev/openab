@@ -2326,7 +2326,8 @@ mod telegram_upgrade_cleanup_tests {
 
         let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
         assert!(
-            logs.contains("legacy telegram cleanup marker write failed"),
+            logs.contains("legacy cleanup marker write failed")
+                && logs.contains("platform=\"telegram\""),
             "expected error log when marker write fails, got: {logs}"
         );
         assert!(!state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
