@@ -221,3 +221,42 @@ unchanged.
 `daemon.lock`, `trusted_senders.json`, `reply_audit.jsonl`,
 `client_config.json`. State is local files only; the daemon is the
 single writer of the inbox.
+
+## VM replacement & recovery
+
+When a sandboxed VM running `oab-client` is replaced or rebuilt, treat the VM as ephemeral and use the checkpoints below to recover cleanly.
+
+### What survives vs. what must be re-provisioned
+
+| Item | Survives VM replacement? | Recovery action |
+| --- | --- | --- |
+| Discord bot & channel history | Yes (on Discord) | No action needed on Discord; existing server/channel memberships remain intact. |
+| Secret Vending Machine & bot token binding | Yes (external Worker) | Bot token remains in the Worker secret binding. Issue a **new** per-workload client key for the replacement VM and **revoke** the retired VM's key. |
+| `oab-client` binary | No | Pick the target release from [Version ↔ feature matrix](#version--feature-matrix) (`oab-client-v<version>` tag), download `oab-client-<version>-<platform>.tar.gz`, and verify its SHA-256 against `SHA256SUMS`. |
+| Launch command, allowlists & proxy config | No (unless stored externally) | Capture and reuse the exact original `oab-client daemon` command and environment: `--bot-id`, `--guild-id`, `--channel-id`, `--allowed-author`, `--trusted-sender` / `trusted_senders.json`, `--token-vendor-url`, `--state-dir` / `OAB_CLIENT_STATE_DIR`, any `--allow-all-scopes` / `--allow-all-authors` / `--trusted-bot` / `--role-id` / `--allow-dm` flags in use, consumer settings (e.g. `--webhook-url-file` for `forward`), and egress proxy settings (see [Egress proxy](#egress-proxy)). When the `reply` path is needed, supply the new client key via `--token-vendor-key-file` (or use `--token-file`) — an inherited `--token-vendor-key-fd` or `--token-fd` is recorded as unavailable in `client_config.json` and silently breaks `reply`/`typing` after recovery. |
+| State dir (`inbox.jsonl`, `watermark`, `reply_audit.jsonl`, `trusted_senders.json`) | No (local files only) | Optional: back up `inbox.jsonl`, `watermark`, `reply_audit.jsonl`, and `trusted_senders.json` *after* stopping the old daemon, and restore them into the new state dir before starting the new `daemon`. **Do not restore** `client_config.json` (rewritten by the new daemon at startup), `daemon.lock`, `notify.sock`, `in_flight.json`, `waiter.lock`, or `watermark.lock`. Events not in `inbox.jsonl` cannot be targeted by `oab-client reply`. |
+| Gateway `session_id` / `seq` / `resume_gateway_url` | No (not persisted as resumable recovery state) | `session_id` appears in the `READY` INFO log and in-process reconnects use `RESUME`, but session state is not persisted to disk for recovery — a replacement VM/process always opens a fresh Gateway `IDENTIFY` session. |
+
+### Capture before retiring the old VM
+
+1. Process and reply to any unread events in `inbox.jsonl`, then `ack` only the processed offsets (**never** `ack` unprocessed events).
+2. Stop the old `daemon` before taking the final backup so no in-flight append is missed.
+3. Record the exact `oab-client daemon` launch flags and environment variables (plus `forward` flags such as `--webhook-url-file` if used), and back up `inbox.jsonl`, `watermark`, `reply_audit.jsonl`, and `trusted_senders.json` if continuity is needed.
+4. Revoke the retired VM's client key on the vending Worker.
+
+### Post-restore acceptance on the replacement VM
+
+1. Provision the verified binary, new client key (`--token-vendor-key-file` if `reply`/`typing` is needed), state dir (`0700`), and sensitive files (`0600` or `0400`, including `trusted_senders.json`), all owned by the `daemon` user. Do not copy `client_config.json`, `daemon.lock`, `notify.sock`, `in_flight.json`, `waiter.lock`, or `watermark.lock`.
+2. Start `oab-client daemon` with the captured flags and environment — it fetches the bot token from the vending endpoint (note: the approval gate in [Explicit approval (designed)](#explicit-approval-designed) is designed, not implemented; the current client treats any non-200 vending response as a final refusal), rewrites `client_config.json`, connects via fresh `IDENTIFY`, and logs `READY`.
+3. Verify `client_config.json` is readable (`0600`, owned by the `daemon` user, and shows a reusable token source if `reply`/`typing` is required) and confirm the `READY` log line.
+4. Arm the configured consumer (mutually exclusive):
+   - **`wait` mode**: the agent/supervisor loop arms `oab-client wait` (one-shot per wake; must be re-armed after each wake) and verifies liveness with `oab-client hook-check`.
+   - **`forward` mode**: start `oab-client forward` with `--webhook-url-file` (and its required flags) instead of `wait`.
+
+### Message-loss window (explicit expectation)
+
+Discord Gateway is a **live push stream**, not a durable offline queue:
+
+- Downtime (`old daemon stop → new daemon READY`) is the **minimum** loss window: only events already appended **and `fsync`ed** to `inbox.jsonl` survive; any in-flight event being dispatched at stop time, and any `@mention` sent before the new daemon finishes token vending and reaches Gateway `READY`, is **lost to this inbox** and will **not** be replayed via fresh `IDENTIFY` (there is no history backfill).
+- Restoring `inbox.jsonl` and `watermark` only preserves events already persisted prior to shutdown — it does not backfill mentions sent during the downtime window.
+- If a mention may have arrived during the rebuild window, check Discord channel history directly (or ask the sender to re-mention) once `READY` and the consumer (`wait` or `forward`) are verified.
