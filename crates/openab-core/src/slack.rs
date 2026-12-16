@@ -1039,7 +1039,7 @@ pub async fn run_slack_adapter(
                                                 // Matches Discord #481 ordering.
                                                 if is_bot && !is_own_bot_msg {
                                                     if let Some(thread_ts) = event["thread_ts"].as_str() {
-                                                        adapter.note_other_bot_in_thread(&channel_id, thread_ts).await;
+                                                        adapter.note_other_bot_in_thread(channel_id, thread_ts).await;
                                                     }
                                                 }
 
@@ -1051,7 +1051,7 @@ pub async fn run_slack_adapter(
                                                 // counter never accumulates — intentional, because bot-to-bot
                                                 // loops only happen inside threads.
                                                 let turn_key = if let Some(thread_ts) = event["thread_ts"].as_str() {
-                                                    slack_thread_key(&channel_id, thread_ts)
+                                                    slack_thread_key(channel_id, thread_ts)
                                                 } else {
                                                     format!("{}:{}", channel_id, event["ts"].as_str().unwrap_or(""))
                                                 };

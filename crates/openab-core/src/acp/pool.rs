@@ -1193,6 +1193,7 @@ fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) -> bo
 }
 
 /// Shared one-time upgrade cleanup helper for legacy unscoped thread mappings.
+#[allow(clippy::too_many_arguments)]
 fn cleanup_legacy_mappings(
     openab_dir: &Path,
     mapping_path: &Path,
