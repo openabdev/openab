@@ -998,7 +998,7 @@ mod tests {
 
     #[test]
     fn duplicate_replayed_message_id_is_deduped_across_restart_and_compaction() {
-        use crate::filter::{DiscordAuthor, DiscordMessage};
+        use crate::filter::{DiscordMessage, DiscordUser};
         use crate::inbox::{ack_offset, read_unread, read_watermark, InboxLimits};
 
         let dir = tempfile::tempdir().unwrap();
@@ -1006,15 +1006,15 @@ mod tests {
             id: id.to_string(),
             channel_id: "ch1".to_string(),
             guild_id: None,
-            author: DiscordAuthor {
+            author: DiscordUser {
                 id: "u1".to_string(),
-                username: "alice".to_string(),
+                username: Some("alice".to_string()),
                 bot: false,
             },
             content: content.to_string(),
             timestamp: "2026-12-16T00:00:00Z".to_string(),
             mentions: vec![],
-            referenced_message: None,
+            mention_roles: vec![],
         };
 
         let mut writer = InboxWriter::open_with_limits(

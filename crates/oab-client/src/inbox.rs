@@ -791,6 +791,7 @@ mod tests {
                     appended += 1;
                 }
                 AppendOutcome::DroppedCap => dropped += 1,
+                AppendOutcome::Duplicate => panic!("unexpected duplicate in capacity test"),
             }
         }
         assert!(appended > 0 && appended <= limits.max_inbox_events);
@@ -843,6 +844,7 @@ mod tests {
         let ev4 = match writer.append_message_bounded(&msg("m4", "four")).unwrap() {
             AppendOutcome::Appended(ev) => ev,
             AppendOutcome::DroppedCap => panic!("expected compaction to free space for offset 4"),
+            AppendOutcome::Duplicate => panic!("unexpected duplicate for m4"),
         };
         assert_eq!(ev4.offset, 4);
         let size_after = fs::metadata(inbox_path(dir.path())).unwrap().len();
