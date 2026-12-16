@@ -1,23 +1,28 @@
 use crate::filter::{DiscordMessage, MentionFilter};
-use crate::inbox::{AppendOutcome, InboxWriter};
+use crate::inbox::{ensure_state_dir, AppendOutcome, InboxWriter};
 use crate::lock::DaemonLock;
 use crate::token::SecretToken;
 use crate::uds::send_notify;
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{interval, sleep, MissedTickBehavior};
 use tokio_tungstenite::{
-    client_async_tls_with_config, connect_async, tungstenite::Message, MaybeTlsStream,
-    WebSocketStream,
+    client_async_tls_with_config, connect_async,
+    tungstenite::{protocol::CloseFrame, Message},
+    MaybeTlsStream, WebSocketStream,
 };
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
+pub const GATEWAY_SESSION_FILE: &str = "gateway_session.json";
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
@@ -47,6 +52,93 @@ impl Default for BackoffConfig {
             invalid_session_jitter_max_ms: 5_000,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedGatewaySession {
+    pub session_id: String,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_gateway_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_message_ids: Vec<String>,
+}
+
+pub fn gateway_session_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(GATEWAY_SESSION_FILE)
+}
+
+pub fn load_gateway_session(state_dir: &Path) -> Option<PersistedGatewaySession> {
+    let path = gateway_session_path(state_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to read persisted gateway session; starting fresh");
+            return None;
+        }
+    };
+    match serde_json::from_str::<PersistedGatewaySession>(&raw) {
+        Ok(session) if !session.session_id.is_empty() => Some(session),
+        Ok(_) => {
+            warn!(path = %path.display(), "persisted gateway session has empty session_id; ignoring");
+            None
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "corrupt persisted gateway session; ignoring");
+            None
+        }
+    }
+}
+
+pub fn save_gateway_session(state_dir: &Path, session: &PersistedGatewaySession) -> Result<()> {
+    ensure_state_dir(state_dir)?;
+    let path = gateway_session_path(state_dir);
+    let tmp_path = state_dir.join("gateway_session.json.tmp");
+    let json = serde_json::to_string(session)?;
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("failed to open temp gateway session {}", tmp_path.display()))?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, &path).with_context(|| {
+        format!(
+            "failed to rename {} to {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub fn clear_gateway_session(state_dir: &Path) {
+    let path = gateway_session_path(state_dir);
+    if let Err(err) = fs::remove_file(&path) {
+        if err.kind() != ErrorKind::NotFound {
+            warn!(path = %path.display(), error = %err, "failed to remove persisted gateway session");
+        }
+    }
+}
+
+fn persist_state_if_resumable(state_dir: &Path, state: &GatewayState, inbox: &InboxWriter) {
+    if let Some(persisted) = state.to_persisted_session(inbox.recent_message_ids()) {
+        if let Err(err) = save_gateway_session(state_dir, &persisted) {
+            warn!(error = %err, "failed to persist gateway session state");
+        }
+    }
+}
+
+fn is_non_resumable_close(frame: &Option<CloseFrame<'_>>) -> bool {
+    matches!(
+        frame.as_ref().map(|f| u16::from(f.code)),
+        Some(4007 | 4009)
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +237,42 @@ impl GatewayState {
             self.session_id = None;
             self.seq = None;
         }
+    }
+
+    pub fn restore_persisted_session(&mut self, saved: PersistedGatewaySession) {
+        self.session_id = Some(saved.session_id);
+        self.seq = Some(saved.seq);
+        self.resume_gateway_url = saved.resume_gateway_url.and_then(|u| {
+            let normalized = normalize_gateway_url(&u);
+            match validate_gateway_url(&normalized, self.allow_insecure_ws) {
+                Ok(()) => Some(normalized),
+                Err(err) => {
+                    warn!(
+                        resume_url = %u,
+                        error = %err,
+                        "rejecting untrusted persisted resume_gateway_url; keeping base gateway URL"
+                    );
+                    None
+                }
+            }
+        });
+    }
+
+    pub fn to_persisted_session(
+        &self,
+        recent_message_ids: Vec<String>,
+    ) -> Option<PersistedGatewaySession> {
+        let session_id = self.session_id.as_ref()?.clone();
+        let seq = self.seq?;
+        if session_id.is_empty() {
+            return None;
+        }
+        Some(PersistedGatewaySession {
+            session_id,
+            seq,
+            resume_gateway_url: self.resume_gateway_url.clone(),
+            recent_message_ids,
+        })
     }
 
     pub fn next_backoff_ms(&mut self) -> u64 {
@@ -282,6 +410,15 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
         cfg.backoff.clone(),
         cfg.allow_insecure_ws,
     );
+    if let Some(saved) = load_gateway_session(&cfg.state_dir) {
+        info!(
+            session_id = %saved.session_id,
+            seq = saved.seq,
+            "restored persisted gateway session state"
+        );
+        inbox.seed_seen_message_ids(&saved.recent_message_ids);
+        state.restore_persisted_session(saved);
+    }
 
     loop {
         let url = state.connect_url().to_string();
@@ -405,6 +542,12 @@ async fn run_single_session(
             }
             Message::Close(frame) => {
                 info!(?frame, "gateway closed WebSocket before HELLO");
+                if is_non_resumable_close(&frame) {
+                    warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
+                    state.on_invalid_session(false);
+                    state.resume_gateway_url = None;
+                    clear_gateway_session(&cfg.state_dir);
+                }
                 return Ok(SessionExit::Backoff);
             }
             Message::Ping(data) => {
@@ -466,6 +609,7 @@ async fn run_single_session(
                                 )
                                 .await?;
                                 state.on_seq(payload.s);
+                                persist_state_if_resumable(&cfg.state_dir, state, inbox);
                             }
                             1 => {
                                 // Server requested immediate heartbeat; arm ACK expectation (F7).
@@ -485,6 +629,9 @@ async fn run_single_session(
                                 let resumable = payload.d.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
                                 info!(resumable, "received op 9 Invalid Session");
                                 state.on_invalid_session(resumable);
+                                if !resumable {
+                                    clear_gateway_session(&cfg.state_dir);
+                                }
                                 let jitter = state.invalid_session_jitter_ms();
                                 let _ = write.close().await;
                                 return Ok(SessionExit::ReconnectWithDelay(Duration::from_millis(jitter)));
@@ -502,6 +649,12 @@ async fn run_single_session(
                     }
                     Message::Close(frame) => {
                         info!(?frame, "gateway closed WebSocket");
+                        if is_non_resumable_close(&frame) {
+                            warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
+                            state.on_invalid_session(false);
+                            state.resume_gateway_url = None;
+                            clear_gateway_session(&cfg.state_dir);
+                        }
                         return Ok(SessionExit::Backoff);
                     }
                     Message::Ping(data) => {
@@ -560,6 +713,9 @@ async fn handle_dispatch(
                                     if let Err(err) = send_notify(&cfg.state_dir).await {
                                         warn!(error = %err, "failed to send UDS notify");
                                     }
+                                }
+                                AppendOutcome::Duplicate => {
+                                    debug!(message_id = %msg.id, "skipping duplicate replayed message");
                                 }
                                 AppendOutcome::DroppedCap => {
                                     // Backpressure already logged by InboxWriter.
@@ -730,5 +886,183 @@ mod tests {
         assert!(st.awaiting_heartbeat_ack);
         // Next tick without op 11 ACK detects zombie without sending a double heartbeat
         assert_eq!(st.on_heartbeat_tick(), HeartbeatAction::ZombieReconnect);
+    }
+
+    #[test]
+    fn persisted_session_roundtrip_and_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
+        st.on_ready(
+            "sess-persist-1".to_string(),
+            Some("wss://gateway-us-east1.discord.gg".to_string()),
+        );
+        st.on_seq(Some(42));
+
+        let persisted = st
+            .to_persisted_session(vec!["msg-1".to_string(), "msg-2".to_string()])
+            .expect("resumable state should serialize");
+        save_gateway_session(dir.path(), &persisted).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(gateway_session_path(dir.path())).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let loaded = load_gateway_session(dir.path()).expect("should load saved session");
+        assert_eq!(loaded, persisted);
+
+        let mut restored =
+            GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
+        restored.restore_persisted_session(loaded);
+        assert!(restored.should_resume());
+        assert_eq!(restored.session_id.as_deref(), Some("sess-persist-1"));
+        assert_eq!(restored.seq, Some(42));
+        assert_eq!(
+            restored.connect_url(),
+            "wss://gateway-us-east1.discord.gg/?v=10&encoding=json"
+        );
+        let tok = SecretToken::new("tok".to_string()).unwrap();
+        let auth = restored.build_auth_payload(&tok);
+        assert_eq!(auth["op"], 6);
+        assert_eq!(auth["d"]["session_id"], "sess-persist-1");
+        assert_eq!(auth["d"]["seq"], 42);
+    }
+
+    #[test]
+    fn corrupt_or_missing_session_file_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_gateway_session(dir.path()).is_none());
+
+        fs::write(gateway_session_path(dir.path()), b"{not valid json").unwrap();
+        assert!(load_gateway_session(dir.path()).is_none());
+
+        fs::write(
+            gateway_session_path(dir.path()),
+            br#"{"session_id":"","seq":5}"#,
+        )
+        .unwrap();
+        assert!(load_gateway_session(dir.path()).is_none());
+    }
+
+    #[test]
+    fn restore_persisted_session_rejects_untrusted_resume_url() {
+        let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
+        st.restore_persisted_session(PersistedGatewaySession {
+            session_id: "sess-1".to_string(),
+            seq: 12,
+            resume_gateway_url: Some("wss://evil.attacker.example".to_string()),
+            recent_message_ids: vec![],
+        });
+        assert!(st.should_resume());
+        assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
+        assert_eq!(st.resume_gateway_url, None);
+    }
+
+    #[test]
+    fn non_resumable_close_4009_and_4007_clear_persisted_session() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        let close_4009 = Some(CloseFrame {
+            code: CloseCode::Library(4009),
+            reason: "Session timed out".into(),
+        });
+        let close_4007 = Some(CloseFrame {
+            code: CloseCode::Library(4007),
+            reason: "Invalid seq".into(),
+        });
+        let close_1000 = Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "Normal".into(),
+        });
+        assert!(is_non_resumable_close(&close_4009));
+        assert!(is_non_resumable_close(&close_4007));
+        assert!(!is_non_resumable_close(&close_1000));
+        assert!(!is_non_resumable_close(&None));
+
+        let dir = tempfile::tempdir().unwrap();
+        save_gateway_session(
+            dir.path(),
+            &PersistedGatewaySession {
+                session_id: "s1".to_string(),
+                seq: 3,
+                resume_gateway_url: None,
+                recent_message_ids: vec![],
+            },
+        )
+        .unwrap();
+        assert!(gateway_session_path(dir.path()).exists());
+        clear_gateway_session(dir.path());
+        assert!(!gateway_session_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn duplicate_replayed_message_id_is_deduped_across_restart_and_compaction() {
+        use crate::filter::{DiscordAuthor, DiscordMessage};
+        use crate::inbox::{ack_offset, read_unread, read_watermark, InboxLimits};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_msg = |id: &str, content: &str| DiscordMessage {
+            id: id.to_string(),
+            channel_id: "ch1".to_string(),
+            guild_id: None,
+            author: DiscordAuthor {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                bot: false,
+            },
+            content: content.to_string(),
+            timestamp: "2026-12-16T00:00:00Z".to_string(),
+            mentions: vec![],
+            referenced_message: None,
+        };
+
+        let mut writer = InboxWriter::open_with_limits(
+            dir.path(),
+            InboxLimits {
+                max_content_bytes: 1024,
+                max_inbox_bytes: 4096,
+                max_inbox_events: 1,
+            },
+        )
+        .unwrap();
+
+        let ev1 = match writer.append_message_bounded(&make_msg("m100", "hello")).unwrap() {
+            AppendOutcome::Appended(ev) => ev,
+            other => panic!("expected Appended, got {other:?}"),
+        };
+        assert_eq!(ev1.offset, 1);
+
+        // Replay of m100 while still in inbox.jsonl is deduped.
+        assert_eq!(
+            writer.append_message_bounded(&make_msg("m100", "hello")).unwrap(),
+            AppendOutcome::Duplicate
+        );
+
+        // Ack offset 1 and append m101 so inbox compaction removes m100 from inbox.jsonl.
+        ack_offset(dir.path(), 1).unwrap();
+        assert_eq!(read_watermark(dir.path()).unwrap(), 1);
+        assert!(matches!(
+            writer.append_message_bounded(&make_msg("m101", "world")).unwrap(),
+            AppendOutcome::Appended(_)
+        ));
+        let recent = writer.recent_message_ids();
+
+        // Simulate daemon restart: reopen InboxWriter and seed from persisted recent_message_ids.
+        let mut reopened = InboxWriter::open(dir.path()).unwrap();
+        reopened.seed_seen_message_ids(&recent);
+
+        // Replayed m100 (even though compacted from inbox.jsonl) and m101 must both be deduped.
+        assert_eq!(
+            reopened.append_message_bounded(&make_msg("m100", "hello")).unwrap(),
+            AppendOutcome::Duplicate
+        );
+        assert_eq!(
+            reopened.append_message_bounded(&make_msg("m101", "world")).unwrap(),
+            AppendOutcome::Duplicate
+        );
+        let unread = read_unread(dir.path(), read_watermark(dir.path()).unwrap()).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].message_id, "m101");
     }
 }

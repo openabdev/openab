@@ -1,6 +1,7 @@
 use crate::filter::DiscordMessage;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -39,11 +40,17 @@ impl Default for InboxLimits {
     }
 }
 
+/// Maximum number of recent Discord message IDs retained in memory and persisted
+/// for resume-path deduplication across daemon restarts.
+pub const MAX_RECENT_MESSAGE_IDS: usize = 512;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppendOutcome {
     Appended(InboxEvent),
     /// Dropped because unread events reached the configured inbox cap.
     DroppedCap,
+    /// Skipped because this Discord message_id was already recorded.
+    Duplicate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +122,8 @@ pub struct InboxWriter {
     event_count: usize,
     file_bytes: u64,
     limits: InboxLimits,
+    recent_ids: VecDeque<String>,
+    recent_id_set: HashSet<String>,
 }
 
 impl InboxWriter {
@@ -128,16 +137,50 @@ impl InboxWriter {
         let max_offset = recover_and_scan_max_offset(&path)?;
         let watermark = read_watermark(state_dir)?;
         let (file_bytes, event_count) = inbox_stats(&path)?;
-        Ok(Self {
+        let mut writer = Self {
             state_dir: state_dir.to_path_buf(),
-            path,
+            path: path.clone(),
             // Seed above both the file max and persisted watermark so compaction-to-empty
             // followed by restart never rewinds next_offset <= watermark (R2-F1).
             next_offset: max_offset.max(watermark) + 1,
             event_count,
             file_bytes,
             limits,
-        })
+            recent_ids: VecDeque::new(),
+            recent_id_set: HashSet::new(),
+        };
+        if let Ok(existing) = read_inbox_events(&path, 0, None) {
+            for ev in existing {
+                writer.record_seen_id(ev.message_id);
+            }
+        }
+        Ok(writer)
+    }
+
+    /// Seed deduplication state with recently recorded Discord message IDs
+    /// (e.g., from persisted gateway session state covering compacted events).
+    pub fn seed_seen_message_ids(&mut self, ids: &[String]) {
+        for id in ids {
+            self.record_seen_id(id.clone());
+        }
+    }
+
+    /// Return the bounded list of recently recorded Discord message IDs.
+    pub fn recent_message_ids(&self) -> Vec<String> {
+        self.recent_ids.iter().cloned().collect()
+    }
+
+    fn record_seen_id(&mut self, id: String) {
+        if id.is_empty() || self.recent_id_set.contains(&id) {
+            return;
+        }
+        while self.recent_ids.len() >= MAX_RECENT_MESSAGE_IDS {
+            if let Some(oldest) = self.recent_ids.pop_front() {
+                self.recent_id_set.remove(&oldest);
+            }
+        }
+        self.recent_id_set.insert(id.clone());
+        self.recent_ids.push_back(id);
     }
 
     pub fn next_offset(&self) -> u64 {
@@ -145,8 +188,12 @@ impl InboxWriter {
     }
 
     /// Append a matched message to the inbox. Returns `AppendOutcome::DroppedCap`
-    /// if dropped due to inbox capacity backpressure after attempting acked-event compaction.
+    /// if dropped due to inbox capacity backpressure after attempting acked-event compaction,
+    /// or `AppendOutcome::Duplicate` if `msg.id` was already recorded.
     pub fn append_message_bounded(&mut self, msg: &DiscordMessage) -> Result<AppendOutcome> {
+        if !msg.id.is_empty() && self.recent_id_set.contains(&msg.id) {
+            return Ok(AppendOutcome::Duplicate);
+        }
         if self.event_count >= self.limits.max_inbox_events
             || self.file_bytes >= self.limits.max_inbox_bytes
         {
@@ -199,6 +246,7 @@ impl InboxWriter {
             }
         }
         let written_bytes = self.append_line_raw(&line)?;
+        self.record_seen_id(msg.id.clone());
         self.next_offset += 1;
         self.event_count += 1;
         self.file_bytes += written_bytes;
@@ -210,6 +258,9 @@ impl InboxWriter {
             AppendOutcome::Appended(ev) => Ok(ev),
             AppendOutcome::DroppedCap => {
                 bail!("inbox capacity reached; cannot append message {}", msg.id)
+            }
+            AppendOutcome::Duplicate => {
+                bail!("duplicate message {}", msg.id)
             }
         }
     }
