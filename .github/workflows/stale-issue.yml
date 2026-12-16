@@ -16,6 +16,8 @@ jobs:
           script: |
             const CONTRIBUTOR = 'pending-contributor';
             const CLOSING = 'closing-soon';
+            // Keep in sync with EXEMPT_LABEL in close-unlinked-stale-issues.yml and close-stale-issues.yml.
+            const EXEMPT_LABEL = 'no-auto-close';
             const STALE_DAYS = 7;
             const cutoff = new Date(Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000);
 
@@ -29,7 +31,7 @@ jobs:
             for (const issue of issues.data) {
               if (issue.pull_request) continue;
               const labels = issue.labels.map(l => l.name);
-              if (labels.includes(CLOSING) || labels.includes('no-auto-close')) continue;
+              if (labels.includes(CLOSING) || labels.includes(EXEMPT_LABEL)) continue;
 
               // Find when pending-contributor was last applied
               const { data: events } = await github.rest.issues.listEvents({
