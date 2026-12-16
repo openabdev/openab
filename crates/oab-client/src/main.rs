@@ -239,6 +239,11 @@ struct DaemonArgs {
     #[arg(long)]
     proxy_url: Option<RedactedProxyUrl>,
 
+    /// Omit TLS ALPN only for Gateway connections via HTTP CONNECT.
+    /// Keeps WebPKI certificate verification and HTTP/1.1 WebSocket Upgrade.
+    #[arg(long)]
+    omit_proxied_gateway_alpn: bool,
+
     /// [Test-only] Allow plaintext ws:// or non-Discord gateway URLs (for local mock servers).
     #[arg(long, default_value_t = false, hide = true)]
     allow_insecure_gateway_url: bool,
@@ -437,6 +442,7 @@ async fn main() -> Result<()> {
                     invalid_session_jitter_max_ms: args.jitter_max_ms,
                 },
                 allow_insecure_ws: args.allow_insecure_gateway_url,
+                omit_proxied_gateway_alpn: args.omit_proxied_gateway_alpn,
                 proxy_url: args.proxy_url.map(|u| u.as_str().to_string()),
             };
             run_daemon(cfg).await?;
@@ -596,6 +602,27 @@ fn check_and_mark_unread(state_dir: &std::path::Path) -> Result<Option<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxied_gateway_alpn_is_opt_in() {
+        for enabled in [false, true] {
+            let mut argv = vec![
+                "oab-client",
+                "daemon",
+                "--bot-id",
+                "123",
+                "--token-file",
+                "/dev/null",
+            ];
+            if enabled {
+                argv.push("--omit-proxied-gateway-alpn");
+            }
+            let Commands::Daemon(args) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected daemon")
+            };
+            assert_eq!(args.omit_proxied_gateway_alpn, enabled);
+        }
+    }
 
     #[test]
     fn daemon_args_debug_redacts_proxy_credentials() {

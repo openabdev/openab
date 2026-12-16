@@ -212,6 +212,17 @@ oab-client daemon --trusted-sender 845835116920307722 …
 
 ## Egress proxy
 
+**Optional workaround (unreleased).** If Gateway setup fails through HTTP CONNECT,
+try adding `--omit-proxied-gateway-alpn` to `oab-client daemon`. By default
+the proxied Gateway advertises HTTP/1.1 via TLS ALPN. The flag omits that
+extension and logs its use on the proxy path. WebSocket Upgrade still uses
+HTTP/1.1. WebPKI trust and certificate checks, direct connections (including
+proxy bypass), vendor HTTPS and Discord REST are unchanged.
+
+One [Muse VM](https://github.com/openabdev/openab/issues/1670#issuecomment-7788322655)
+reached READY with ALPN omitted. The proxy behavior is unconfirmed and other
+proxies may stall without ALPN. Remove the flag to restore the default.
+
 Sandboxed hosts often reach the internet only through an HTTP proxy. The
 Gateway connection honours `--proxy-url` or the standard
 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` variables

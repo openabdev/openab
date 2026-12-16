@@ -19,8 +19,12 @@ fn webpki_roots() -> rustls::RootCertStore {
 }
 
 // Match tokio-tungstenite's rustls-tls-webpki-roots trust store.
-pub(crate) fn gateway_config() -> rustls::ClientConfig {
-    http1_config(webpki_roots())
+pub(crate) fn gateway_config(omit_alpn: bool) -> rustls::ClientConfig {
+    let mut config = http1_config(webpki_roots());
+    if omit_alpn {
+        config.alpn_protocols.clear();
+    }
+    config
 }
 
 pub fn client_config() -> rustls::ClientConfig {
@@ -58,8 +62,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn https_and_proxied_gateway_offer_only_http11() {
-        for config in [client_config(), gateway_config()] {
+    fn https_and_default_gateway_offer_http11_only_opt_in_omits_alpn() {
+        for (config, omit) in [
+            (client_config(), false),
+            (gateway_config(false), false),
+            (gateway_config(true), true),
+        ] {
             let mut client =
                 rustls::ClientConnection::new(Arc::new(config), "test.invalid".try_into().unwrap())
                     .unwrap();
@@ -69,6 +77,10 @@ mod tests {
             server.read_tls(&mut wire.as_slice()).unwrap();
             let accepted = server.accept().unwrap().unwrap();
             let hello = accepted.client_hello();
+            if omit {
+                assert!(hello.alpn().is_none());
+                continue;
+            }
             let protocols: Vec<_> = hello.alpn().expect("missing ALPN").collect();
             assert_eq!(protocols, [b"http/1.1".as_slice()]);
         }
