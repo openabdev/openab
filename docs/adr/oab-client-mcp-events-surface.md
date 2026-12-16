@@ -10,15 +10,15 @@
 1. **`wait` + `ack`**: UDS-signaled local file consumption (`inbox.jsonl` + `watermark`), used by polling/hook-based runtimes such as Muse.
 2. **`forward`** (`#1652`): Generic ordered, at-least-once HTTPS webhook delivery for webhook-woken runtimes.
 
-Runtimes that natively implement **MCP Events** (ChatGPT, Dots) discover subscribable event types via MCP (`events/list`), register a callback URL via `events/subscribe`, and expect delivery as a **Standard Webhooks HMAC-signed POST** rather than polling or streaming.
+Runtimes such as **ChatGPT / Dots** natively implement the **official MCP Events protocol** (`events/list`, `events/subscribe`, `events/unsubscribe` + Standard Webhooks HMAC-SHA256 signed POST delivery). ChatGPT's integration supports neither polling nor SSE streaming (though the broader MCP Events draft includes poll and push modes).
 
 ## Decision
 
-Add an **`mcp-events`** southbound surface to `oab-client` that:
-1. Implements the MCP Events JSON-RPC control methods (`events/list`, `events/subscribe`, `events/unsubscribe`).
-2. Delivers matched `inbox.jsonl` events as **Standard Webhooks** (`webhook-id`, `webhook-timestamp`, `webhook-signature`) signed HTTPS POSTs to the subscribed callback URL.
-3. Reuses the existing `forward` delivery invariants: ordered, **at-least-once** delivery where `watermark` advances **only** after the receiver returns a `2xx` HTTP response, and mutual exclusion with `wait` and `forward` via `waiter.lock`.
-4. Keeps `forward` as the generic webhook path for runtimes without MCP Events, and models **MCP Tasks** (used by Duet per field reports) as a separate future surface rather than overloading `mcp-events`.
+Add an **`mcp-events`** southbound surface to `oab-client` implementing the **official MCP Events wire contract**:
+1. Expose an **authenticated Streamable HTTP** MCP JSON-RPC endpoint advertising `capabilities.events`, implementing `events/list`, `events/subscribe`, and `events/unsubscribe`.
+2. Perform the signed **verification challenge** on `events/subscribe` before activating a subscription (`-32015 CallbackEndpointError` on failure).
+3. Deliver matched `inbox.jsonl` events using the official envelope (`eventId`, `name`, `timestamp`, `data`, `cursor`) signed with each subscription's `delivery.secret` (Standard Webhooks `whsec_<base64>`).
+4. Track **per-subscription durable cursors** so multiple subscriptions never block or lose each other's events, while keeping `forward` as the generic webhook path and **MCP Tasks** (used by Duet per field reports) as a separate future `mcp-tasks` surface.
 
 ---
 
@@ -28,72 +28,86 @@ Add an **`mcp-events`** southbound surface to `oab-client` that:
 | --- | --- | --- |
 | Muse | Local UDS wakeup / poller | `wait` + `ack` |
 | Grok Bot / generic webhook | Generic HTTPS webhook push | `forward` |
-| ChatGPT / Dots | MCP Events (`events/list`, `events/subscribe`, `events/unsubscribe`) + Standard Webhooks HMAC POST | **`mcp-events`** *(this ADR)* |
+| ChatGPT / Dots | Official MCP Events (`events/list`, `events/subscribe`, `events/unsubscribe`) + Standard Webhooks HMAC POST | **`mcp-events`** *(this ADR)* |
 | Duet | MCP Tasks (long-running MCP task as a wait) | Separate future `mcp-tasks` adapter *(not scheduled)* |
 
 ---
 
-## Interface & Protocol Contract
+## Transport, Authentication & Principal Isolation
 
-### 1. Event Catalog (`events/list`)
+- **Endpoint**: `oab-client mcp-events` runs a Streamable HTTP JSON-RPC listener (bound to loopback by default, fronted by the operator's TLS/Tailscale/OAuth/Access reverse proxy, or protected by a configured bearer token).
+- **Principal binding**: Every authenticated request resolves a `principal` string. Subscriptions are scoped to `(principal, subscriptionId)` — `events/unsubscribe` and subscription refresh/secret rotation require a matching `principal` (refused with an auth error otherwise).
 
-Initial event type exposed from `inbox.jsonl`:
-- **`message.created`**: Emitted for each accepted `InboxEvent` written by `oab-client daemon` (regardless of northbound platform — Discord, Slack, or Telegram).
-  - Payload schema maps `InboxEvent` (`offset`, `timestamp`, `platform`, `guild_id`, `channel_id`, `thread_ts`, `author_id`, `author_username`, `message_id`, `content`).
+---
 
-Future event types (e.g., `approval.requested`, `reaction.added`) can be appended to the catalog without breaking existing `message.created` subscribers.
+## Official MCP Events Wire Contract
 
-### 2. Subscription Lifecycle (`events/subscribe` / `events/unsubscribe`)
+### 1. Capability Advertisement & `events/list`
+- `initialize` advertises `capabilities.events` (push delivery).
+- `events/list` returns the catalog containing `message.created` with its JSON schema.
+- Payload `data` maps `InboxEvent` (`offset`, `timestamp`, `guild_id`, `channel_id`, `author_id`, `author_username`, `message_id`, `content` — plus optional `platform`/`thread_ts` once `#1664` lands).
 
-- **`events/subscribe`**:
-  - Inputs: `event_types` (non-empty subset of catalog, e.g. `["message.created"]`), `callback_url` (HTTPS URL).
-  - Validation:
-    - `callback_url` must be `https://` (no plaintext `http://`), must not contain embedded `userinfo` credentials, and must pass the operator's callback allowlist (`--allowed-callback-host` / prefix) to prevent SSRF / arbitrary egress redirection.
-    - Reject malformed URLs with redacted error messages (never echo raw URLs or secrets).
-  - Persistence: Persist active subscription metadata (`subscription_id`, `event_types`, `callback_url`, `created_at`) to `<state-dir>/mcp_events_subscriptions.json` (`0600`, atomic write-and-rename). **Never** persist the signing secret in this file.
-  - Returns: `{ "subscription_id": "<uuid-or-opaque-id>" }`.
-- **`events/unsubscribe`**:
-  - Inputs: `subscription_id`.
-  - Removes the subscription from `mcp_events_subscriptions.json` and stops delivery for that subscription.
+### 2. `events/subscribe` & Verification Challenge
+- **Request params**: `{ "name": "message.created", "arguments": { ... }, "delivery": { "url": "https://...", "secret": "whsec_..." }, "cursor": null | "<offset>" }`.
+- **Verification challenge**: Before persisting or activating the subscription, send a signed, single-use, short-lived verification challenge POST to `delivery.url`. If verification fails (non-2xx, timeout, SSRF check failure, or challenge mismatch), return JSON-RPC **`-32015 CallbackEndpointError`** without persisting anything.
+- **Response**: `{ "subscriptionId": "<id>", "refreshBefore": "<iso8601>", "expiresAt": "<iso8601>" }`.
+- **Cursor semantics**: `cursor: null` (or omitted) starts from the **current inbox tip** (future events only). An explicit numeric `cursor` replays `offset > cursor` from `inbox.jsonl` (within retained history).
 
-### 3. Signed Webhook Delivery (Standard Webhooks HMAC)
+### 3. `events/unsubscribe`
+- **Request params**: `{ "subscriptionId": "<id>" }`.
+- Verifies `principal` ownership, removes the subscription from disk, and stops delivery.
 
-For each unread `InboxEvent` at `offset > watermark` matching an active subscription:
-
+### 4. Signed Webhook Delivery (Standard Webhooks)
 - **Headers**:
   - `content-type: application/json`
-  - `webhook-id: oab_<offset>_<subscription_id>` (deterministic per `(subscription_id, offset)` so retries are idempotent for the receiver)
+  - `webhook-id: oab_<offset>_<subscriptionId>`
   - `webhook-timestamp: <unix_seconds>`
-  - `webhook-signature: v1,<base64(HMAC-SHA256(signing_secret, "{webhook-id}.{webhook-timestamp}.{raw_body}"))>`
-- **Body**: JSON envelope containing `type` (`"message.created"`), `id` (`webhook-id`), `timestamp`, and `data` (`InboxEvent`).
-- **Transport**: Uses `crates/oab-client/src/proxy.rs` and `tls.rs` (HTTP `CONNECT` egress proxy + `http/1.1` ALPN, respecting `NO_PROXY`).
+  - `webhook-signature: v1,<base64(HMAC-SHA256(decoded_key, "{webhook-id}.{webhook-timestamp}.{raw_body}"))>`
+    where `decoded_key` is the base64-decoded 24–64 byte key after the `whsec_` prefix.
+- **Body envelope**:
+  ```json
+  {
+    "eventId": "oab_<offset>_<subscriptionId>",
+    "name": "message.created",
+    "timestamp": "<iso8601>",
+    "data": { "...": "InboxEvent fields" },
+    "cursor": "<offset>"
+  }
+  ```
+  (Top-level `type` is reserved for protocol control and is not used.)
 
 ---
 
-## Secret Custody & Security Invariants
+## Per-Subscription Cursors, Locks & Failure Semantics
 
-1. **Out-of-band signing secret**: Provisioned via `--signing-secret-fd N` or `--signing-secret-file PATH` (`0600` regular file, owner-checked, symlink/FIFO refused), held in RAM-only `SecretToken`. Never logged, never written to `client_config.json` or `mcp_events_subscriptions.json`, and never returned over MCP (`events/list` / `events/subscribe`).
-2. **Callback URL governance**: Operators pin allowed callback hosts/prefixes at process startup (`--allowed-callback-host` / `--allowed-callback-prefix`) so an MCP caller cannot redirect inbox events to an unapproved host.
-3. **Consumer mutual exclusion**: `mcp-events` acquires `waiter.lock` (same lock discipline as `wait` and `forward`) so two consumers never advance `watermark` concurrently or split events.
+- **Per-subscription cursor isolation**: Each subscription persists its own `cursor` (last `2xx`-acked `offset`) in `mcp_events_cursors.json` (`0600`). Subscription A (`2xx`) and Subscription B (`503`) advance independently — B's failures neither block A nor lose B's events.
+- **Locks & compaction**:
+  - `waiter.lock` enforces consumer mutual exclusion with `wait` and `forward` (note: `WatermarkLock` serializes `watermark` writes; `InFlightState` in `in_flight.json` is written by the active consumer, not `daemon`).
+  - `mcp-events` advances the global `watermark` (under `WatermarkLock`) only to `min(cursor)` across active subscriptions so `daemon` capacity compaction never deletes events still pending for an active subscription.
+- **Retry vs. terminal failure**:
+  - **Retry** (bounded exponential backoff): transient transport errors, `408`, `429` (honouring `Retry-After`), and `5xx`.
+  - **Terminal failure** (stop retrying for that subscription, do not advance cursor, mark subscription failed/paused): `4xx` other than `408`/`429`, invalid `whsec_` key, or HTTP redirects (`301`/`302`/`307`/`308`).
 
 ---
 
-## Delivery & Watermark Semantics
+## Secret Custody, SSRF & Persistence Hardening
 
-- **Ordered, at-least-once**: Events are delivered in strictly ascending `offset` order (`crates/oab-client/src/forward.rs` pattern).
-- **Watermark advancement**: `watermark` advances to `event.offset` **only** after the callback endpoint returns a `2xx` status code. Transient transport errors or `5xx`/`429` responses retry with bounded exponential backoff without advancing `watermark`.
-- **In-flight tracking**: Reuses `InFlightState` (`in_flight.json`) so supervisor `hook-check` / restart recovery sees whether a delivery was interrupted mid-flight.
+1. **Per-subscription secret custody**: `delivery.secret` (`whsec_...`) is stored in a `0600` secret store (`mcp_events_secrets.json`, separate from `mcp_events_subscriptions.json` or encrypted/external store) so persisted subscriptions remain signable across restarts. Secrets are held in `SecretToken` in RAM, never logged, and never returned over MCP.
+2. **SSRF & URL redaction**:
+   - Note: `forward.rs` uses a direct `reqwest` client (not `proxy.rs`/`tls.rs`). Callback delivery in `mcp-events` explicitly specifies no-redirect, `https://`-only, no `userinfo`/fragments, host canonicalization (case/trailing-dot/IDNA) against `--allowed-callback-host`, and **delivery-time DNS resolution** rejecting private/loopback/link-local/ULA/IPv4-mapped IPv6 addresses (`127.0.0.0/8`, `169.254.0.0/16`, `::1`, `fc00::/7`, etc.) on **both** verification-challenge and delivery paths. (Any intentional internal callback requires an explicit operator opt-in flag.)
+   - Callback URLs are wrapped in a `WebhookUrl`-style redactor (`scheme + host/port` only; never log query strings or full URLs).
+3. **Persistence & corruption**: All writes to `mcp_events_subscriptions.json`, `mcp_events_secrets.json`, and `mcp_events_cursors.json` are serialized under an internal mutex/lock and written atomically (`temp` + `fsync` + `rename`, `0600`). On startup, malformed, truncated, or unknown-version files **fail closed** (quarantine a copy and refuse startup — never silently zero subscriptions).
 
 ---
 
 ## Migration Path
 
-1. **Phase 1 (MCP control surface)**: Add `oab-client mcp-events` subcommand (or `mcp-events` mode) implementing `events/list`, `events/subscribe`, `events/unsubscribe` and `mcp_events_subscriptions.json` (`0600`) with callback URL allowlist validation.
-2. **Phase 2 (Signed delivery loop)**: Add Standard Webhooks HMAC-SHA256 signer (`--signing-secret-fd` / `--signing-secret-file`) and delivery loop sharing `InboxWriter` watermark/ack, `waiter.lock`, `proxy.rs`, and `tls.rs`.
+1. **Phase 1 (Authenticated Streamable HTTP + Control Surface)**: Add `oab-client mcp-events` listener with principal auth, `capabilities.events`, `events/list`, `events/subscribe` (with verification challenge + `-32015`), `events/unsubscribe`, and fail-closed `0600` persistence.
+2. **Phase 2 (Per-subscription Signed Delivery)**: Add `whsec_` base64 HMAC-SHA256 signer, SSRF-hardened delivery loop, per-subscription cursors, `waiter.lock`, and `min(cursor)` `WatermarkLock` advancement.
 3. **Phase 3 (Deferred — Duet MCP Tasks)**: Keep `mcp-tasks` separate; evaluate only if/when Duet publishes official MCP Tasks specifications.
 
 ## Out of Scope
 
-- Replacing `forward` (remains the generic webhook path) or `wait`/`ack`.
+- Replacing `forward` or `wait`/`ack`.
 - Implementing Duet's MCP Tasks wake primitive inside `mcp-events`.
-- Polling or SSE streaming delivery inside `mcp-events` (explicitly unsupported by MCP Events).
+- Polling or SSE streaming delivery inside `mcp-events` (unsupported by ChatGPT's MCP Events integration).
