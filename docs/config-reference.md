@@ -358,9 +358,12 @@ Treat the value as opaque: compare it for equality, but don't parse it. The exac
 |---|---|
 | Discord | `discord:<channel_id>` (a Discord thread is a channel) |
 | Telegram | `telegram:<chat_id>:<thread_id>` in a thread/topic, or `telegram:<chat_id>` when not in a thread |
-| Other chat platforms (Slack, LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
+| Slack | `slack:<channel_id>:<thread_ts>` in a thread, or `slack:<channel_id>` when not in a thread |
+| Other chat platforms (LINE, …) | `<platform>:<thread_id>`, or `<platform>:<channel_id>` when the message is not in a thread |
 | Ambient sessions | `ambient:<platform>:<channel_id>` |
 | ACP clients | `acp:acp_<uuid>` (the ACP channel id: `acp_` plus the session's uuid) |
+
+> **Upgrade note (Slack):** Legacy pre-fix Slack thread keys (`slack:<thread_ts>`) omitted `channel_id`, so a one-time, one-way upgrade cleanup drops legacy `slack:<thread_ts>` persisted entries (affected threads start one fresh session; post-upgrade threads and non-thread `slack:<channel_id>` sessions are preserved).
 
 > **Upgrade note (Telegram):** Pre-upgrade persisted Telegram DM keys (`telegram:<user_id>`) are syntactically indistinguishable from legacy pre-fix Telegram thread keys (`telegram:<message_thread_id>`), so the one-time upgrade cleanup resets pre-upgrade Telegram DM session continuity once alongside legacy thread keys (affected chats start one fresh session; post-upgrade DM sessions are preserved).
 

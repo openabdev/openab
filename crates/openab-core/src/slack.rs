@@ -132,16 +132,17 @@ impl SlackAdapter {
     /// Eagerly record that another bot has posted in a thread. Called from the
     /// event loop when a bot message arrives, so multibot detection doesn't
     /// depend on fetching thread history. Idempotent.
-    async fn note_other_bot_in_thread(&self, thread_ts: &str) {
+    async fn note_other_bot_in_thread(&self, channel_id: &str, thread_ts: &str) {
+        let key = slack_thread_key(channel_id, thread_ts);
         {
             let mut cache = self.multibot_threads.lock().await;
             cache
-                .entry(thread_ts.to_string())
+                .entry(key.clone())
                 .or_insert_with(tokio::time::Instant::now);
             enforce_cache_bounds(&mut cache, self.session_ttl);
         }
         // Persist to disk — multibot is irreversible
-        self.multibot_cache.mark_multibot(thread_ts).await;
+        self.multibot_cache.mark_multibot(&key).await;
     }
 
 
@@ -328,18 +329,19 @@ impl SlackAdapter {
     /// Fail-closed: returns `(false, false)` on API error (consistent with Discord's approach).
     /// Caches positive results only — both states are irreversible.
     async fn bot_participated_in_thread(&self, channel: &str, thread_ts: &str) -> (bool, bool) {
+        let key = slack_thread_key(channel, thread_ts);
         let cached_involved = {
             let cache = self.participated_threads.lock().await;
             cache
-                .get(thread_ts)
+                .get(&key)
                 .is_some_and(|ts| ts.elapsed() < self.session_ttl)
         };
         let cached_multibot = {
             let cache = self.multibot_threads.lock().await;
             cache
-                .get(thread_ts)
+                .get(&key)
                 .is_some_and(|ts| ts.elapsed() < self.session_ttl)
-        } || self.multibot_cache.is_multibot(thread_ts);
+        } || self.multibot_cache.is_multibot(&key);
 
         // Eager multibot detection from message events populates the cache
         // before this runs. When already involved and cached, skip the fetch.
@@ -391,18 +393,27 @@ impl SlackAdapter {
         let other_bot_present = cached_multibot;
 
         if involved {
-            self.cache_participation(thread_ts).await;
+            self.cache_participation(channel, thread_ts).await;
         }
 
         (involved, other_bot_present)
     }
 
     /// Insert a positive participation entry, enforcing cache bounds.
-    async fn cache_participation(&self, thread_ts: &str) {
+    async fn cache_participation(&self, channel: &str, thread_ts: &str) {
         let mut cache = self.participated_threads.lock().await;
-        cache.insert(thread_ts.to_string(), tokio::time::Instant::now());
+        cache.insert(
+            slack_thread_key(channel, thread_ts),
+            tokio::time::Instant::now(),
+        );
         enforce_cache_bounds(&mut cache, self.session_ttl);
     }
+}
+
+/// Qualify a Slack `thread_ts` with its parent `channel_id` (`<channel_id>:<thread_ts>`).
+/// Slack timestamps are guaranteed unique only within a channel, not across channels.
+fn slack_thread_key(channel_id: &str, thread_ts: &str) -> String {
+    format!("{channel_id}:{thread_ts}")
 }
 
 /// Shared eviction policy for positive-only caches.
@@ -1028,19 +1039,19 @@ pub async fn run_slack_adapter(
                                                 // Matches Discord #481 ordering.
                                                 if is_bot && !is_own_bot_msg {
                                                     if let Some(thread_ts) = event["thread_ts"].as_str() {
-                                                        adapter.note_other_bot_in_thread(thread_ts).await;
+                                                        adapter.note_other_bot_in_thread(channel_id, thread_ts).await;
                                                     }
                                                 }
 
                                                 // --- Bot turn tracking ---
                                                 // Runs before self-check so ALL bot messages (including own)
                                                 // count toward the per-thread limit. Matches Discord #483.
-                                                // Keyed on thread_ts when in a thread, else channel:ts.
+                                                // Keyed on `<channel_id>:<thread_ts>` when in a thread, else `<channel_id>:<ts>`.
                                                 // Non-thread messages get a unique key per message, so the
                                                 // counter never accumulates — intentional, because bot-to-bot
                                                 // loops only happen inside threads.
                                                 let turn_key = if let Some(thread_ts) = event["thread_ts"].as_str() {
-                                                    thread_ts.to_string()
+                                                    slack_thread_key(channel_id, thread_ts)
                                                 } else {
                                                     format!("{}:{}", channel_id, event["ts"].as_str().unwrap_or(""))
                                                 };
@@ -1769,17 +1780,19 @@ async fn handle_message(
     };
 
     let adapter_dyn: Arc<dyn ChatAdapter> = adapter.clone();
-    let other_bot_present = {
-        let cache = adapter.multibot_threads.lock().await;
-        thread_channel.thread_id.as_deref().is_some_and(|ts| {
-            cache
-                .get(ts)
-                .is_some_and(|inst| inst.elapsed() < adapter.session_ttl)
-        })
-    } || thread_channel
+    let other_bot_key = thread_channel
         .thread_id
         .as_deref()
-        .is_some_and(|ts| adapter.multibot_cache.is_multibot(ts));
+        .map(|ts| slack_thread_key(&thread_channel.channel_id, ts));
+    let other_bot_present = if let Some(ref key) = other_bot_key {
+        let cache = adapter.multibot_threads.lock().await;
+        cache
+            .get(key)
+            .is_some_and(|inst| inst.elapsed() < adapter.session_ttl)
+            || adapter.multibot_cache.is_multibot(key)
+    } else {
+        false
+    };
 
     // Best-effort echo before the agent reply so the user can verify STT.
     crate::stt::post_echo(
@@ -1791,11 +1804,8 @@ async fn handle_message(
     )
     .await;
 
-    let thread_id = thread_channel
-        .thread_id
-        .as_deref()
-        .unwrap_or(&thread_channel.channel_id);
-    let thread_key = dispatcher.key("slack", thread_id, &sender.sender_id);
+    let conv_id = thread_channel.conversation_id();
+    let thread_key = dispatcher.key("slack", &conv_id, &sender.sender_id);
     let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
     let buf_msg = crate::dispatch::BufferedMessage {
         sender_json,
@@ -2600,6 +2610,37 @@ mod tests {
         let ttl = std::time::Duration::from_secs(300);
         let adapter = SlackAdapter::new("xoxb-test".into(), ttl, AllowBots::Mentions, true, crate::multibot_cache::MultibotCache::load("/dev/null".into()), true);
         assert!(adapter.renders_native_tables("slack"));
+    }
+
+    #[tokio::test]
+    async fn thread_caches_isolate_identical_thread_ts_across_channels() {
+        let adapter = SlackAdapter::new(
+            "xoxb-test".into(),
+            std::time::Duration::from_secs(60),
+            AllowBots::Mentions,
+            false,
+            crate::multibot_cache::MultibotCache::load("/dev/null".into()),
+            true,
+        );
+        let ts = "1700000000.123456";
+        assert_eq!(slack_thread_key("C1", ts), "C1:1700000000.123456");
+        assert_ne!(slack_thread_key("C1", ts), slack_thread_key("C2", ts));
+
+        adapter.note_other_bot_in_thread("C1", ts).await;
+        adapter.cache_participation("C1", ts).await;
+
+        {
+            let mb = adapter.multibot_threads.lock().await;
+            assert!(mb.contains_key("C1:1700000000.123456"));
+            assert!(!mb.contains_key("C2:1700000000.123456"));
+            assert!(!mb.contains_key(ts));
+        }
+        {
+            let part = adapter.participated_threads.lock().await;
+            assert!(part.contains_key("C1:1700000000.123456"));
+            assert!(!part.contains_key("C2:1700000000.123456"));
+            assert!(!part.contains_key(ts));
+        }
     }
 }
 
