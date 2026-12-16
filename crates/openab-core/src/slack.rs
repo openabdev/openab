@@ -2611,6 +2611,37 @@ mod tests {
         let adapter = SlackAdapter::new("xoxb-test".into(), ttl, AllowBots::Mentions, true, crate::multibot_cache::MultibotCache::load("/dev/null".into()), true);
         assert!(adapter.renders_native_tables("slack"));
     }
+
+    #[tokio::test]
+    async fn thread_caches_isolate_identical_thread_ts_across_channels() {
+        let adapter = SlackAdapter::new(
+            "xoxb-test".into(),
+            std::time::Duration::from_secs(60),
+            AllowBots::Mentions,
+            false,
+            crate::multibot_cache::MultibotCache::load("/dev/null".into()),
+            true,
+        );
+        let ts = "1700000000.123456";
+        assert_eq!(slack_thread_key("C1", ts), "C1:1700000000.123456");
+        assert_ne!(slack_thread_key("C1", ts), slack_thread_key("C2", ts));
+
+        adapter.note_other_bot_in_thread("C1", ts).await;
+        adapter.cache_participation("C1", ts).await;
+
+        {
+            let mb = adapter.multibot_threads.lock().await;
+            assert!(mb.contains_key("C1:1700000000.123456"));
+            assert!(!mb.contains_key("C2:1700000000.123456"));
+            assert!(!mb.contains_key(ts));
+        }
+        {
+            let part = adapter.participated_threads.lock().await;
+            assert!(part.contains_key("C1:1700000000.123456"));
+            assert!(!part.contains_key("C2:1700000000.123456"));
+            assert!(!part.contains_key(ts));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2731,36 +2762,5 @@ mod socket_keepalive_tests {
         tx.send(true).expect("receiver still open");
         let result = wait_backoff_or_shutdown(3600, &mut rx).await;
         assert_eq!(result, None);
-    }
-
-    #[tokio::test]
-    async fn thread_caches_isolate_identical_thread_ts_across_channels() {
-        let adapter = SlackAdapter::new(
-            "xoxb-test".into(),
-            std::time::Duration::from_secs(60),
-            AllowBots::Mentions,
-            false,
-            crate::multibot_cache::MultibotCache::load("/dev/null".into()),
-            true,
-        );
-        let ts = "1700000000.123456";
-        assert_eq!(slack_thread_key("C1", ts), "C1:1700000000.123456");
-        assert_ne!(slack_thread_key("C1", ts), slack_thread_key("C2", ts));
-
-        adapter.note_other_bot_in_thread("C1", ts).await;
-        adapter.cache_participation("C1", ts).await;
-
-        {
-            let mb = adapter.multibot_threads.lock().await;
-            assert!(mb.contains_key("C1:1700000000.123456"));
-            assert!(!mb.contains_key("C2:1700000000.123456"));
-            assert!(!mb.contains_key(ts));
-        }
-        {
-            let part = adapter.participated_threads.lock().await;
-            assert!(part.contains_key("C1:1700000000.123456"));
-            assert!(!part.contains_key("C2:1700000000.123456"));
-            assert!(!part.contains_key(ts));
-        }
     }
 }
