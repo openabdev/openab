@@ -470,6 +470,7 @@ pub struct DaemonConfig {
     /// to the `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
     /// environment variables (see `crate::proxy`).
     pub proxy_url: Option<String>,
+    pub omit_proxied_gateway_alpn: bool,
 }
 
 enum SessionExit {
@@ -552,6 +553,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
 async fn connect_gateway(
     url: &str,
     proxy_url: Option<&str>,
+    omit_alpn: bool,
 ) -> Result<(
     WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::handshake::client::Response,
@@ -565,6 +567,9 @@ async fn connect_gateway(
     };
 
     let (host, port) = crate::proxy::gateway_host_port(url)?;
+    if omit_alpn {
+        info!("--omit-proxied-gateway-alpn enabled for proxied Gateway");
+    }
     info!(
         proxy = %proxy.endpoint(),
         target = %crate::proxy::format_host_port(&host, port),
@@ -575,8 +580,9 @@ async fn connect_gateway(
     // timeout error in the reconnect path, not pin the daemon forever.
     let establish = async {
         let tunnel = crate::proxy::connect_tunnel(&proxy, &host, port).await?;
-        let connector =
-            tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(crate::tls::gateway_config()));
+        let connector = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
+            crate::tls::gateway_config(omit_alpn),
+        ));
         client_async_tls_with_config(url, tunnel, None, Some(connector))
             .await
             .with_context(|| {
@@ -603,7 +609,8 @@ async fn run_single_session(
     checkpoint: &mut SessionCheckpoint,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
-    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
+    let (ws_stream, _) =
+        connect_gateway(url, cfg.proxy_url.as_deref(), cfg.omit_proxied_gateway_alpn).await?;
     let (mut write, mut read) = ws_stream.split();
 
     // Wait for op 10 HELLO
