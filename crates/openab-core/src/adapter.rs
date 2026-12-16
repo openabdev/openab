@@ -282,17 +282,17 @@ impl std::hash::Hash for ChannelRef {
 /// Return the platform-local conversation identifier (the suffix after `<platform>:`)
 /// used for session pool keys and dispatcher routing keys.
 ///
-/// For Telegram threads (`thread_id = Some(tid)`), Telegram's `message_thread_id` is
-/// only unique within a single chat, so `channel_id` (`chat_id`) is included as
-/// `<chat_id>:<message_thread_id>`. Non-thread Telegram messages and all other
-/// platforms keep `<thread_id>` when present, otherwise `<channel_id>`.
+/// For Telegram (`message_thread_id`) and Slack (`thread_ts`), thread IDs are
+/// only unique within a single chat/channel, so `channel_id` is included as
+/// `<channel_id>:<thread_id>`. Non-thread messages and all other platforms keep
+/// `<thread_id>` when present, otherwise `<channel_id>`.
 pub fn conversation_id<'a>(
     platform: &str,
     channel_id: &'a str,
     thread_id: Option<&'a str>,
 ) -> std::borrow::Cow<'a, str> {
     match (platform, thread_id) {
-        ("telegram", Some(tid)) => std::borrow::Cow::Owned(format!("{channel_id}:{tid}")),
+        ("telegram" | "slack", Some(tid)) => std::borrow::Cow::Owned(format!("{channel_id}:{tid}")),
         (_, Some(tid)) => std::borrow::Cow::Borrowed(tid),
         (_, None) => std::borrow::Cow::Borrowed(channel_id),
     }
@@ -2984,11 +2984,18 @@ mod cosmetic_edit_tests {
         assert_eq!(non_thread_group.pool_key(), "telegram:-1001111111111");
         assert_eq!(dm.pool_key(), "telegram:5123456789");
 
-        // Other platforms keep <platform>:<thread_id> or <platform>:<channel_id>.
+        // Slack threads include channel_id because thread_ts is channel-scoped.
         assert_eq!(
             session_pool_key("slack", "C123", Some("1700000000.123456")),
-            "slack:1700000000.123456"
+            "slack:C123:1700000000.123456"
         );
+        assert_ne!(
+            session_pool_key("slack", "C123", Some("1700000000.123456")),
+            session_pool_key("slack", "C456", Some("1700000000.123456")),
+        );
+        assert_eq!(session_pool_key("slack", "C123", None), "slack:C123");
+
+        // Other platforms keep <platform>:<thread_id> or <platform>:<channel_id>.
         assert_eq!(
             session_pool_key("feishu", "oc_1", Some("om_root")),
             "feishu:om_root"

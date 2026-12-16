@@ -348,6 +348,13 @@ impl SessionPool {
             &mut suspended,
             &mut session_workdirs,
         );
+        cleanup_legacy_slack_mappings(
+            &openab_dir,
+            &mapping_path,
+            &meta_path,
+            &mut suspended,
+            &mut session_workdirs,
+        );
         Self {
             state: RwLock::new(PoolState {
                 active: HashMap::new(),
@@ -1127,6 +1134,7 @@ impl SessionPool {
 /// entries so post-upgrade Telegram DM keys (`telegram:<user_id>`) are never dropped
 /// on subsequent restarts.
 const TELEGRAM_THREAD_CLEANUP_MARKER: &str = ".telegram_thread_key_v2_cleaned";
+const SLACK_THREAD_CLEANUP_MARKER: &str = ".slack_thread_key_v2_cleaned";
 
 /// Returns true when `key` is a legacy single-segment positive Telegram id
 /// (`telegram:<positive_integer>`), which matches pre-fix Telegram thread keys
@@ -1145,6 +1153,29 @@ fn is_legacy_telegram_thread_candidate(key: &str) -> bool {
     rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u64>().is_ok_and(|n| n > 0)
 }
 
+/// Returns true when `key` is a legacy single-segment Slack thread timestamp
+/// (`slack:<digits>.<digits>`), which matches pre-fix Slack thread keys
+/// (`slack:<thread_ts>`) that omitted `channel_id`.
+///
+/// Non-thread Slack channels (`slack:C...` / `slack:G...` / `slack:D...`),
+/// new two-part thread keys (`slack:<channel_id>:<thread_ts>`), and all
+/// non-Slack keys return false and are preserved.
+fn is_legacy_slack_thread_candidate(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("slack:") else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(':') {
+        return false;
+    }
+    let Some((secs, micros)) = rest.split_once('.') else {
+        return false;
+    };
+    !secs.is_empty()
+        && !micros.is_empty()
+        && secs.bytes().all(|b| b.is_ascii_digit())
+        && micros.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) -> bool {
     let data = match serde_json::to_string_pretty(map) {
         Ok(d) => d,
@@ -1161,27 +1192,25 @@ fn write_json_map(path: &Path, map: &HashMap<String, String>, label: &str) -> bo
     true
 }
 
-/// One-time upgrade cleanup of legacy `telegram:<message_thread_id>` mappings.
-///
-/// Because `thread_map.json` and `session_meta.json` map `pool_key -> session_id/workdir`
-/// without storing `chat_id` or `chat_type`, the chat ID of an old-format thread entry
-/// cannot be recovered without guessing. Dropping those entries once at upgrade fails safe
-/// (affected threads start one fresh session instead of risking cross-group/cross-chat leaks).
-fn cleanup_legacy_telegram_mappings(
+/// Shared one-time upgrade cleanup helper for legacy unscoped thread mappings.
+fn cleanup_legacy_mappings(
     openab_dir: &Path,
     mapping_path: &Path,
     meta_path: &Path,
     suspended: &mut HashMap<String, String>,
     session_workdirs: &mut HashMap<String, String>,
+    marker_name: &str,
+    platform_label: &str,
+    predicate: fn(&str) -> bool,
 ) {
-    let marker_path = openab_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER);
+    let marker_path = openab_dir.join(marker_name);
     if marker_path.is_file() {
         return;
     }
 
     let mut dropped_mapping: Vec<String> = suspended
         .keys()
-        .filter(|k| is_legacy_telegram_thread_candidate(k))
+        .filter(|k| predicate(k))
         .cloned()
         .collect();
     for key in &dropped_mapping {
@@ -1190,7 +1219,7 @@ fn cleanup_legacy_telegram_mappings(
 
     let mut dropped_meta: Vec<String> = session_workdirs
         .keys()
-        .filter(|k| is_legacy_telegram_thread_candidate(k))
+        .filter(|k| predicate(k))
         .cloned()
         .collect();
     for key in &dropped_meta {
@@ -1212,7 +1241,8 @@ fn cleanup_legacy_telegram_mappings(
         tracing::error!(
             mapping_ok = map_ok,
             meta_ok = meta_ok,
-            "failed to persist cleaned mappings during legacy telegram upgrade cleanup; skipping marker so cleanup retries on next startup"
+            platform = platform_label,
+            "failed to persist cleaned mappings during legacy upgrade cleanup; skipping marker so cleanup retries on next startup"
         );
         return;
     }
@@ -1227,19 +1257,61 @@ fn cleanup_legacy_telegram_mappings(
             .collect();
         info!(
             count = redacted.len(),
+            platform = platform_label,
             dropped_keys = ?redacted,
-            "dropped legacy telegram thread mappings during one-time upgrade cleanup"
+            "dropped legacy {platform_label} thread mappings during one-time upgrade cleanup"
         );
     }
 
-    let marker_tmp = openab_dir.join(format!("{TELEGRAM_THREAD_CLEANUP_MARKER}.tmp"));
+    let marker_tmp = openab_dir.join(format!("{marker_name}.tmp"));
     if let Err(e) = std::fs::write(&marker_tmp, b"1\n").and_then(|_| std::fs::rename(&marker_tmp, &marker_path)) {
         tracing::error!(
             path = %marker_path.display(),
             error = %e,
-            "legacy telegram cleanup marker write failed — cleanup is not durable and will retry on next startup"
+            platform = platform_label,
+            "legacy cleanup marker write failed — cleanup is not durable and will retry on next startup"
         );
     }
+}
+
+/// One-time upgrade cleanup of legacy `telegram:<message_thread_id>` mappings.
+fn cleanup_legacy_telegram_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+) {
+    cleanup_legacy_mappings(
+        openab_dir,
+        mapping_path,
+        meta_path,
+        suspended,
+        session_workdirs,
+        TELEGRAM_THREAD_CLEANUP_MARKER,
+        "telegram",
+        is_legacy_telegram_thread_candidate,
+    );
+}
+
+/// One-time upgrade cleanup of legacy `slack:<thread_ts>` mappings.
+fn cleanup_legacy_slack_mappings(
+    openab_dir: &Path,
+    mapping_path: &Path,
+    meta_path: &Path,
+    suspended: &mut HashMap<String, String>,
+    session_workdirs: &mut HashMap<String, String>,
+) {
+    cleanup_legacy_mappings(
+        openab_dir,
+        mapping_path,
+        meta_path,
+        suspended,
+        session_workdirs,
+        SLACK_THREAD_CLEANUP_MARKER,
+        "slack",
+        is_legacy_slack_thread_candidate,
+    );
 }
 
 #[cfg(test)]
@@ -2001,7 +2073,7 @@ mod telegram_upgrade_cleanup_tests {
             // Other platforms -> MUST be preserved
             ("discord:999888777".to_string(), "sess_discord".to_string()),
             (
-                "slack:1700000000.123456".to_string(),
+                "slack:C123:1700000000.123456".to_string(),
                 "sess_slack".to_string(),
             ),
             ("feishu:om_root123".to_string(), "sess_feishu".to_string()),
@@ -2086,7 +2158,7 @@ mod telegram_upgrade_cleanup_tests {
                 Some("sess_discord")
             );
             assert_eq!(
-                state.persisted.get("slack:1700000000.123456").map(String::as_str),
+                state.persisted.get("slack:C123:1700000000.123456").map(String::as_str),
                 Some("sess_slack")
             );
             assert_eq!(
@@ -2255,5 +2327,52 @@ mod telegram_upgrade_cleanup_tests {
             "expected error log when marker write fails, got: {logs}"
         );
         assert!(!state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
+    }
+
+    #[test]
+    fn legacy_slack_candidate_matches_only_bare_ts_keys() {
+        use super::is_legacy_slack_thread_candidate;
+        assert!(is_legacy_slack_thread_candidate("slack:1700000000.123456"));
+        assert!(!is_legacy_slack_thread_candidate("slack:C123:1700000000.123456"));
+        assert!(!is_legacy_slack_thread_candidate("slack:C123"));
+        assert!(!is_legacy_slack_thread_candidate("slack:"));
+        assert!(!is_legacy_slack_thread_candidate("slack:1700000000"));
+        assert!(!is_legacy_slack_thread_candidate("telegram:42"));
+    }
+
+    #[tokio::test]
+    async fn cleanup_legacy_slack_mappings_drops_bare_ts_and_preserves_scoped_keys() {
+        use super::SLACK_THREAD_CLEANUP_MARKER;
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let seeded_mappings = HashMap::from([
+            ("slack:1700000000.123456".to_string(), "sess_old_slack".to_string()),
+            ("slack:C123:1700000000.123456".to_string(), "sess_new_slack".to_string()),
+            ("slack:C999".to_string(), "sess_slack_channel".to_string()),
+        ]);
+        std::fs::write(
+            state_dir.join("thread_map.json"),
+            serde_json::to_string_pretty(&seeded_mappings).unwrap(),
+        )
+        .unwrap();
+
+        let pool = SessionPool::new_in(
+            AgentConfig::default(),
+            4,
+            60,
+            HashMap::new(),
+            state_dir.clone(),
+        );
+        let state = pool.state.read().await;
+        assert!(!state.persisted.contains_key("slack:1700000000.123456"));
+        assert_eq!(
+            state.persisted.get("slack:C123:1700000000.123456").map(String::as_str),
+            Some("sess_new_slack")
+        );
+        assert_eq!(
+            state.persisted.get("slack:C999").map(String::as_str),
+            Some("sess_slack_channel")
+        );
+        assert!(state_dir.join(SLACK_THREAD_CLEANUP_MARKER).is_file());
     }
 }
