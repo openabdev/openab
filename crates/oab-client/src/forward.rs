@@ -333,7 +333,11 @@ pub async fn post_once(
 /// Discord message IDs are globally unique, so they key the event across
 /// re-sends and across inbox rebuilds.
 pub fn idempotency_key(event: &InboxEvent) -> String {
-    format!("discord:{}", event.message_id)
+    if event.kind.as_deref() == Some("reaction") {
+        format!("discord:reaction:{}:{}", event.offset, event.message_id)
+    } else {
+        format!("discord:{}", event.message_id)
+    }
 }
 
 fn transport_error_kind(e: reqwest::Error) -> String {
@@ -714,6 +718,7 @@ mod tests {
         let ev = InboxEvent {
             offset: 1,
             timestamp: "t".into(),
+            kind: None,
             guild_id: None,
             channel_id: "c".into(),
             author_id: "a".into(),
@@ -721,6 +726,8 @@ mod tests {
             message_id: "1234".into(),
             content: "x".into(),
             reconciled: false,
+            emoji_name: None,
+            emoji_id: None,
         };
         assert_eq!(idempotency_key(&ev), "discord:1234");
     }

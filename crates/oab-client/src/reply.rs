@@ -712,6 +712,7 @@ mod tests {
         let ev = InboxEvent {
             offset: 7,
             timestamp: "2026-12-15T00:00:00Z".to_string(),
+            kind: None,
             guild_id: Some("g1".to_string()),
             channel_id: "c1".to_string(),
             author_id: author.to_string(),
@@ -719,6 +720,8 @@ mod tests {
             message_id: "m7".to_string(),
             content: "ping".to_string(),
             reconciled: false,
+            emoji_name: None,
+            emoji_id: None,
         };
         std::fs::write(
             inbox_path(&dir),
@@ -818,6 +821,7 @@ mod tests {
         let ev = InboxEvent {
             offset: 7,
             timestamp: "2026-12-15T00:00:00Z".to_string(),
+            kind: None,
             guild_id: Some("g1".to_string()),
             channel_id: "c1".to_string(),
             author_id: "845835116920307722".to_string(),
@@ -825,6 +829,8 @@ mod tests {
             message_id: "m7".to_string(),
             content: "ping".to_string(),
             reconciled: false,
+            emoji_name: None,
+            emoji_id: None,
         };
         std::fs::write(
             inbox_path(&dir),

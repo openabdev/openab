@@ -1,4 +1,4 @@
-use crate::filter::{DiscordMessage, MentionFilter};
+use crate::filter::{DiscordMessage, DiscordReactionAdd, MentionFilter};
 use crate::inbox::{ensure_state_dir, is_newer_snowflake, AppendOutcome, InboxWriter};
 use crate::lock::DaemonLock;
 use crate::reply::{decode_http_response, discord_request};
@@ -39,8 +39,8 @@ const RECONCILE_PAGE_LIMIT: usize = 100;
 const MAX_RECONCILE_PAGES: usize = 10;
 const MAX_RECONCILE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
-pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+/// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | DIRECT_MESSAGES (1<<12) | DIRECT_MESSAGE_REACTIONS (1<<13) | MESSAGE_CONTENT (1<<15)
+pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeartbeatAction {
@@ -1439,6 +1439,38 @@ async fn handle_dispatch(
                     }
                     Err(err) => {
                         debug!(error = %err, "skipping unparseable MESSAGE_CREATE");
+                    }
+                }
+            }
+        }
+        "MESSAGE_REACTION_ADD" => {
+            if let Some(d) = data {
+                match serde_json::from_value::<DiscordReactionAdd>(d) {
+                    Ok(reaction) => {
+                        if cfg.filter.matches_reaction(&reaction) {
+                            match inbox.append_reaction_bounded(&reaction)? {
+                                AppendOutcome::Appended(ev) => {
+                                    info!(
+                                        offset = ev.offset,
+                                        message_id = %ev.message_id,
+                                        reactor = %ev.author_id,
+                                        emoji = %ev.content,
+                                        "appended reaction to inbox"
+                                    );
+                                    if let Err(err) = send_notify(&cfg.state_dir).await {
+                                        warn!(error = %err, "failed to send UDS notify");
+                                    }
+                                }
+                                AppendOutcome::DroppedCap => {
+                                    // Backpressure already logged by InboxWriter.
+                                }
+                            }
+                        } else {
+                            debug!(user_id = %reaction.user_id, message_id = %reaction.message_id, "discarded reaction outside trust/scope gate");
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "skipping unparseable MESSAGE_REACTION_ADD");
                     }
                 }
             }
