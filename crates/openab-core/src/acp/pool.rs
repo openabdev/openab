@@ -1294,7 +1294,9 @@ fn cleanup_legacy_telegram_mappings(
     );
 }
 
-/// One-time upgrade cleanup of legacy `slack:<thread_ts>` mappings.
+/// One-time, one-way upgrade cleanup of legacy `slack:<thread_ts>` mappings.
+/// Note: if a host downgrades to an older binary that writes `slack:<thread_ts>`
+/// keys and later re-upgrades, remove `.slack_thread_key_v2_cleaned` so cleanup re-runs.
 fn cleanup_legacy_slack_mappings(
     openab_dir: &Path,
     mapping_path: &Path,
