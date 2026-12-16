@@ -217,7 +217,7 @@ unchanged.
 
 ## State dir
 
-`inbox.jsonl` (append-only events), `watermark`, `notify.sock`,
+`inbox.jsonl` (append-only events), `watermark`, `gateway_session.json` (`0600` persisted Gateway resume state), `notify.sock`,
 `daemon.lock`, `trusted_senders.json`, `reply_audit.jsonl`,
 `client_config.json`. State is local files only; the daemon is the
 single writer of the inbox.
@@ -235,7 +235,7 @@ When a sandboxed VM running `oab-client` is replaced or rebuilt, treat the VM as
 | `oab-client` binary | No | Pick the target release from [Version ↔ feature matrix](#version--feature-matrix) (`oab-client-v<version>` tag), download `oab-client-<version>-<platform>.tar.gz`, and verify its SHA-256 against `SHA256SUMS`. |
 | Launch command, allowlists & proxy config | No (unless stored externally) | Capture and reuse the exact original `oab-client daemon` command and environment: `--bot-id`, `--guild-id`, `--channel-id`, `--allowed-author`, `--trusted-sender` / `trusted_senders.json`, `--token-vendor-url`, `--state-dir` / `OAB_CLIENT_STATE_DIR`, any `--allow-all-scopes` / `--allow-all-authors` / `--trusted-bot` / `--role-id` / `--allow-dm` flags in use, consumer settings (e.g. `--webhook-url-file` for `forward`), and egress proxy settings (see [Egress proxy](#egress-proxy)). When the `reply` path is needed, supply the new client key via `--token-vendor-key-file` (or use `--token-file`) — an inherited `--token-vendor-key-fd` or `--token-fd` is recorded as unavailable in `client_config.json` and silently breaks `reply`/`typing` after recovery. |
 | State dir (`inbox.jsonl`, `watermark`, `reply_audit.jsonl`, `trusted_senders.json`) | No (local files only) | Optional: back up `inbox.jsonl`, `watermark`, `reply_audit.jsonl`, and `trusted_senders.json` *after* stopping the old daemon, and restore them into the new state dir before starting the new `daemon`. **Do not restore** `client_config.json` (rewritten by the new daemon at startup), `daemon.lock`, `notify.sock`, `in_flight.json`, `waiter.lock`, or `watermark.lock`. Events not in `inbox.jsonl` cannot be targeted by `oab-client reply`. |
-| Gateway `session_id` / `seq` / `resume_gateway_url` | No (not persisted as resumable recovery state) | `session_id` appears in the `READY` INFO log and in-process reconnects use `RESUME`, but session state is not persisted to disk for recovery — a replacement VM/process always opens a fresh Gateway `IDENTIFY` session. |
+| Gateway `session_id` / `seq` / `resume_gateway_url` | Persisted locally (`gateway_session.json`) | On the same host, `daemon` checkpoints `session_id`, `seq`, `resume_gateway_url`, and recent message IDs in `gateway_session.json` (`0600`) and attempts `RESUME` on restart (falling back to `IDENTIFY` on `op 9` / `4007` / `4009`). **Do not copy** `gateway_session.json` across distinct VMs unless intentionally migrating the session. |
 
 ### Capture before retiring the old VM
 

@@ -1536,10 +1536,11 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
     let _ = daemon1.0.kill();
     let _ = daemon1.0.wait();
 
-    // Bind notify.sock before Run 2 starts to verify Duplicate replay still emits a UDS wake (B6 E1).
+    // Bind notify.sock as UnixListener (matching production uds.rs) before Run 2 starts
+    // to verify Duplicate replay still emits a UDS wake (B6 E1).
     let notify_sock = state_dir.path().join("notify.sock");
     let _ = fs::remove_file(&notify_sock);
-    let uds = std::os::unix::net::UnixDatagram::bind(&notify_sock).unwrap();
+    let uds = std::os::unix::net::UnixListener::bind(&notify_sock).unwrap();
     uds.set_nonblocking(true).unwrap();
 
     let _daemon2 = ChildGuard(
@@ -1576,9 +1577,8 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
 
     // Wait for UDS wake from duplicate replay.
     let mut got_wake = false;
-    let mut buf = [0u8; 64];
     for _ in 0..50 {
-        if uds.recv(&mut buf).is_ok() {
+        if uds.accept().is_ok() {
             got_wake = true;
             break;
         }
@@ -1618,6 +1618,9 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
     )
     .unwrap();
 
+    let (identified_after_4009_tx, identified_after_4009_rx) =
+        tokio::sync::oneshot::channel::<()>();
+    let (ready_gate_tx, ready_gate_rx) = tokio::sync::oneshot::channel::<()>();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
     let server = tokio::spawn(async move {
@@ -1639,7 +1642,8 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
         .await
         .unwrap();
 
-        // Attempt 2: after 4009, daemon must fall back to op 2 IDENTIFY; server sends READY then op 9 (false).
+        // Attempt 2: after 4009, daemon must fall back to op 2 IDENTIFY; hold READY until
+        // the test independently asserts gateway_session.json was cleared by 4009.
         let (tcp2, _) = listener.accept().await.unwrap();
         let mut ws2 = accept_async(tcp2).await.unwrap();
         ws2.send(Message::Text(
@@ -1649,6 +1653,8 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
         .unwrap();
         let f2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(f2["op"], 2, "expected op 2 IDENTIFY after 4009, got {f2}");
+        let _ = identified_after_4009_tx.send(());
+        let _ = ready_gate_rx.await;
         ws2.send(Message::Text(
             json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "fresh-sess"}}).to_string(),
         ))
@@ -1693,9 +1699,9 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
                 token_file.to_str().unwrap(),
                 "--min-backoff-ms",
                 "50",
-                "--invalid-session-jitter-min-ms",
+                "--jitter-min-ms",
                 "50",
-                "--invalid-session-jitter-max-ms",
+                "--jitter-max-ms",
                 "50",
             ])
             .stderr(Stdio::piped())
@@ -1703,9 +1709,19 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
             .unwrap(),
     );
 
+    tokio::time::timeout(Duration::from_secs(10), identified_after_4009_rx)
+        .await
+        .expect("timed out waiting for op 2 IDENTIFY after 4009")
+        .unwrap();
+    assert!(
+        !session_path.exists(),
+        "gateway_session.json should be cleared immediately on close 4009"
+    );
+    let _ = ready_gate_tx.send(());
+
     tokio::time::timeout(Duration::from_secs(10), done_rx)
         .await
-        .expect("timed out waiting for 4009 + op 9 false fallback to IDENTIFY")
+        .expect("timed out waiting for op 9 false fallback to IDENTIFY")
         .unwrap();
     assert!(
         !session_path.exists(),

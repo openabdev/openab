@@ -494,11 +494,20 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
         state.restore_persisted_session(saved);
     }
 
+    let mut checkpoint = SessionCheckpoint {
+        last_persisted_seq: if state.should_resume() { state.seq } else { None },
+        last_persisted_at: if state.should_resume() {
+            Some(tokio::time::Instant::now())
+        } else {
+            None
+        },
+    };
+
     loop {
         let url = state.connect_url().to_string();
         info!(url = %url, resuming = state.should_resume(), "connecting to Discord Gateway");
 
-        match run_single_session(&url, &cfg, &mut state, &mut inbox).await {
+        match run_single_session(&url, &cfg, &mut state, &mut inbox, &mut checkpoint).await {
             Ok(SessionExit::ReconnectImmediately) => {
                 state.awaiting_heartbeat_ack = false;
             }
@@ -517,6 +526,7 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
             }
             Err(err) => {
                 state.awaiting_heartbeat_ack = false;
+                checkpoint.flush_if_dirty(&cfg.state_dir, &state, &inbox).await;
                 let wait_ms = state.next_backoff_ms();
                 warn!(error = %err, wait_ms, "gateway error; backing off before reconnect");
                 sleep(Duration::from_millis(wait_ms)).await;
@@ -580,6 +590,7 @@ async fn run_single_session(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
+    checkpoint: &mut SessionCheckpoint,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
     let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
@@ -620,6 +631,7 @@ async fn run_single_session(
                     warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
                     state.on_invalid_session(false);
                     state.resume_gateway_url = None;
+                    checkpoint.reset();
                     clear_gateway_session(&cfg.state_dir);
                 }
                 return Ok(SessionExit::Backoff);
@@ -635,14 +647,6 @@ async fn run_single_session(
     let auth_frame = state.build_auth_payload(&cfg.token);
     write.send(Message::Text(auth_frame.to_string())).await?;
 
-    let mut checkpoint = SessionCheckpoint {
-        last_persisted_seq: if state.should_resume() { state.seq } else { None },
-        last_persisted_at: if state.should_resume() {
-            Some(tokio::time::Instant::now())
-        } else {
-            None
-        },
-    };
     let mut hb_timer = interval(Duration::from_millis(hello_interval_ms));
     hb_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the immediate first tick so the first heartbeat waits for heartbeat_interval_ms.

@@ -157,11 +157,19 @@ impl InboxWriter {
         Ok(writer)
     }
 
-    /// Seed deduplication state with recently recorded Discord message IDs
-    /// (e.g., from persisted gateway session state covering compacted events).
-    pub fn seed_seen_message_ids(&mut self, ids: &[String]) {
-        for id in ids {
-            self.record_seen_id(id.clone());
+    /// Seed deduplication state with older persisted Discord message IDs
+    /// (e.g., from `gateway_session.json` covering compacted events) without
+    /// evicting newer IDs already loaded from `inbox.jsonl` (#1667 R2).
+    pub fn seed_seen_message_ids(&mut self, older_ids: &[String]) {
+        for id in older_ids.iter().rev() {
+            if self.recent_ids.len() >= MAX_RECENT_MESSAGE_IDS {
+                break;
+            }
+            if id.is_empty() || self.recent_id_set.contains(id) {
+                continue;
+            }
+            self.recent_id_set.insert(id.clone());
+            self.recent_ids.push_front(id.clone());
         }
     }
 
@@ -900,5 +908,35 @@ mod tests {
         assert!(ev.content.len() <= 24);
         assert!(ev.content.ends_with("...[truncated]"));
         assert!(std::str::from_utf8(ev.content.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn seed_older_persisted_ids_never_evicts_newer_inbox_ids_at_512_cap() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = InboxWriter::open(dir.path()).unwrap();
+        // Fill inbox with 512 newer IDs (m-new-0 .. m-new-511).
+        for i in 0..MAX_RECENT_MESSAGE_IDS {
+            let outcome = writer
+                .append_message_bounded(&msg(&format!("m-new-{i}"), "hi"))
+                .unwrap();
+            assert!(matches!(outcome, AppendOutcome::Appended(_)));
+        }
+        // Reopen (loads 512 newer IDs from inbox.jsonl) and seed 512 older persisted IDs.
+        let mut reopened = InboxWriter::open(dir.path()).unwrap();
+        let older: Vec<String> = (0..MAX_RECENT_MESSAGE_IDS)
+            .map(|i| format!("m-old-{i}"))
+            .collect();
+        reopened.seed_seen_message_ids(&older);
+
+        // Every newer inbox ID must still be retained and deduped (none evicted by older IDs).
+        for i in 0..MAX_RECENT_MESSAGE_IDS {
+            assert_eq!(
+                reopened
+                    .append_message_bounded(&msg(&format!("m-new-{i}"), "hi"))
+                    .unwrap(),
+                AppendOutcome::Duplicate
+            );
+        }
+        assert_eq!(reopened.recent_message_ids().len(), MAX_RECENT_MESSAGE_IDS);
     }
 }
