@@ -1,0 +1,114 @@
+name: Priority automation
+
+# Rules (see issue #1693):
+#   1. A newly opened issue gets the `p2` label by default, unless it
+#      already carries a priority label (p0/p1/p2/p3). Triage may change
+#      it later.
+#   2. A newly opened PR inherits the priority of the issue(s) it links
+#      (closing keywords). Highest priority wins (p0 > p1 > p2 > p3).
+#      A PR with no linked, labelled issue also defaults to `p2`.
+# When the MUSE_BOARD_TOKEN secret is configured (a token with Projects
+# access), each item is also added to the Muse Board and its Priority
+# Label field is mirrored from the label. Without the secret that step
+# is skipped and the repo labels are what the workflow manages.
+
+on:
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened]
+
+permissions:
+  issues: write
+  pull-requests: write
+
+env:
+  BOARD_PROJECT_ID: PVT_kwDOEFbZWM4Bv_Nt
+  BOARD_PRIORITY_FIELD_ID: PVTSSF_lADOEFbZWM4Bv_Ntzht-BCQ
+  BOARD_STATUS_FIELD_ID: PVTSSF_lADOEFbZWM4Bv_Ntzht9TZI
+  OPT_P1: "419fa153"
+  OPT_P2: "0d01afc4"
+  OPT_P3: "91ffd6eb"
+  STATUS_BACKLOG: f75ad846
+  STATUS_IN_REVIEW: df73e18b
+
+jobs:
+  issue-default-p2:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Default a new issue to p2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD_TOKEN: ${{ secrets.MUSE_BOARD_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_NODE_ID: ${{ github.event.issue.node_id }}
+          CURRENT_LABELS: ${{ join(github.event.issue.labels.*.name, ' ') }}
+        run: |
+          set -euo pipefail
+          prio=""
+          for l in $CURRENT_LABELS; do
+            case "$l" in p0|p1|p2|p3) prio="$l";; esac
+          done
+          if [ -z "$prio" ]; then
+            prio="p2"
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "p2"
+            echo "Applied default label p2 to issue #$ISSUE_NUMBER"
+          else
+            echo "Issue #$ISSUE_NUMBER already labelled $prio; leaving it"
+          fi
+          if [ -n "${BOARD_TOKEN:-}" ] && [ "$prio" != "p0" ]; then
+            opt_var="OPT_$(echo "$prio" | tr 'a-z' 'A-Z')"
+            item=$(GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p, contentId:$c}){ item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f c="$ISSUE_NODE_ID" --jq '.data.addProjectV2ItemById.item.id')
+            GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f i="$item" -f f="$BOARD_PRIORITY_FIELD_ID" -f o="${!opt_var}" > /dev/null
+            GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f i="$item" -f f="$BOARD_STATUS_FIELD_ID" -f o="$STATUS_BACKLOG" > /dev/null
+            echo "Mirrored $prio to the Muse Board (Backlog)"
+          fi
+
+  pr-inherit-priority:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Inherit priority from the linked issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOARD_TOKEN: ${{ secrets.MUSE_BOARD_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+        run: |
+          set -euo pipefail
+          owner="${GITHUB_REPOSITORY%%/*}"; repo="${GITHUB_REPOSITORY##*/}"
+          labels=$(gh api graphql \
+            -f query='query($o:String!,$r:String!,$n:Int!){ repository(owner:$o, name:$r){ pullRequest(number:$n){ closingIssuesReferences(first:10){ nodes{ labels(first:30){ nodes{ name } } } } } } }' \
+            -f o="$owner" -f r="$repo" -F n="$PR_NUMBER" \
+            --jq '[.data.repository.pullRequest.closingIssuesReferences.nodes[].labels.nodes[].name] | map(select(test("^p[0-3]$"))) | .[]' || true)
+          prio=""
+          for want in p0 p1 p2 p3; do
+            if printf '%s\n' "$labels" | grep -qx "$want"; then prio="$want"; break; fi
+          done
+          if [ -z "$prio" ]; then
+            prio="p2"
+            echo "No linked, labelled issue; defaulting PR #$PR_NUMBER to p2"
+          else
+            echo "PR #$PR_NUMBER inherits $prio from its linked issue"
+          fi
+          gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$prio"
+          if [ -n "${BOARD_TOKEN:-}" ] && [ "$prio" != "p0" ]; then
+            opt_var="OPT_$(echo "$prio" | tr 'a-z' 'A-Z')"
+            item=$(GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$c:ID!){ addProjectV2ItemById(input:{projectId:$p, contentId:$c}){ item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f c="$PR_NODE_ID" --jq '.data.addProjectV2ItemById.item.id')
+            GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f i="$item" -f f="$BOARD_PRIORITY_FIELD_ID" -f o="${!opt_var}" > /dev/null
+            GH_TOKEN="$BOARD_TOKEN" gh api graphql \
+              -f query='mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){ updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}){ projectV2Item{ id } } }' \
+              -f p="$BOARD_PROJECT_ID" -f i="$item" -f f="$BOARD_STATUS_FIELD_ID" -f o="$STATUS_IN_REVIEW" > /dev/null
+            echo "Mirrored $prio to the Muse Board (In review)"
+          fi
