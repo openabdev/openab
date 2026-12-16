@@ -164,7 +164,7 @@ struct BufferedMessage {
     arrived_at: Instant,
     sender_name: String,            // display name (not a stable user ID)
     estimated_tokens: usize,        // for max_batch_tokens cap (§4.3)
-    other_bot_present: bool,        // freshness snapshot, read from batch.last() at dispatch (§2.6)
+    other_bot_present: bool,        // freshness/suppression snapshot, aggregated with any() at dispatch (§2.6)
 }
 
 struct ThreadHandle {
@@ -182,7 +182,7 @@ pub struct Dispatcher {
     max_batch_tokens: usize,
     idle_timeout: Duration,         // per-mode (§6.10)
     // No Arc<AtomicBool> for other_bot_present — the bool snapshot rides on each
-    // BufferedMessage and the consumer reads batch.last()'s value at dispatch (§2.6).
+    // BufferedMessage and the consumer aggregates with any() at dispatch (§2.6).
 }
 ```
 
@@ -198,7 +198,7 @@ pub struct Dispatcher {
 2. **Greedy drain** with two stop conditions:
    - `batch.len() == max_buffered_messages`, or
    - `cumulative_tokens + next.estimated_tokens > max_batch_tokens` (soft cap, §4.3).
-3. **Read freshness inputs at dispatch time** — pull `other_bot_present` from the *last* message in the drained batch (`batch.last().unwrap().other_bot_present`); the snapshot rides on `BufferedMessage` (§2.6).
+3. **Read freshness inputs at dispatch time** — aggregate `other_bot_present` across the drained batch (`batch.iter().any(|m| m.other_bot_present)`); the snapshot rides on `BufferedMessage` (§2.6).
 4. Dispatch as **one ACP turn** via `dispatch_batch` — which applies 👀 reactions to all batch messages (§6.7), packs via `pack_arrival_event` (§3), then calls `pool.with_connection` + `session_prompt`.
 5. Loop back to step 1.
 
@@ -218,7 +218,7 @@ pub struct Dispatcher {
 
 Implications for the dispatcher:
 
-- `other_bot_present` is a per-thread fact set upstream; each `BufferedMessage` carries the bool snapshot, and the consumer reads `batch.last().other_bot_present` at dispatch time (§2.6).
+- `other_bot_present` is set upstream (per-thread multi-bot fact, plus Discord's per-message co-mention suppression); each `BufferedMessage` carries the bool snapshot, and the consumer aggregates with `any()` at dispatch time (§2.6).
 - `MAX_CONSECUTIVE_BOT_TURNS` runs *before* `submit`; batching is downstream and cannot bypass it. Bot-turn-limit counts batches as turns (one ACP invocation = one logical turn); the per-message ingest counter is unchanged.
 - Per-sub-message attribution in a batch is carried by repeated standalone `<sender_context>` delimiter blocks (§3).
 
@@ -261,9 +261,9 @@ A future supervisor catching consumer-task panic could iterate the in-flight bat
 
 **Required invariant:** the dispatcher must read approximately-dispatch-time state, not consumer-spawn-time state. If a new bot joins the thread mid-conversation, a stale reading misclassifies the batch's addressee semantics.
 
-**Mechanism.** Each `BufferedMessage` carries an `other_bot_present: bool` snapshot captured at submit time, alongside its `prompt` and `extra_blocks`. At dispatch time the consumer reads the snapshot from the *last* message in the drained batch (`batch.last().unwrap().other_bot_present`) — i.e. the freshest reading available to the dispatcher.
+**Mechanism.** Each `BufferedMessage` carries an `other_bot_present: bool` snapshot captured at submit time, alongside its `prompt` and `extra_blocks`. At dispatch time the consumer aggregates the snapshots across the drained batch (`batch.iter().any(|m| m.other_bot_present)`). Persistent multi-bot state is monotonic (`false -> true`: the multibot caches are insert-only), so `any()` preserves the freshness invariant — a mid-batch flip is seen — while also keeping a per-message streaming-suppression signal sticky: on Discord, a co-mentioned turn in `multibot-mentions` mode sets the flag for that message only (#1653), and a bare follow-up in the same batch must not clear it. (`batch.last()` alone read only the freshest snapshot and lost that transient `true`.)
 
-**Why per-message snapshot, not `Arc<AtomicBool>` mirror.** An earlier draft of this ADR specified a Dispatcher-owned `Arc<AtomicBool>` mirror written by the producer's early-detect path (`slack.rs:649-657`, Discord analog) and read by the consumer immediately before each `dispatch_batch`. The implementation took the simpler route: pass the `bool` through `BufferedMessage` and read the last one. Trade-offs:
+**Why per-message snapshot, not `Arc<AtomicBool>` mirror.** An earlier draft of this ADR specified a Dispatcher-owned `Arc<AtomicBool>` mirror written by the producer's early-detect path (`slack.rs:649-657`, Discord analog) and read by the consumer immediately before each `dispatch_batch`. The implementation took the simpler route: pass the `bool` through `BufferedMessage` and aggregate across the batch (originally `batch.last()`, widened to `any()` in #1653). Trade-offs:
 
 - **Staleness bound.** With the mirror, the consumer always sees the live producer state at dispatch time. With the snapshot, freshness is bounded by the time between the last message's `submit` and the consumer's drain — at most one mpsc round-trip plus the batch's own `try_recv` slack (μs to low-ms). For the misclassification this invariant guards against (a peer bot joins mid-conversation), this bound is well within the time scale that matters.
 - **Coupling.** The mirror approach requires the dispatcher to own a per-thread `Arc<AtomicBool>` and the producer to find and update it on every detect-update; the snapshot approach reuses the same producer code that would have updated the mirror, just feeding the value through `BufferedMessage` instead. Fewer moving parts.
@@ -597,7 +597,7 @@ Phase 1 — Mechanism + T1 dispositions (single PR, Discord + Slack + Gateway)
   - SendError handling (§2.5): proactive is_finished cleanup + transparent retry
     once; ❌ + ⚠️ + return Err only if the retry also fails
   - submit does NOT touch last_active (§2.7)
-  - other_bot_present bool snapshot on BufferedMessage; consumer reads batch.last() at dispatch (§2.6)
+  - other_bot_present bool snapshot on BufferedMessage; consumer aggregates with any() at dispatch (§2.6)
   - Dispatcher::per_thread uses std::sync::Mutex; ThreadHandle.generation: u64
   - sweep_stale: periodic eviction of consumers idle longer than idle_timeout
     (one-shot threads never trigger lazy eviction by themselves; sweep keeps
@@ -972,7 +972,7 @@ The authoritative implementation is `src/dispatch.rs` in PR #686. This appendix 
 
 ```rust
 // Per-message buffered payload — the bool snapshot for other_bot_present (§2.6)
-// rides on each message; the consumer reads batch.last()'s value at dispatch.
+// rides on each message; the consumer aggregates with any() at dispatch.
 pub struct BufferedMessage {
     pub prompt: String,
     pub extra_blocks: Vec<ContentBlock>,
@@ -1030,7 +1030,7 @@ async fn consumer_loop(
     max_batch: usize,
     max_tokens: usize,
     idle_timeout: Duration,         // tokio::time::timeout(idle_timeout, rx.recv()) for self-eviction (§6.10)
-) { /* loop { greedy_drain → bot_present = batch.last().other_bot_present → reactions → dispatch_batch } */ }
+) { /* loop { greedy_drain → bot_present = batch.iter().any(other_bot_present) → reactions → dispatch_batch } */ }
 ```
 
 **Notable shape choices** (rationale is in the cross-referenced sections):
