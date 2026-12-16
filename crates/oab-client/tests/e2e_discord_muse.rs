@@ -1394,3 +1394,323 @@ async fn e2e_f1_resume_gateway_url_crlf_rejected_and_connect_stays_clean() {
     proxy_task.abort();
     gw_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnotified_waiter() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "bot-tok");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{addr}/?v=10&encoding=json");
+
+    let (run1_done_tx, run1_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<(String, u64)>();
+
+    let server = tokio::spawn(async move {
+        // Run 1: IDENTIFY -> READY(s=1) -> MESSAGE_CREATE(m-1, s=2)
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f1: Value = serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f1["op"], 2);
+        ws1.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-1667-a", "resume_gateway_url": format!("ws://{addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws1.send(Message::Text(
+            json!({
+                "op": 0, "s": 2, "t": "MESSAGE_CREATE",
+                "d": {
+                    "id": "m-replay-1", "channel_id": "chan-1", "guild_id": "guild-1",
+                    "author": {"id": "user-1", "username": "alice", "bot": false},
+                    "content": "ping <@bot-123>",
+                    "mentions": [{"id": "bot-123", "bot": true}],
+                    "mention_roles": []
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = run1_done_tx.send(());
+        let _ = ws1
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "simulating restart".into(),
+            })))
+            .await;
+
+        // Run 2 (new daemon process): must send op 6 RESUME with persisted session_id + seq == 2,
+        // then server replays m-replay-1 (duplicate) and sends a new m-2 (s=3).
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f2["op"], 6, "expected op 6 RESUME on daemon restart, got {f2}");
+        let sid = f2["d"]["session_id"].as_str().unwrap().to_string();
+        let seq = f2["d"]["seq"].as_u64().unwrap();
+        let _ = resume_tx.send((sid, seq));
+
+        ws2.send(Message::Text(
+            json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        // Replay m-replay-1 (must NOT duplicate in inbox, but MUST wake UDS listener)
+        ws2.send(Message::Text(
+            json!({
+                "op": 0, "s": 2, "t": "MESSAGE_CREATE",
+                "d": {
+                    "id": "m-replay-1", "channel_id": "chan-1", "guild_id": "guild-1",
+                    "author": {"id": "user-1", "username": "alice", "bot": false},
+                    "content": "ping <@bot-123>",
+                    "mentions": [{"id": "bot-123", "bot": true}],
+                    "mention_roles": []
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let mut daemon1 = ChildGuard(
+        oab_cmd()
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--guild-id",
+                "guild-1",
+                "--channel-id",
+                "chan-1",
+                "--allowed-author",
+                "user-1",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), run1_done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    // Wait until gateway_session.json is persisted with seq == 2 and inbox.jsonl has m-replay-1.
+    let session_path = state_dir.path().join("gateway_session.json");
+    let inbox_path = state_dir.path().join("inbox.jsonl");
+    for _ in 0..50 {
+        if session_path.exists()
+            && inbox_path.exists()
+            && fs::read_to_string(&session_path).unwrap_or_default().contains("\"seq\":2")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = daemon1.0.kill();
+    let _ = daemon1.0.wait();
+
+    // Bind notify.sock before Run 2 starts to verify Duplicate replay still emits a UDS wake (B6 E1).
+    let notify_sock = state_dir.path().join("notify.sock");
+    let _ = fs::remove_file(&notify_sock);
+    let uds = std::os::unix::net::UnixDatagram::bind(&notify_sock).unwrap();
+    uds.set_nonblocking(true).unwrap();
+
+    let _daemon2 = ChildGuard(
+        oab_cmd()
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--guild-id",
+                "guild-1",
+                "--channel-id",
+                "chan-1",
+                "--allowed-author",
+                "user-1",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let (resumed_sid, resumed_seq) = tokio::time::timeout(Duration::from_secs(10), resume_rx)
+        .await
+        .expect("timed out waiting for op 6 RESUME")
+        .unwrap();
+    assert_eq!(resumed_sid, "sess-1667-a");
+    assert_eq!(resumed_seq, 2);
+
+    // Wait for UDS wake from duplicate replay.
+    let mut got_wake = false;
+    let mut buf = [0u8; 64];
+    for _ in 0..50 {
+        if uds.recv(&mut buf).is_ok() {
+            got_wake = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_wake, "expected UDS wake on duplicate replay (B6 E1)");
+
+    let lines: Vec<String> = fs::read_to_string(&inbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| l.to_string())
+        .collect();
+    assert_eq!(lines.len(), 1, "replayed mention must appear exactly once: {lines:?}");
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_to_identify() {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "bot-tok");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{addr}/?v=10&encoding=json");
+
+    // Pre-seed a stale persisted session.
+    let session_path = state_dir.path().join("gateway_session.json");
+    fs::write(
+        &session_path,
+        format!(
+            r#"{{"session_id":"stale-sess","seq":42,"resume_gateway_url":"ws://{addr}/?v=10&encoding=json"}}"#
+        ),
+    )
+    .unwrap();
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        // Attempt 1: daemon sends op 6 RESUME (stale-sess) -> server closes with 4009.
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f1: Value = serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f1["op"], 6);
+        assert_eq!(f1["d"]["session_id"], "stale-sess");
+        ws1.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Library(4009),
+            reason: "Session timed out".into(),
+        })))
+        .await
+        .unwrap();
+
+        // Attempt 2: after 4009, daemon must fall back to op 2 IDENTIFY; server sends READY then op 9 (false).
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f2["op"], 2, "expected op 2 IDENTIFY after 4009, got {f2}");
+        ws2.send(Message::Text(
+            json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "fresh-sess"}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        ws2.send(Message::Text(json!({"op": 9, "d": false}).to_string()))
+            .await
+            .unwrap();
+
+        // Attempt 3: after op 9 false, daemon must again fall back to op 2 IDENTIFY.
+        let (tcp3, _) = listener.accept().await.unwrap();
+        let mut ws3 = accept_async(tcp3).await.unwrap();
+        ws3.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f3: Value = serde_json::from_str(ws3.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f3["op"], 2, "expected op 2 IDENTIFY after op 9 false, got {f3}");
+        let _ = done_tx.send(());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let _daemon = ChildGuard(
+        oab_cmd()
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--guild-id",
+                "guild-1",
+                "--channel-id",
+                "chan-1",
+                "--allowed-author",
+                "user-1",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--min-backoff-ms",
+                "50",
+                "--invalid-session-jitter-min-ms",
+                "50",
+                "--invalid-session-jitter-max-ms",
+                "50",
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), done_rx)
+        .await
+        .expect("timed out waiting for 4009 + op 9 false fallback to IDENTIFY")
+        .unwrap();
+    assert!(
+        !session_path.exists(),
+        "gateway_session.json should be cleared after op 9 false"
+    );
+
+    server.abort();
+}

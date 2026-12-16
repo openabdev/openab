@@ -23,6 +23,9 @@ use tracing::{debug, info, warn};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 pub const GATEWAY_SESSION_FILE: &str = "gateway_session.json";
+const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
+const SESSION_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
+const SESSION_PERSIST_SEQ_STRIDE: u64 = 25;
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
@@ -70,6 +73,23 @@ pub fn gateway_session_path(state_dir: &Path) -> PathBuf {
 
 pub fn load_gateway_session(state_dir: &Path) -> Option<PersistedGatewaySession> {
     let path = gateway_session_path(state_dir);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.len() > MAX_SESSION_FILE_BYTES => {
+            warn!(
+                path = %path.display(),
+                bytes = meta.len(),
+                max_bytes = MAX_SESSION_FILE_BYTES,
+                "persisted gateway session exceeds size limit; ignoring"
+            );
+            return None;
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed to stat persisted gateway session; starting fresh");
+            return None;
+        }
+        Ok(_) => {}
+    }
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) if err.kind() == ErrorKind::NotFound => return None,
@@ -97,6 +117,7 @@ pub fn save_gateway_session(state_dir: &Path, session: &PersistedGatewaySession)
     let tmp_path = state_dir.join("gateway_session.json.tmp");
     let json = serde_json::to_string(session)?;
     {
+        use std::os::unix::fs::PermissionsExt;
         let mut f = OpenOptions::new()
             .create(true)
             .write(true)
@@ -104,6 +125,7 @@ pub fn save_gateway_session(state_dir: &Path, session: &PersistedGatewaySession)
             .mode(0o600)
             .open(&tmp_path)
             .with_context(|| format!("failed to open temp gateway session {}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
     }
@@ -114,6 +136,9 @@ pub fn save_gateway_session(state_dir: &Path, session: &PersistedGatewaySession)
             path.display()
         )
     })?;
+    if let Ok(dir) = fs::File::open(state_dir) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -126,10 +151,59 @@ pub fn clear_gateway_session(state_dir: &Path) {
     }
 }
 
-fn persist_state_if_resumable(state_dir: &Path, state: &GatewayState, inbox: &InboxWriter) {
-    if let Some(persisted) = state.to_persisted_session(inbox.recent_message_ids()) {
-        if let Err(err) = save_gateway_session(state_dir, &persisted) {
-            warn!(error = %err, "failed to persist gateway session state");
+#[derive(Default)]
+struct SessionCheckpoint {
+    last_persisted_seq: Option<u64>,
+    last_persisted_at: Option<tokio::time::Instant>,
+}
+
+impl SessionCheckpoint {
+    fn reset(&mut self) {
+        self.last_persisted_seq = None;
+        self.last_persisted_at = None;
+    }
+
+    async fn maybe_persist(
+        &mut self,
+        state_dir: &Path,
+        state: &GatewayState,
+        inbox: &InboxWriter,
+        force: bool,
+    ) {
+        let Some(persisted) = state.to_persisted_session(inbox.recent_message_ids()) else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        let should_flush = force
+            || match (self.last_persisted_seq, self.last_persisted_at) {
+                (Some(prev_seq), Some(prev_at)) => {
+                    persisted.seq.saturating_sub(prev_seq) >= SESSION_PERSIST_SEQ_STRIDE
+                        || now.saturating_duration_since(prev_at) >= SESSION_PERSIST_INTERVAL
+                }
+                _ => true,
+            };
+        if !should_flush {
+            return;
+        }
+        let seq = persisted.seq;
+        let dir = state_dir.to_path_buf();
+        match tokio::task::spawn_blocking(move || save_gateway_session(&dir, &persisted)).await {
+            Ok(Ok(())) => {
+                self.last_persisted_seq = Some(seq);
+                self.last_persisted_at = Some(now);
+            }
+            Ok(Err(err)) => {
+                warn!(error = %err, "failed to persist gateway session state");
+            }
+            Err(err) => {
+                warn!(error = %err, "gateway session persist task panicked");
+            }
+        }
+    }
+
+    async fn flush_if_dirty(&mut self, state_dir: &Path, state: &GatewayState, inbox: &InboxWriter) {
+        if state.should_resume() && self.last_persisted_seq != state.seq {
+            self.maybe_persist(state_dir, state, inbox, true).await;
         }
     }
 }
@@ -561,6 +635,14 @@ async fn run_single_session(
     let auth_frame = state.build_auth_payload(&cfg.token);
     write.send(Message::Text(auth_frame.to_string())).await?;
 
+    let mut checkpoint = SessionCheckpoint {
+        last_persisted_seq: if state.should_resume() { state.seq } else { None },
+        last_persisted_at: if state.should_resume() {
+            Some(tokio::time::Instant::now())
+        } else {
+            None
+        },
+    };
     let mut hb_timer = interval(Duration::from_millis(hello_interval_ms));
     hb_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Consume the immediate first tick so the first heartbeat waits for heartbeat_interval_ms.
@@ -572,6 +654,7 @@ async fn run_single_session(
                 match state.on_heartbeat_tick() {
                     HeartbeatAction::ZombieReconnect => {
                         warn!("missed Heartbeat ACK (op 11); zombie connection detected, reconnecting");
+                        checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                         let _ = write.close().await;
                         return Ok(SessionExit::ReconnectImmediately);
                     }
@@ -584,6 +667,7 @@ async fn run_single_session(
             }
             maybe_msg = read.next() => {
                 let Some(msg) = maybe_msg else {
+                    checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                     return Ok(SessionExit::Backoff);
                 };
                 let msg = msg?;
@@ -600,7 +684,7 @@ async fn run_single_session(
                         match payload.op {
                             0 => {
                                 // Advance seq ONLY after dispatch & inbox append succeed (F3).
-                                handle_dispatch(
+                                let immediate_persist = handle_dispatch(
                                     payload.t.as_deref(),
                                     payload.d,
                                     cfg,
@@ -609,7 +693,9 @@ async fn run_single_session(
                                 )
                                 .await?;
                                 state.on_seq(payload.s);
-                                persist_state_if_resumable(&cfg.state_dir, state, inbox);
+                                checkpoint
+                                    .maybe_persist(&cfg.state_dir, state, inbox, immediate_persist)
+                                    .await;
                             }
                             1 => {
                                 // Server requested immediate heartbeat; arm ACK expectation (F7).
@@ -621,6 +707,7 @@ async fn run_single_session(
                             7 => {
                                 state.on_seq(payload.s);
                                 info!("received op 7 Reconnect; reconnecting");
+                                checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                                 let _ = write.close().await;
                                 return Ok(SessionExit::ReconnectImmediately);
                             }
@@ -630,7 +717,10 @@ async fn run_single_session(
                                 info!(resumable, "received op 9 Invalid Session");
                                 state.on_invalid_session(resumable);
                                 if !resumable {
+                                    checkpoint.reset();
                                     clear_gateway_session(&cfg.state_dir);
+                                } else {
+                                    checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                                 }
                                 let jitter = state.invalid_session_jitter_ms();
                                 let _ = write.close().await;
@@ -653,7 +743,10 @@ async fn run_single_session(
                             warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
                             state.on_invalid_session(false);
                             state.resume_gateway_url = None;
+                            checkpoint.reset();
                             clear_gateway_session(&cfg.state_dir);
+                        } else {
+                            checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                         }
                         return Ok(SessionExit::Backoff);
                     }
@@ -673,10 +766,11 @@ async fn handle_dispatch(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(name) = event_name else {
-        return Ok(());
+        return Ok(false);
     };
+    let mut immediate_persist = false;
     match name {
         "READY" => {
             if let Some(d) = data {
@@ -691,11 +785,13 @@ async fn handle_dispatch(
                     .map(|s| s.to_string());
                 info!(session_id = %session_id, "gateway READY");
                 state.on_ready(session_id, resume_url);
+                immediate_persist = true;
             }
         }
         "RESUMED" => {
             info!("gateway RESUMED");
             state.on_resumed();
+            immediate_persist = true;
         }
         "MESSAGE_CREATE" => {
             if let Some(d) = data {
@@ -713,9 +809,15 @@ async fn handle_dispatch(
                                     if let Err(err) = send_notify(&cfg.state_dir).await {
                                         warn!(error = %err, "failed to send UDS notify");
                                     }
+                                    immediate_persist = true;
                                 }
                                 AppendOutcome::Duplicate => {
-                                    debug!(message_id = %msg.id, "skipping duplicate replayed message");
+                                    debug!(message_id = %msg.id, "skipping duplicate replayed message; re-notifying waiter");
+                                    // B6 E1: if a prior crash happened after inbox append but before
+                                    // send_notify, re-poking UDS on replay wakes any waiting listener.
+                                    if let Err(err) = send_notify(&cfg.state_dir).await {
+                                        warn!(error = %err, "failed to send UDS notify on duplicate replay");
+                                    }
                                 }
                                 AppendOutcome::DroppedCap => {
                                     // Backpressure already logged by InboxWriter.
@@ -731,7 +833,7 @@ async fn handle_dispatch(
         }
         _ => {}
     }
-    Ok(())
+    Ok(immediate_persist)
 }
 
 #[cfg(test)]
