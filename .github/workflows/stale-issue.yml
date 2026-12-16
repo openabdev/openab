@@ -29,7 +29,7 @@ jobs:
             for (const issue of issues.data) {
               if (issue.pull_request) continue;
               const labels = issue.labels.map(l => l.name);
-              if (labels.includes(CLOSING)) continue;
+              if (labels.includes(CLOSING) || labels.includes('no-auto-close')) continue;
 
               // Find when pending-contributor was last applied
               const { data: events } = await github.rest.issues.listEvents({

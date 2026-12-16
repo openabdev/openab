@@ -27,6 +27,7 @@ jobs:
 
             for (const issue of issues.data) {
               if (issue.pull_request) continue;
+              if (issue.labels.some(l => l.name === 'no-auto-close')) continue;
 
               const { data: events } = await github.rest.issues.listEvents({
                 ...context.repo,
