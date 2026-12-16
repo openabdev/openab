@@ -119,12 +119,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test & build (aarch64-apple-darwin, offline)
+      - name: Fetch, test & build (aarch64-apple-darwin)
         run: |
           set -euo pipefail
           export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
           rustc --version
           cargo --version
+          cargo fetch --locked --target aarch64-apple-darwin
           cargo test --locked --offline --target aarch64-apple-darwin
           cargo build --release --locked --offline --target aarch64-apple-darwin
 
