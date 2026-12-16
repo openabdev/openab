@@ -124,7 +124,9 @@ pub fn save_gateway_session(state_dir: &Path, session: &PersistedGatewaySession)
             .truncate(true)
             .mode(0o600)
             .open(&tmp_path)
-            .with_context(|| format!("failed to open temp gateway session {}", tmp_path.display()))?;
+            .with_context(|| {
+                format!("failed to open temp gateway session {}", tmp_path.display())
+            })?;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
@@ -201,7 +203,12 @@ impl SessionCheckpoint {
         }
     }
 
-    async fn flush_if_dirty(&mut self, state_dir: &Path, state: &GatewayState, inbox: &InboxWriter) {
+    async fn flush_if_dirty(
+        &mut self,
+        state_dir: &Path,
+        state: &GatewayState,
+        inbox: &InboxWriter,
+    ) {
         if state.should_resume() && self.last_persisted_seq != state.seq {
             self.maybe_persist(state_dir, state, inbox, true).await;
         }
@@ -209,10 +216,7 @@ impl SessionCheckpoint {
 }
 
 fn is_non_resumable_close(frame: &Option<CloseFrame<'_>>) -> bool {
-    matches!(
-        frame.as_ref().map(|f| u16::from(f.code)),
-        Some(4007 | 4009)
-    )
+    matches!(frame.as_ref().map(|f| u16::from(f.code)), Some(4007 | 4009))
 }
 
 #[derive(Debug, Clone)]
@@ -495,7 +499,11 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
     }
 
     let mut checkpoint = SessionCheckpoint {
-        last_persisted_seq: if state.should_resume() { state.seq } else { None },
+        last_persisted_seq: if state.should_resume() {
+            state.seq
+        } else {
+            None
+        },
         last_persisted_at: if state.should_resume() {
             Some(tokio::time::Instant::now())
         } else {
@@ -526,7 +534,9 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
             }
             Err(err) => {
                 state.awaiting_heartbeat_ack = false;
-                checkpoint.flush_if_dirty(&cfg.state_dir, &state, &inbox).await;
+                checkpoint
+                    .flush_if_dirty(&cfg.state_dir, &state, &inbox)
+                    .await;
                 let wait_ms = state.next_backoff_ms();
                 warn!(error = %err, wait_ms, "gateway error; backing off before reconnect");
                 sleep(Duration::from_millis(wait_ms)).await;
@@ -1133,7 +1143,10 @@ mod tests {
         )
         .unwrap();
 
-        let ev1 = match writer.append_message_bounded(&make_msg("m100", "hello")).unwrap() {
+        let ev1 = match writer
+            .append_message_bounded(&make_msg("m100", "hello"))
+            .unwrap()
+        {
             AppendOutcome::Appended(ev) => ev,
             other => panic!("expected Appended, got {other:?}"),
         };
@@ -1141,7 +1154,9 @@ mod tests {
 
         // Replay of m100 while still in inbox.jsonl is deduped.
         assert_eq!(
-            writer.append_message_bounded(&make_msg("m100", "hello")).unwrap(),
+            writer
+                .append_message_bounded(&make_msg("m100", "hello"))
+                .unwrap(),
             AppendOutcome::Duplicate
         );
 
@@ -1149,7 +1164,9 @@ mod tests {
         ack_offset(dir.path(), 1).unwrap();
         assert_eq!(read_watermark(dir.path()).unwrap(), 1);
         assert!(matches!(
-            writer.append_message_bounded(&make_msg("m101", "world")).unwrap(),
+            writer
+                .append_message_bounded(&make_msg("m101", "world"))
+                .unwrap(),
             AppendOutcome::Appended(_)
         ));
         let recent = writer.recent_message_ids();
@@ -1160,11 +1177,15 @@ mod tests {
 
         // Replayed m100 (even though compacted from inbox.jsonl) and m101 must both be deduped.
         assert_eq!(
-            reopened.append_message_bounded(&make_msg("m100", "hello")).unwrap(),
+            reopened
+                .append_message_bounded(&make_msg("m100", "hello"))
+                .unwrap(),
             AppendOutcome::Duplicate
         );
         assert_eq!(
-            reopened.append_message_bounded(&make_msg("m101", "world")).unwrap(),
+            reopened
+                .append_message_bounded(&make_msg("m101", "world"))
+                .unwrap(),
             AppendOutcome::Duplicate
         );
         let unread = read_unread(dir.path(), read_watermark(dir.path()).unwrap()).unwrap();

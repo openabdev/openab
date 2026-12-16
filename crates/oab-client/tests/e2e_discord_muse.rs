@@ -1419,7 +1419,8 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
         ))
         .await
         .unwrap();
-        let f1: Value = serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let f1: Value =
+            serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(f1["op"], 2);
         ws1.send(Message::Text(
             json!({
@@ -1462,8 +1463,12 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
         ))
         .await
         .unwrap();
-        let f2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(f2["op"], 6, "expected op 6 RESUME on daemon restart, got {f2}");
+        let f2: Value =
+            serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            f2["op"], 6,
+            "expected op 6 RESUME on daemon restart, got {f2}"
+        );
         let sid = f2["d"]["session_id"].as_str().unwrap().to_string();
         let seq = f2["d"]["seq"].as_u64().unwrap();
         let _ = resume_tx.send((sid, seq));
@@ -1527,7 +1532,9 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
     for _ in 0..50 {
         if session_path.exists()
             && inbox_path.exists()
-            && fs::read_to_string(&session_path).unwrap_or_default().contains("\"seq\":2")
+            && fs::read_to_string(&session_path)
+                .unwrap_or_default()
+                .contains("\"seq\":2")
         {
             break;
         }
@@ -1591,7 +1598,11 @@ async fn e2e_1667_daemon_restart_resumes_with_op6_dedupes_replay_and_wakes_unnot
         .lines()
         .map(|l| l.to_string())
         .collect();
-    assert_eq!(lines.len(), 1, "replayed mention must appear exactly once: {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "replayed mention must appear exactly once: {lines:?}"
+    );
 
     server.abort();
 }
@@ -1632,7 +1643,8 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
         ))
         .await
         .unwrap();
-        let f1: Value = serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let f1: Value =
+            serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(f1["op"], 6);
         assert_eq!(f1["d"]["session_id"], "stale-sess");
         ws1.send(Message::Close(Some(CloseFrame {
@@ -1651,7 +1663,8 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
         ))
         .await
         .unwrap();
-        let f2: Value = serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let f2: Value =
+            serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(f2["op"], 2, "expected op 2 IDENTIFY after 4009, got {f2}");
         let _ = identified_after_4009_tx.send(());
         let _ = ready_gate_rx.await;
@@ -1672,8 +1685,12 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
         ))
         .await
         .unwrap();
-        let f3: Value = serde_json::from_str(ws3.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(f3["op"], 2, "expected op 2 IDENTIFY after op 9 false, got {f3}");
+        let f3: Value =
+            serde_json::from_str(ws3.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(
+            f3["op"], 2,
+            "expected op 2 IDENTIFY after op 9 false, got {f3}"
+        );
         let _ = done_tx.send(());
         tokio::time::sleep(Duration::from_secs(2)).await;
     });
