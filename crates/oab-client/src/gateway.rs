@@ -1,9 +1,11 @@
 use crate::filter::{DiscordMessage, MentionFilter};
 use crate::inbox::{ensure_state_dir, AppendOutcome, InboxWriter};
 use crate::lock::DaemonLock;
+use crate::reply::{decode_http_response, discord_request};
 use crate::token::SecretToken;
 use crate::uds::send_notify;
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,9 @@ const SESSION_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const SESSION_PERSIST_SEQ_STRIDE: u64 = 25;
 const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+const RECONCILE_LOOKBACK_SECS: i64 = 60 * 60;
+const RECONCILE_MESSAGE_LIMIT: usize = 50;
+const MAX_RECONCILE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
@@ -67,6 +72,8 @@ pub struct PersistedGatewaySession {
     pub resume_gateway_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_message_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<String>,
 }
 
 pub fn gateway_session_path(state_dir: &Path) -> PathBuf {
@@ -231,6 +238,9 @@ pub struct GatewayState {
     pub backoff_ms: u64,
     pub config: BackoffConfig,
     pub allow_insecure_ws: bool,
+    pub has_prior_session: bool,
+    pub last_event_at: Option<DateTime<Utc>>,
+    pub disconnected_at: Option<tokio::time::Instant>,
 }
 
 impl GatewayState {
@@ -253,7 +263,28 @@ impl GatewayState {
             backoff_ms,
             config,
             allow_insecure_ws,
+            has_prior_session: false,
+            last_event_at: None,
+            disconnected_at: None,
         }
+    }
+
+    pub fn mark_disconnected(&mut self) {
+        if self.has_prior_session && self.disconnected_at.is_none() {
+            self.disconnected_at = Some(tokio::time::Instant::now());
+        }
+    }
+
+    pub fn gap_duration_ms(&self, now_utc: DateTime<Utc>) -> u64 {
+        if let Some(disc) = self.disconnected_at {
+            return disc.elapsed().as_millis() as u64;
+        }
+        if self.has_prior_session {
+            if let Some(last) = self.last_event_at {
+                return (now_utc - last).num_milliseconds().max(0) as u64;
+            }
+        }
+        0
     }
 
     pub fn connect_url(&self) -> &str {
@@ -287,10 +318,16 @@ impl GatewayState {
             }
         });
         self.backoff_ms = self.config.min_backoff_ms;
+        self.has_prior_session = true;
+        self.disconnected_at = None;
+        self.last_event_at = Some(Utc::now());
     }
 
     pub fn on_resumed(&mut self) {
         self.backoff_ms = self.config.min_backoff_ms;
+        self.has_prior_session = true;
+        self.disconnected_at = None;
+        self.last_event_at = Some(Utc::now());
     }
 
     pub fn on_heartbeat_tick(&mut self) -> HeartbeatAction {
@@ -322,6 +359,12 @@ impl GatewayState {
     pub fn restore_persisted_session(&mut self, saved: PersistedGatewaySession) {
         self.session_id = Some(saved.session_id);
         self.seq = Some(saved.seq);
+        self.has_prior_session = true;
+        self.last_event_at = saved
+            .last_event_at
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc));
         self.resume_gateway_url = saved.resume_gateway_url.and_then(|u| {
             let normalized = normalize_gateway_url(&u);
             match validate_gateway_url(&normalized, self.allow_insecure_ws) {
@@ -352,6 +395,7 @@ impl GatewayState {
             seq,
             resume_gateway_url: self.resume_gateway_url.clone(),
             recent_message_ids,
+            last_event_at: self.last_event_at.map(|dt| dt.to_rfc3339()),
         })
     }
 
@@ -472,6 +516,8 @@ pub struct DaemonConfig {
     /// to the `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`
     /// environment variables (see `crate::proxy`).
     pub proxy_url: Option<String>,
+    /// Optional Discord REST API base URL override for tests (defaults to `https://discord.com/api/v10`).
+    pub discord_api_base: Option<String>,
 }
 
 enum SessionExit {
@@ -618,6 +664,12 @@ pub(crate) async fn run_daemon_inner(
         );
         inbox.seed_seen_message_ids(&saved.recent_message_ids);
         state.restore_persisted_session(saved);
+        if state.last_event_at.is_none() {
+            state.last_event_at = inbox
+                .last_event_timestamp()
+                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+        }
     }
 
     let mut checkpoint = SessionCheckpoint {
@@ -637,7 +689,18 @@ pub(crate) async fn run_daemon_inner(
 
     loop {
         let url = state.connect_url().to_string();
-        info!(url = %url, resuming = state.should_resume(), "connecting to Discord Gateway");
+        let auth_mode = if state.should_resume() {
+            "resume"
+        } else {
+            "identify"
+        };
+        info!(
+            url = %url,
+            resuming = state.should_resume(),
+            auth_mode,
+            has_prior_session = state.has_prior_session,
+            "connecting to Discord Gateway"
+        );
 
         let session_result = tokio::select! {
             sig = shutdown.wait() => {
@@ -664,19 +727,23 @@ pub(crate) async fn run_daemon_inner(
             Ok(SessionExit::ReconnectImmediately) => {
                 consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
                 None
             }
             Ok(SessionExit::ReconnectWithDelay(delay)) => {
                 consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
                 Some(delay)
             }
             Ok(SessionExit::BackpressureBackoff) => {
                 consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
                 let wait_ms = state.next_backoff_ms();
                 warn!(
                     wait_ms,
+                    gap_duration_ms = state.gap_duration_ms(Utc::now()),
                     "inbox capacity backpressure; backing off before reconnect"
                 );
                 Some(Duration::from_millis(wait_ms))
@@ -688,21 +755,30 @@ pub(crate) async fn run_daemon_inner(
                     record_session_failure(&mut consecutive_errors, &mut state);
                 }
                 state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
                 let wait_ms = state.next_backoff_ms();
                 warn!(
                     wait_ms,
-                    established, "gateway session ended; backing off before reconnect"
+                    established,
+                    gap_duration_ms = state.gap_duration_ms(Utc::now()),
+                    "gateway session ended; backing off before reconnect"
                 );
                 Some(Duration::from_millis(wait_ms))
             }
             Err(err) => {
                 state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
                 checkpoint
                     .flush_if_dirty(&cfg.state_dir, &state, &inbox)
                     .await;
                 record_session_failure(&mut consecutive_errors, &mut state);
                 let wait_ms = state.next_backoff_ms();
-                warn!(error = %err, wait_ms, "gateway error; backing off before reconnect");
+                warn!(
+                    error = %err,
+                    wait_ms,
+                    gap_duration_ms = state.gap_duration_ms(Utc::now()),
+                    "gateway error; backing off before reconnect"
+                );
                 Some(Duration::from_millis(wait_ms))
             }
         };
@@ -867,7 +943,19 @@ async fn run_single_session(
     };
 
     // Send IDENTIFY or RESUME (bounded write timeout)
+    let attempted_resume = state.should_resume();
+    let post_gap_identify = !attempted_resume && state.has_prior_session;
     let auth_frame = state.build_auth_payload(&cfg.token);
+    info!(
+        auth_mode = if attempted_resume {
+            "resume"
+        } else {
+            "identify"
+        },
+        post_gap_identify,
+        gap_duration_ms = state.gap_duration_ms(Utc::now()),
+        "sending gateway auth frame"
+    );
     tokio::time::timeout(
         DEFAULT_WRITE_TIMEOUT,
         write.send(Message::Text(auth_frame.to_string())),
@@ -922,6 +1010,7 @@ async fn run_single_session(
                                     cfg,
                                     state,
                                     inbox,
+                                    post_gap_identify,
                                 )
                                 .await?
                                 {
@@ -969,8 +1058,18 @@ async fn run_single_session(
                             }
                             9 => {
                                 state.on_seq(payload.s);
+                                state.mark_disconnected();
                                 let resumable = payload.d.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
-                                info!(resumable, "received op 9 Invalid Session");
+                                let gap_duration_ms = state.gap_duration_ms(Utc::now());
+                                if !resumable && attempted_resume {
+                                    warn!(
+                                        resumable,
+                                        gap_duration_ms,
+                                        "gateway RESUME rejected (op 9 Invalid Session); falling back to fresh IDENTIFY"
+                                    );
+                                } else {
+                                    info!(resumable, attempted_resume, gap_duration_ms, "received op 9 Invalid Session");
+                                }
                                 state.on_invalid_session(resumable);
                                 if !resumable {
                                     checkpoint.reset();
@@ -994,9 +1093,16 @@ async fn run_single_session(
                         }
                     }
                     Message::Close(frame) => {
-                        info!(?frame, "gateway closed WebSocket");
+                        state.mark_disconnected();
+                        let gap_duration_ms = state.gap_duration_ms(Utc::now());
+                        info!(?frame, attempted_resume, gap_duration_ms, "gateway closed WebSocket");
                         if is_non_resumable_close(&frame) {
-                            warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
+                            warn!(
+                                ?frame,
+                                attempted_resume,
+                                gap_duration_ms,
+                                "non-resumable gateway close code; clearing persisted session for fresh IDENTIFY"
+                            );
                             state.on_invalid_session(false);
                             state.resume_gateway_url = None;
                             checkpoint.reset();
@@ -1022,6 +1128,7 @@ async fn handle_dispatch(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
+    post_gap_identify: bool,
 ) -> Result<DispatchOutcome> {
     let Some(name) = event_name else {
         return Ok(DispatchOutcome::Continue {
@@ -1043,19 +1150,40 @@ async fn handle_dispatch(
                     .get("resume_gateway_url")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                info!(session_id = %session_id, "gateway READY");
+                let ready_at = Utc::now();
+                let gap_duration_ms = state.gap_duration_ms(ready_at);
+                let lookback_from = state.last_event_at;
+                info!(
+                    session_id = %session_id,
+                    auth_mode = "identify",
+                    post_gap = post_gap_identify,
+                    gap_duration_ms,
+                    "gateway READY"
+                );
                 state.on_ready(session_id, resume_url);
+                if post_gap_identify {
+                    reconcile_missed_mentions(cfg, inbox, lookback_from, ready_at, gap_duration_ms)
+                        .await;
+                }
                 immediate_persist = true;
                 established = true;
             }
         }
         "RESUMED" => {
-            info!("gateway RESUMED");
+            let gap_duration_ms = state.gap_duration_ms(Utc::now());
+            info!(
+                session_id = ?state.session_id,
+                auth_mode = "resume",
+                outcome = "resumed",
+                gap_duration_ms,
+                "gateway RESUMED"
+            );
             state.on_resumed();
             immediate_persist = true;
             established = true;
         }
         "MESSAGE_CREATE" => {
+            state.last_event_at = Some(Utc::now());
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordMessage>(d) {
                     Ok(msg) => {
@@ -1103,6 +1231,183 @@ async fn handle_dispatch(
         immediate_persist,
         established,
     })
+}
+
+async fn reconcile_missed_mentions(
+    cfg: &DaemonConfig,
+    inbox: &mut InboxWriter,
+    lookback_from: Option<DateTime<Utc>>,
+    ready_at: DateTime<Utc>,
+    gap_duration_ms: u64,
+) {
+    let Some(channel_id) = cfg.filter.channel_id.as_deref() else {
+        info!(
+            gap_duration_ms,
+            "post-gap reconciliation skipped: no watched channel_id configured"
+        );
+        return;
+    };
+    if cfg.filter.trusted_senders.is_empty() {
+        info!(
+            channel_id = %channel_id,
+            gap_duration_ms,
+            "post-gap reconciliation skipped: no trusted senders configured"
+        );
+        return;
+    }
+
+    let max_start = ready_at - chrono::Duration::seconds(RECONCILE_LOOKBACK_SECS);
+    let fallback_from = lookback_from.or_else(|| {
+        inbox
+            .last_event_timestamp()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+    let window_start = fallback_from.map(|t| t.max(max_start)).unwrap_or(max_start);
+
+    let base = cfg
+        .discord_api_base
+        .as_deref()
+        .unwrap_or("https://discord.com/api/v10")
+        .trim_end_matches('/');
+    let url = format!("{base}/channels/{channel_id}/messages?limit={RECONCILE_MESSAGE_LIMIT}");
+
+    let raw = match discord_request(
+        "GET",
+        &cfg.token,
+        &url,
+        None,
+        cfg.proxy_url.as_deref(),
+        MAX_RECONCILE_RESPONSE_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(
+                channel_id = %channel_id,
+                gap_duration_ms,
+                error = %err,
+                "post-gap reconciliation REST fetch failed; continuing"
+            );
+            return;
+        }
+    };
+
+    let (status, body) = match decode_http_response(
+        &raw,
+        MAX_RECONCILE_RESPONSE_BYTES,
+        "Discord reconcile messages response",
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            warn!(
+                channel_id = %channel_id,
+                gap_duration_ms,
+                error = %err,
+                "post-gap reconciliation HTTP decode failed; continuing"
+            );
+            return;
+        }
+    };
+    if status != 200 {
+        warn!(
+            channel_id = %channel_id,
+            gap_duration_ms,
+            http_status = status,
+            "post-gap reconciliation REST endpoint returned non-200; continuing"
+        );
+        return;
+    }
+
+    let messages: Vec<DiscordMessage> = match serde_json::from_slice(&body) {
+        Ok(msgs) => msgs,
+        Err(err) => {
+            warn!(
+                channel_id = %channel_id,
+                gap_duration_ms,
+                error = %err,
+                "post-gap reconciliation JSON parse failed; continuing"
+            );
+            return;
+        }
+    };
+
+    let scanned = messages.len();
+    // Discord returns newest-first; sort chronologically (oldest-first) for inbox ordering.
+    let mut ordered: Vec<(DateTime<Utc>, DiscordMessage)> = messages
+        .into_iter()
+        .rev()
+        .filter_map(|mut msg| {
+            let ts = DateTime::parse_from_rfc3339(&msg.timestamp)
+                .ok()?
+                .with_timezone(&Utc);
+            if msg.guild_id.is_none() {
+                msg.guild_id = cfg.filter.guild_id.clone();
+            }
+            Some((ts, msg))
+        })
+        .collect();
+    ordered.sort_by_key(|(ts, _)| *ts);
+
+    let mut synthesized = 0usize;
+    let mut duplicates = 0usize;
+    let mut dropped = 0usize;
+
+    for (ts, msg) in ordered {
+        if ts < window_start {
+            continue;
+        }
+        let is_trusted_human = !msg.author.bot
+            && cfg
+                .filter
+                .trusted_senders
+                .iter()
+                .any(|id| id == &msg.author.id);
+        if !is_trusted_human || !cfg.filter.matches(&msg) {
+            continue;
+        }
+        match inbox.append_message_bounded_with_reconciled(&msg, true) {
+            Ok(AppendOutcome::Appended(ev)) => {
+                synthesized += 1;
+                info!(
+                    offset = ev.offset,
+                    message_id = %ev.message_id,
+                    author_id = %ev.author_id,
+                    reconciled = true,
+                    "synthesized reconciled mention into inbox"
+                );
+                if let Err(err) = send_notify(&cfg.state_dir).await {
+                    warn!(error = %err, "failed to send UDS notify for reconciled mention");
+                }
+            }
+            Ok(AppendOutcome::Duplicate) => {
+                duplicates += 1;
+            }
+            Ok(AppendOutcome::DroppedCap) => {
+                dropped += 1;
+            }
+            Err(err) => {
+                warn!(
+                    message_id = %msg.id,
+                    error = %err,
+                    "failed to append reconciled mention to inbox"
+                );
+            }
+        }
+    }
+
+    info!(
+        channel_id = %channel_id,
+        window_start = %window_start.to_rfc3339(),
+        ready_at = %ready_at.to_rfc3339(),
+        gap_duration_ms,
+        scanned,
+        synthesized,
+        duplicates,
+        dropped,
+        "post-gap reconciliation complete"
+    );
 }
 
 #[cfg(test)]
@@ -1325,6 +1630,7 @@ mod tests {
             seq: 12,
             resume_gateway_url: Some("wss://evil.attacker.example".to_string()),
             recent_message_ids: vec![],
+            last_event_at: None,
         });
         assert!(st.should_resume());
         assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
@@ -1359,6 +1665,7 @@ mod tests {
                 seq: 3,
                 resume_gateway_url: None,
                 recent_message_ids: vec![],
+                last_event_at: None,
             },
         )
         .unwrap();
@@ -1648,6 +1955,7 @@ mod tests {
             },
             allow_insecure_ws: true,
             proxy_url: None,
+            discord_api_base: None,
         };
 
         let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
@@ -1705,6 +2013,7 @@ mod tests {
             },
             allow_insecure_ws: true,
             proxy_url: None,
+            discord_api_base: None,
         }
     }
 

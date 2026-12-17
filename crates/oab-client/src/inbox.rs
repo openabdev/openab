@@ -61,6 +61,10 @@ pub struct AckResult {
     pub clamped: bool,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InboxEvent {
     pub offset: u64,
@@ -73,6 +77,8 @@ pub struct InboxEvent {
     pub author_username: Option<String>,
     pub message_id: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reconciled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -124,6 +130,7 @@ pub struct InboxWriter {
     limits: InboxLimits,
     recent_ids: VecDeque<String>,
     recent_id_set: HashSet<String>,
+    last_event_timestamp: Option<String>,
 }
 
 impl InboxWriter {
@@ -148,9 +155,11 @@ impl InboxWriter {
             limits,
             recent_ids: VecDeque::new(),
             recent_id_set: HashSet::new(),
+            last_event_timestamp: None,
         };
         if let Ok(existing) = read_inbox_events(&path, 0, None) {
             for ev in existing {
+                writer.last_event_timestamp = Some(ev.timestamp);
                 writer.record_seen_id(ev.message_id);
             }
         }
@@ -195,10 +204,23 @@ impl InboxWriter {
         self.next_offset
     }
 
+    pub fn last_event_timestamp(&self) -> Option<&str> {
+        self.last_event_timestamp.as_deref()
+    }
+
     /// Append a matched message to the inbox. Returns `AppendOutcome::DroppedCap`
     /// if dropped due to inbox capacity backpressure after attempting acked-event compaction,
     /// or `AppendOutcome::Duplicate` if `msg.id` was already recorded.
     pub fn append_message_bounded(&mut self, msg: &DiscordMessage) -> Result<AppendOutcome> {
+        self.append_message_bounded_with_reconciled(msg, false)
+    }
+
+    /// Append a matched message to the inbox with an explicit `reconciled` flag.
+    pub fn append_message_bounded_with_reconciled(
+        &mut self,
+        msg: &DiscordMessage,
+        reconciled: bool,
+    ) -> Result<AppendOutcome> {
         if !msg.id.is_empty() && self.recent_id_set.contains(&msg.id) {
             return Ok(AppendOutcome::Duplicate);
         }
@@ -230,13 +252,14 @@ impl InboxWriter {
         let content = truncate_utf8(&msg.content, self.limits.max_content_bytes);
         let event = InboxEvent {
             offset: self.next_offset,
-            timestamp,
+            timestamp: timestamp.clone(),
             guild_id: msg.guild_id.clone(),
             channel_id: msg.channel_id.clone(),
             author_id: msg.author.id.clone(),
             author_username: msg.author.username.clone(),
             message_id: msg.id.clone(),
             content,
+            reconciled,
         };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
@@ -254,6 +277,7 @@ impl InboxWriter {
             }
         }
         let written_bytes = self.append_line_raw(&line)?;
+        self.last_event_timestamp = Some(timestamp);
         self.record_seen_id(msg.id.clone());
         self.next_offset += 1;
         self.event_count += 1;

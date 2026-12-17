@@ -1889,3 +1889,538 @@ async fn e2e_1701_daemon_logs_pid_and_flushes_session_on_sigterm() {
 
     server.abort();
 }
+
+async fn spawn_mock_discord_rest(
+    messages_json: serde_json::Value,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let body = serde_json::to_string(&messages_json).unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let tx = tx.clone();
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let _ = tx.send(first_line);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (addr, rx, handle)
+}
+
+fn make_daemon_cfg(
+    state_dir: &TempDir,
+    gateway_url: String,
+    rest_addr: std::net::SocketAddr,
+    trusted_senders: Vec<String>,
+) -> oab_client::gateway::DaemonConfig {
+    oab_client::gateway::DaemonConfig {
+        gateway_url,
+        token: oab_client::token::SecretToken::new("bot-tok".to_string()).unwrap(),
+        filter: oab_client::filter::MentionFilter {
+            bot_id: "bot-123".to_string(),
+            guild_id: Some("guild-1".to_string()),
+            channel_id: Some("chan-1".to_string()),
+            role_id: None,
+            allow_dm: false,
+            allow_all_scopes: false,
+            allow_all_authors: false,
+            allowed_authors: vec![],
+            trusted_bots: vec![],
+            trusted_senders,
+        },
+        state_dir: state_dir.path().to_path_buf(),
+        backoff: oab_client::gateway::BackoffConfig {
+            min_backoff_ms: 20,
+            max_backoff_ms: 100,
+            invalid_session_jitter_min_ms: 20,
+            invalid_session_jitter_max_ms: 20,
+        },
+        allow_insecure_ws: true,
+        proxy_url: None,
+        discord_api_base: Some(format!("http://{rest_addr}/api/v10")),
+    }
+}
+
+#[tokio::test]
+async fn e2e_1708_first_startup_identify_performs_no_reconciliation() {
+    let state_dir = TempDir::new().unwrap();
+    let (rest_addr, mut rest_rx, rest_handle) = spawn_mock_discord_rest(json!([])).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let gw = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f["op"], 2, "expected op 2 IDENTIFY on first startup");
+        ws.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-init", "resume_gateway_url": format!("ws://{gw_addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = ready_tx.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg = make_daemon_cfg(&state_dir, gateway_url, rest_addr, vec!["trusted-1".into()]);
+    let daemon = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        rest_rx.try_recv().is_err(),
+        "first startup IDENTIFY must NOT trigger reconciliation REST call"
+    );
+
+    daemon.abort();
+    gw.abort();
+    rest_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_1708_valid_session_resumes_without_identify_or_reconcile() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let state_dir = TempDir::new().unwrap();
+    let (rest_addr, mut rest_rx, rest_handle) = spawn_mock_discord_rest(json!([])).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+    let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let gw = tokio::spawn(async move {
+        // Session 1: IDENTIFY -> READY -> normal close
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f1: Value =
+            serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f1["op"], 2);
+        ws1.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-valid", "resume_gateway_url": format!("ws://{gw_addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = ws1
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "transient drop".into(),
+            })))
+            .await;
+
+        // Session 2: must send op 6 RESUME (NOT op 2 IDENTIFY), receive RESUMED
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f2: Value =
+            serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f2["op"], 6, "expected op 6 RESUME, got {f2}");
+        assert_eq!(f2["d"]["session_id"], "sess-valid");
+        assert_eq!(f2["d"]["seq"], 1);
+        ws2.send(Message::Text(
+            json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = resumed_tx.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg = make_daemon_cfg(&state_dir, gateway_url, rest_addr, vec!["trusted-1".into()]);
+    let daemon = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), resumed_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(
+        rest_rx.try_recv().is_err(),
+        "successful RESUME must NOT trigger reconciliation REST call"
+    );
+
+    daemon.abort();
+    gw.abort();
+    rest_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_1708_rejected_resume_falls_back_to_identify_and_reconciles() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let state_dir = TempDir::new().unwrap();
+    let now = chrono::Utc::now();
+    let missed_ts = (now + chrono::Duration::milliseconds(15)).to_rfc3339();
+    let (rest_addr, mut rest_rx, rest_handle) = spawn_mock_discord_rest(json!([
+        {
+            "id": "m-gap-1",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-1", "username": "alice", "bot": false},
+            "content": "missed during gap <@bot-123>",
+            "timestamp": missed_ts,
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        }
+    ]))
+    .await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let gw = tokio::spawn(async move {
+        // 1. Initial IDENTIFY -> READY -> drop
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f1: Value =
+            serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f1["op"], 2);
+        ws1.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-1", "resume_gateway_url": format!("ws://{gw_addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = ws1
+            .send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "drop".into(),
+            })))
+            .await;
+
+        // 2. Reconnect sends RESUME -> rejected with op 9 (d: false)
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f2: Value =
+            serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f2["op"], 6, "expected op 6 RESUME");
+        ws2.send(Message::Text(json!({"op": 9, "d": false}).to_string()))
+            .await
+            .unwrap();
+
+        // 3. Fallback sends fresh IDENTIFY -> READY -> triggers reconciliation
+        let (tcp3, _) = listener.accept().await.unwrap();
+        let mut ws3 = accept_async(tcp3).await.unwrap();
+        ws3.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f3: Value =
+            serde_json::from_str(ws3.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f3["op"], 2, "expected op 2 IDENTIFY after op 9 false");
+        ws3.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-2", "resume_gateway_url": format!("ws://{gw_addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = done_tx.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg = make_daemon_cfg(&state_dir, gateway_url, rest_addr, vec!["trusted-1".into()]);
+    let daemon = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let rest_line = tokio::time::timeout(Duration::from_secs(5), rest_rx.recv())
+        .await
+        .expect("expected reconciliation REST call after post-gap IDENTIFY")
+        .unwrap();
+    assert!(
+        rest_line.starts_with("GET /api/v10/channels/chan-1/messages?limit=50 "),
+        "unexpected REST request: {rest_line}"
+    );
+
+    // Wait briefly for inbox write
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let events = oab_client::inbox::read_unread(state_dir.path(), 0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].message_id, "m-gap-1");
+    assert!(
+        events[0].reconciled,
+        "synthesized event must be marked reconciled"
+    );
+
+    daemon.abort();
+    gw.abort();
+    rest_handle.abort();
+}
+
+#[tokio::test]
+async fn e2e_1708_reconciliation_filters_trusted_dedupes_and_respects_window() {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    let state_dir = TempDir::new().unwrap();
+    let now = chrono::Utc::now();
+
+    // Seed an existing inbox event (m-already) + persisted session so daemon attempts RESUME first.
+    {
+        let mut writer = oab_client::inbox::InboxWriter::open(state_dir.path()).unwrap();
+        let existing_msg = oab_client::filter::DiscordMessage {
+            id: "m-already".into(),
+            channel_id: "chan-1".into(),
+            guild_id: Some("guild-1".into()),
+            author: oab_client::filter::DiscordUser {
+                id: "trusted-1".into(),
+                username: Some("alice".into()),
+                bot: false,
+            },
+            content: "already <@bot-123>".into(),
+            timestamp: (now - chrono::Duration::minutes(10)).to_rfc3339(),
+            mentions: vec![oab_client::filter::DiscordUser {
+                id: "bot-123".into(),
+                username: None,
+                bot: true,
+            }],
+            mention_roles: vec![],
+        };
+        writer.append_message_bounded(&existing_msg).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+
+    oab_client::gateway::save_gateway_session(
+        state_dir.path(),
+        &oab_client::gateway::PersistedGatewaySession {
+            session_id: "sess-prev".into(),
+            seq: 10,
+            resume_gateway_url: Some(gateway_url.clone()),
+            recent_message_ids: vec!["m-already".into()],
+            last_event_at: Some((now - chrono::Duration::minutes(10)).to_rfc3339()),
+        },
+    )
+    .unwrap();
+
+    // Mock REST returns newest-first (like Discord API), with guild_id omitted.
+    let (rest_addr, mut rest_rx, rest_handle) = spawn_mock_discord_rest(json!([
+        {
+            "id": "m-missed-2",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-2", "username": "bob", "bot": false},
+            "content": "second missed <@bot-123>",
+            "timestamp": (now - chrono::Duration::minutes(2)).to_rfc3339(),
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        },
+        {
+            "id": "m-untrusted",
+            "channel_id": "chan-1",
+            "author": {"id": "untrusted-99", "username": "eve", "bot": false},
+            "content": "untrusted <@bot-123>",
+            "timestamp": (now - chrono::Duration::minutes(3)).to_rfc3339(),
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        },
+        {
+            "id": "m-chatter",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-1", "username": "alice", "bot": false},
+            "content": "just chatting without mention",
+            "timestamp": (now - chrono::Duration::minutes(4)).to_rfc3339(),
+            "mentions": [],
+            "mention_roles": []
+        },
+        {
+            "id": "m-missed-1",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-1", "username": "alice", "bot": false},
+            "content": "first missed <@bot-123>",
+            "timestamp": (now - chrono::Duration::minutes(5)).to_rfc3339(),
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        },
+        {
+            "id": "m-already",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-1", "username": "alice", "bot": false},
+            "content": "already <@bot-123>",
+            "timestamp": (now - chrono::Duration::minutes(10)).to_rfc3339(),
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        },
+        {
+            "id": "m-too-old",
+            "channel_id": "chan-1",
+            "author": {"id": "trusted-1", "username": "alice", "bot": false},
+            "content": "too old <@bot-123>",
+            "timestamp": (now - chrono::Duration::minutes(75)).to_rfc3339(),
+            "mentions": [{"id": "bot-123", "bot": true}],
+            "mention_roles": []
+        }
+    ]))
+    .await;
+
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let gw = tokio::spawn(async move {
+        // 1. Daemon sends RESUME -> server rejects with close 4009
+        let (tcp1, _) = listener.accept().await.unwrap();
+        let mut ws1 = accept_async(tcp1).await.unwrap();
+        ws1.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f1: Value =
+            serde_json::from_str(ws1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f1["op"], 6);
+        let _ = ws1
+            .send(Message::Close(Some(CloseFrame {
+                code: 4009u16.into(),
+                reason: "session timed out".into(),
+            })))
+            .await;
+
+        // 2. Daemon falls back to IDENTIFY -> READY -> reconciliation
+        let (tcp2, _) = listener.accept().await.unwrap();
+        let mut ws2 = accept_async(tcp2).await.unwrap();
+        ws2.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f2: Value =
+            serde_json::from_str(ws2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f2["op"], 2);
+        ws2.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-new", "resume_gateway_url": format!("ws://{gw_addr}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = done_tx.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg = make_daemon_cfg(
+        &state_dir,
+        gateway_url,
+        rest_addr,
+        vec!["trusted-1".into(), "trusted-2".into()],
+    );
+    let daemon = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg).await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), rest_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let events = oab_client::inbox::read_unread(state_dir.path(), 0).unwrap();
+    assert_eq!(
+        events.len(),
+        3,
+        "expected m-already + 2 reconciled events, got: {events:?}"
+    );
+    assert_eq!(events[0].message_id, "m-already");
+    assert!(!events[0].reconciled);
+    assert_eq!(events[1].message_id, "m-missed-1");
+    assert!(events[1].reconciled);
+    assert_eq!(events[2].message_id, "m-missed-2");
+    assert!(events[2].reconciled);
+
+    daemon.abort();
+    gw.abort();
+    rest_handle.abort();
+}

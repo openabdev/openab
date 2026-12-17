@@ -119,6 +119,7 @@ mod tests {
             author_username: Some("someone".to_string()),
             message_id: "m1".to_string(),
             content: "hi".to_string(),
+            reconciled: false,
         }
     }
 

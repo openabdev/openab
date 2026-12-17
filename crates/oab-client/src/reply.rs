@@ -328,6 +328,17 @@ async fn discord_post(
     body: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<Vec<u8>> {
+    discord_request("POST", token, url, body, proxy_url, MAX_RESPONSE_BYTES).await
+}
+
+pub(crate) async fn discord_request(
+    method: &str,
+    token: &SecretToken,
+    url: &str,
+    body: Option<&str>,
+    proxy_url: Option<&str>,
+    max_response_bytes: usize,
+) -> Result<Vec<u8>> {
     let https = url.starts_with("https://");
     let (host, port) = proxy::url_host_port(url)?;
     if !https && !is_loopback_host(&host) {
@@ -366,10 +377,11 @@ async fn discord_post(
             ),
             b,
         ),
-        None => ("content-length: 0\r\n".to_string(), ""),
+        None if method.eq_ignore_ascii_case("POST") => ("content-length: 0\r\n".to_string(), ""),
+        None => (String::new(), ""),
     };
     let request = format!(
-        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bot {}\r\n{}user-agent: oab-client (https://github.com/openabdev/openab)\r\nconnection: close\r\n\r\n{}",
+        "{method} {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bot {}\r\n{}user-agent: oab-client (https://github.com/openabdev/openab)\r\nconnection: close\r\n\r\n{}",
         token.as_str(),
         content_headers,
         payload
@@ -389,10 +401,10 @@ async fn discord_post(
                 Ok(r) => r.context("TLS handshake with Discord failed")?,
                 Err(_) => bail!("timed out during TLS handshake with Discord"),
             };
-            exchange_on(&mut tls, &request).await
+            exchange_on(&mut tls, &request, max_response_bytes).await
         } else {
             let mut plain = stream;
-            exchange_on(&mut plain, &request).await
+            exchange_on(&mut plain, &request, max_response_bytes).await
         }
     };
     match tokio::time::timeout(std::time::Duration::from_secs(30), exchange).await {
@@ -402,7 +414,7 @@ async fn discord_post(
 }
 
 /// Write the request and read the capped response on an open stream.
-async fn exchange_on<S>(stream: &mut S, request: &str) -> Result<Vec<u8>>
+async fn exchange_on<S>(stream: &mut S, request: &str, max_response_bytes: usize) -> Result<Vec<u8>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -417,8 +429,8 @@ where
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > MAX_RESPONSE_BYTES {
-                    bail!("Discord response exceeds {MAX_RESPONSE_BYTES} bytes");
+                if raw.len() > max_response_bytes {
+                    bail!("Discord response exceeds {max_response_bytes} bytes");
                 }
             }
             Err(e) => {
@@ -475,7 +487,11 @@ async fn post_reply(
 /// anything else is an error that names the HTTP status only (the body may
 /// carry API detail but never token material). The body may be framed by
 /// Content-Length or chunked transfer-encoding (Discord's edge uses both).
-pub fn parse_post_response(raw: &[u8]) -> Result<String> {
+pub(crate) fn decode_http_response(
+    raw: &[u8],
+    max_bytes: usize,
+    label: &str,
+) -> Result<(u32, Vec<u8>)> {
     let (head_end, term_len) =
         crate::http1::find_header_end(raw).context("Discord response has no header terminator")?;
     let head = std::str::from_utf8(&raw[..head_end]).context("Discord response head not UTF-8")?;
@@ -487,9 +503,6 @@ pub fn parse_post_response(raw: &[u8]) -> Result<String> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .context("Discord response has a malformed status line")?;
-    if status != 200 && status != 201 {
-        bail!("Discord refused the reply (HTTP {status})");
-    }
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
     for line in lines {
@@ -506,15 +519,24 @@ pub fn parse_post_response(raw: &[u8]) -> Result<String> {
     }
     let body_bytes = &raw[head_end + term_len..];
     let body_vec = if chunked {
-        crate::http1::decode_chunked(body_bytes, MAX_RESPONSE_BYTES, "Discord reply response")?
+        crate::http1::decode_chunked(body_bytes, max_bytes, label)?
     } else if let Some(len) = content_length {
         if body_bytes.len() < len {
-            bail!("Discord reply response body is truncated");
+            bail!("{label} body is truncated");
         }
         body_bytes[..len].to_vec()
     } else {
         body_bytes.to_vec()
     };
+    Ok((status, body_vec))
+}
+
+pub fn parse_post_response(raw: &[u8]) -> Result<String> {
+    let (status, body_vec) =
+        decode_http_response(raw, MAX_RESPONSE_BYTES, "Discord reply response")?;
+    if status != 200 && status != 201 {
+        bail!("Discord refused the reply (HTTP {status})");
+    }
     let body: serde_json::Value =
         serde_json::from_slice(&body_vec).context("Discord reply response body is not JSON")?;
     body.get("id")
@@ -696,6 +718,7 @@ mod tests {
             author_username: Some("someone".to_string()),
             message_id: "m7".to_string(),
             content: "ping".to_string(),
+            reconciled: false,
         };
         std::fs::write(
             inbox_path(&dir),
@@ -801,6 +824,7 @@ mod tests {
             author_username: Some("owner".to_string()),
             message_id: "m7".to_string(),
             content: "ping".to_string(),
+            reconciled: false,
         };
         std::fs::write(
             inbox_path(&dir),
