@@ -64,13 +64,10 @@ async fn spike_host_ingress_gate_rejects_untrusted_sender() {
     let dir = tempfile::tempdir().unwrap();
     let mut inbox = InboxWriter::open(dir.path()).unwrap();
 
-    let mut host = SpikePluginHost::spawn(
-        spike_bin(),
-        &["--author-id", "other-user"],
-        &HashMap::new(),
-    )
-    .await
-    .unwrap();
+    let mut host =
+        SpikePluginHost::spawn(spike_bin(), &["--author-id", "other-user"], &HashMap::new())
+            .await
+            .unwrap();
     let _ = host.handshake().await.unwrap();
 
     let trusted = vec!["user-42".to_string()];
