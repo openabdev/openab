@@ -1,4 +1,4 @@
-use oab_client::inbox::{InboxLimits, InboxWriter, INBOX_FILE};
+use oab_client::inbox::{read_unread, InboxLimits, InboxWriter, INBOX_FILE};
 use oab_client::plugin_spike::{IngressOutcome, SpikePluginHost, PROTOCOL_VERSION};
 use std::collections::HashMap;
 use std::path::Path;
@@ -74,7 +74,7 @@ async fn spike_host_ingress_gate_rejects_untrusted_sender() {
     let outcome = host.handle_next_event(&mut inbox, &trusted).await.unwrap();
     assert_eq!(outcome, IngressOutcome::RejectedUntrusted);
     assert!(
-        inbox.read_unread(0).unwrap().is_empty(),
+        read_unread(dir.path(), 0).unwrap().is_empty(),
         "untrusted ingress event must not be appended to inbox"
     );
 
