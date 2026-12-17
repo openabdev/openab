@@ -1090,7 +1090,6 @@ async fn run_single_session(
                     if is_non_resumable_close(&frame) {
                         warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
                         state.on_invalid_session(false);
-                        state.resume_gateway_url = None;
                         checkpoint.reset();
                         clear_gateway_session(&cfg.state_dir);
                     }
@@ -1277,7 +1276,6 @@ async fn run_single_session(
                                 "non-resumable gateway close code; clearing persisted session for fresh IDENTIFY"
                             );
                             state.on_invalid_session(false);
-                            state.resume_gateway_url = None;
                             checkpoint.reset();
                             clear_gateway_session(&cfg.state_dir);
                         } else {
