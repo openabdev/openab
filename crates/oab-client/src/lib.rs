@@ -6,6 +6,7 @@ pub mod hook;
 pub mod http1;
 pub mod inbox;
 pub mod lock;
+pub mod plugin_spike;
 pub mod proxy;
 pub mod reply;
 pub mod tls;

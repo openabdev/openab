@@ -11,6 +11,11 @@ description = "Per-agent chat-platform client (Discord x Muse PoC)"
 name = "oab-client"
 path = "src/main.rs"
 
+# Runnable out-of-tree adapter spike for openabdev/openab#1706 (design validation only).
+[[bin]]
+name = "oab-adapter-discord-spike"
+path = "src/bin/oab_adapter_discord_spike.rs"
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
