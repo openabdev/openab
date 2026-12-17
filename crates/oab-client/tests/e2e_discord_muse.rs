@@ -862,7 +862,7 @@ async fn e2e_f7_gateway_resilience_pre_hello_close_zero_hb_and_malformed_frame()
 }
 
 #[tokio::test]
-async fn e2e_er1_reconnect_op7_op9_true_then_false_switches_resume_url_and_delivers() {
+async fn e2e_er1_reconnect_op7_op9_true_then_false_falls_back_to_base_url_and_delivers() {
     let state_dir = TempDir::new().unwrap();
     let token_file = make_token_file(&state_dir, "mock-tok-er1");
 
@@ -946,8 +946,8 @@ async fn e2e_er1_reconnect_op7_op9_true_then_false_switches_resume_url_and_deliv
             .await
             .unwrap();
 
-        // Session 4 on resume_listener: fresh IDENTIFY (op 2) -> READY -> MESSAGE_CREATE
-        let (tcp4, _) = resume_listener.accept().await.unwrap();
+        // Session 4 on base_listener: fresh IDENTIFY (op 2) -> READY -> MESSAGE_CREATE
+        let (tcp4, _) = base_listener.accept().await.unwrap();
         let mut ws4 = accept_async(tcp4).await.unwrap();
         ws4.send(Message::Text(
             json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),

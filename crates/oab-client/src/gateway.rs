@@ -507,6 +507,7 @@ impl GatewayState {
         if !resumable {
             self.session_id = None;
             self.seq = None;
+            self.resume_gateway_url = None;
         }
     }
 
@@ -1089,7 +1090,6 @@ async fn run_single_session(
                     if is_non_resumable_close(&frame) {
                         warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
                         state.on_invalid_session(false);
-                        state.resume_gateway_url = None;
                         checkpoint.reset();
                         clear_gateway_session(&cfg.state_dir);
                     }
@@ -1276,7 +1276,6 @@ async fn run_single_session(
                                 "non-resumable gateway close code; clearing persisted session for fresh IDENTIFY"
                             );
                             state.on_invalid_session(false);
-                            state.resume_gateway_url = None;
                             checkpoint.reset();
                             clear_gateway_session(&cfg.state_dir);
                         } else {
@@ -1725,7 +1724,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_session_false_clears_session_and_uses_resume_gateway_url() {
+    fn invalid_session_false_clears_session_and_resume_gateway_url() {
         let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
         st.on_ready(
             "sess-123".to_string(),
@@ -1738,15 +1737,13 @@ mod tests {
             "wss://gateway-us-east1.discord.gg/?v=10&encoding=json"
         );
 
-        // op 9 with d == false clears session_id & seq, but keeps resume_gateway_url
+        // op 9 with d == false clears session_id, seq, and resume_gateway_url for fresh IDENTIFY
         st.on_invalid_session(false);
         assert!(!st.should_resume());
         assert_eq!(st.session_id, None);
         assert_eq!(st.seq, None);
-        assert_eq!(
-            st.connect_url(),
-            "wss://gateway-us-east1.discord.gg/?v=10&encoding=json"
-        );
+        assert_eq!(st.resume_gateway_url, None);
+        assert_eq!(st.connect_url(), DEFAULT_GATEWAY_URL);
 
         let tok = SecretToken::new("tok".to_string()).unwrap();
         let payload = st.build_auth_payload(&tok);
@@ -1757,11 +1754,18 @@ mod tests {
     #[test]
     fn invalid_session_true_preserves_session_for_resume() {
         let mut st = GatewayState::new(DEFAULT_GATEWAY_URL.to_string(), BackoffConfig::default());
-        st.on_ready("sess-123".to_string(), None);
+        st.on_ready(
+            "sess-123".to_string(),
+            Some("wss://gateway-us-east1.discord.gg".to_string()),
+        );
         st.on_seq(Some(7));
 
         st.on_invalid_session(true);
         assert!(st.should_resume());
+        assert_eq!(
+            st.connect_url(),
+            "wss://gateway-us-east1.discord.gg/?v=10&encoding=json"
+        );
 
         let tok = SecretToken::new("tok".to_string()).unwrap();
         let payload = st.build_auth_payload(&tok);
