@@ -3,22 +3,83 @@ name: Auto Triage
 on:
   issues:
     types: [opened]
+  pull_request_target:
+    types: [opened]
 
 permissions:
   issues: write
+  pull-requests: write
 
 jobs:
   auto-triage:
     runs-on: ubuntu-latest
     steps:
-      - name: Add p2 label
+      - name: Evaluate community submission gate
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association || github.event.pull_request.author_association }}
+          AUTHOR_LOGIN: ${{ github.event.issue.user.login || github.event.pull_request.user.login }}
+          INSIDER_ALLOWLIST: "ttmuse chaodu-agent pahud thepagent github-actions[bot] dependabot[bot] renovate[bot]"
+        run: |
+          set -euo pipefail
+          set -f
+
+          is_insider=false
+          case "${AUTHOR_ASSOCIATION:-}" in
+            OWNER|MEMBER|COLLABORATOR)
+              is_insider=true
+              ;;
+          esac
+
+          if [ "$is_insider" = "false" ] && [ -n "${AUTHOR_LOGIN:-}" ]; then
+            for allowed in $INSIDER_ALLOWLIST; do
+              if [ "$AUTHOR_LOGIN" = "$allowed" ]; then
+                is_insider=true
+                break
+              fi
+            done
+          fi
+
+          mode="noop"
+          if [ "${EVENT_ACTION:-}" = "opened" ]; then
+            if [ "$is_insider" = "true" ]; then
+              if [ "${EVENT_NAME:-}" = "issues" ]; then
+                mode="intake"
+              else
+                mode="noop"
+              fi
+            else
+              mode="needs-review"
+            fi
+          fi
+
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "Gate result: event=${EVENT_NAME:-}, action=${EVENT_ACTION:-}, association=${AUTHOR_ASSOCIATION:-}, login=${AUTHOR_LOGIN:-}, insider=${is_insider}, mode=${mode}"
+
+      - name: Add needs-review label
+        if: steps.gate.outputs.mode == 'needs-review'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          ITEM_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
         run: |
-          gh issue edit "$ISSUE_NUMBER" --add-label "p2" --repo "${{ github.repository }}"
+          set -euo pipefail
+          gh api "repos/${REPO}/issues/${ITEM_NUMBER}/labels" -X POST -f "labels[]=needs-review" > /dev/null
+
+      - name: Add p2 label
+        if: steps.gate.outputs.mode == 'intake'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ITEM_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/issues/${ITEM_NUMBER}/labels" -X POST -f "labels[]=p2" > /dev/null
 
       - name: Add issue to Muse Board (Project #2)
+        if: steps.gate.outputs.mode == 'intake'
         env:
           GH_TOKEN: ${{ secrets.MUSE_BOARD_TOKEN }}
           ISSUE_NODE_ID: ${{ github.event.issue.node_id }}
@@ -31,6 +92,16 @@ jobs:
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "::warning::MUSE_BOARD_TOKEN is not configured; skipping Muse Board (Project #2) sync."
+            exit 0
+          fi
+
+          EXISTING_ITEM_ID=$(gh api graphql \
+            -f query='query($nodeId: ID!) { node(id: $nodeId) { ... on Issue { projectItems(first: 20) { nodes { id project { id } } } } } }' \
+            -f nodeId="$ISSUE_NODE_ID" \
+            --jq '.data.node.projectItems.nodes // []' | jq -r --arg pid "$PROJECT_ID" 'first(.[] | select(.project.id == $pid) | .id) // ""')
+
+          if [ -n "$EXISTING_ITEM_ID" ]; then
+            echo "Issue $ISSUE_NODE_ID is already in Project $PROJECT_ID (item $EXISTING_ITEM_ID); skipping Board sync."
             exit 0
           fi
 
