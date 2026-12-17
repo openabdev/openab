@@ -1780,26 +1780,32 @@ async fn e2e_1701_daemon_logs_pid_and_flushes_session_on_sigterm() {
         ))
         .await
         .unwrap();
+        // Send a non-immediate-persist dispatch (s=2) followed by an op 1 heartbeat
+        // request. Receiving the client's op 1 reply proves s=2 was processed in memory
+        // while gateway_session.json is still at seq=1 (below stride=25 and interval=2s).
         ws.send(Message::Text(
             json!({
                 "op": 0,
                 "s": 2,
-                "t": "MESSAGE_CREATE",
-                "d": {
-                    "id": "msg-sigterm-1",
-                    "channel_id": "chan-1",
-                    "guild_id": "guild-1",
-                    "author": {"id": "user-1", "username": "alice", "bot": false},
-                    "content": "<@bot-123> hello before sigterm",
-                    "timestamp": "2026-12-16T00:00:00Z",
-                    "mentions": [{"id": "bot-123"}],
-                    "mention_roles": []
-                }
+                "t": "TYPING_START",
+                "d": {}
             })
             .to_string(),
         ))
         .await
         .unwrap();
+        ws.send(Message::Text(json!({"op": 1}).to_string()))
+            .await
+            .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["op"] == 1 {
+                    assert_eq!(v["d"], 2);
+                    break;
+                }
+            }
+        }
         let _ = ready_tx.send(());
         // Keep connection open until client terminates on SIGTERM.
         while let Some(Ok(_)) = ws.next().await {}
@@ -1833,21 +1839,17 @@ async fn e2e_1701_daemon_logs_pid_and_flushes_session_on_sigterm() {
     let pid = daemon.0.id();
     tokio::time::timeout(Duration::from_secs(10), ready_rx)
         .await
-        .expect("timed out waiting for READY + MESSAGE_CREATE")
+        .expect("timed out waiting for READY + s=2 heartbeat ack")
         .unwrap();
 
-    // Wait briefly so the daemon appends the mention to inbox before SIGTERM.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while oab_client::inbox::read_unread(state_dir.path(), 0)
-        .unwrap_or_default()
-        .is_empty()
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for inbox append"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // Verify gateway_session.json is still at seq=1 before SIGTERM so the post-SIGTERM
+    // seq=2 assertion isolates the signal-flush path alone.
+    let pre_sigterm = oab_client::gateway::load_gateway_session(state_dir.path())
+        .expect("expected READY to persist seq=1");
+    assert_eq!(
+        pre_sigterm.seq, 1,
+        "seq=2 must not be persisted before SIGTERM"
+    );
 
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     assert_eq!(rc, 0, "failed to send SIGTERM to daemon pid {pid}");

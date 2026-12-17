@@ -26,6 +26,8 @@ pub const GATEWAY_SESSION_FILE: &str = "gateway_session.json";
 const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
 const SESSION_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const SESSION_PERSIST_SEQ_STRIDE: u64 = 25;
+const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
@@ -475,7 +477,79 @@ pub struct DaemonConfig {
 enum SessionExit {
     ReconnectImmediately,
     ReconnectWithDelay(Duration),
-    Backoff,
+    Backoff { established: bool },
+    BackpressureBackoff,
+}
+
+enum DispatchOutcome {
+    Continue {
+        immediate_persist: bool,
+        established: bool,
+    },
+    BackpressureReconnect,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct DaemonTestHooks {
+    tls_connector: Option<tokio_tungstenite::Connector>,
+    hello_timeout: Option<Duration>,
+    inbox_limits: Option<crate::inbox::InboxLimits>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_HOOKS: DaemonTestHooks;
+}
+
+fn test_tls_connector() -> Option<tokio_tungstenite::Connector> {
+    #[cfg(test)]
+    {
+        TEST_HOOKS
+            .try_with(|h| h.tls_connector.clone())
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+fn hello_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        TEST_HOOKS
+            .try_with(|h| h.hello_timeout)
+            .ok()
+            .flatten()
+            .unwrap_or(DEFAULT_HELLO_TIMEOUT)
+    }
+    #[cfg(not(test))]
+    {
+        DEFAULT_HELLO_TIMEOUT
+    }
+}
+
+fn open_daemon_inbox(state_dir: &Path) -> Result<InboxWriter> {
+    #[cfg(test)]
+    {
+        if let Ok(Some(limits)) = TEST_HOOKS.try_with(|h| h.inbox_limits) {
+            return InboxWriter::open_with_limits(state_dir, limits);
+        }
+    }
+    InboxWriter::open(state_dir)
+}
+
+fn record_session_failure(consecutive_errors: &mut u32, state: &mut GatewayState) {
+    *consecutive_errors = consecutive_errors.saturating_add(1);
+    if *consecutive_errors >= 3 && state.resume_gateway_url.is_some() {
+        warn!(
+            consecutive_errors = *consecutive_errors,
+            "repeated gateway errors on resume_gateway_url; falling back to base gateway URL"
+        );
+        state.resume_gateway_url = None;
+    }
 }
 
 #[derive(Clone)]
@@ -515,18 +589,17 @@ impl DaemonShutdown {
 
 pub async fn run_daemon(cfg: DaemonConfig) -> Result<()> {
     let shutdown = DaemonShutdown::install()?;
-    run_daemon_inner(cfg, shutdown, None).await
+    run_daemon_inner(cfg, shutdown).await
 }
 
 pub(crate) async fn run_daemon_inner(
     cfg: DaemonConfig,
     mut shutdown: DaemonShutdown,
-    tls_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<()> {
     cfg.filter.validate()?;
     validate_gateway_url(&cfg.gateway_url, cfg.allow_insecure_ws)?;
     let _daemon_lock = DaemonLock::acquire(&cfg.state_dir)?;
-    let mut inbox = InboxWriter::open(&cfg.state_dir)?;
+    let mut inbox = open_daemon_inbox(&cfg.state_dir)?;
     info!(
         pid = std::process::id(),
         state_dir = %cfg.state_dir.display(),
@@ -584,7 +657,6 @@ pub(crate) async fn run_daemon_inner(
                 &mut state,
                 &mut inbox,
                 &mut checkpoint,
-                tls_connector.clone(),
             ) => res,
         };
 
@@ -599,29 +671,36 @@ pub(crate) async fn run_daemon_inner(
                 state.awaiting_heartbeat_ack = false;
                 Some(delay)
             }
-            Ok(SessionExit::Backoff) => {
+            Ok(SessionExit::BackpressureBackoff) => {
                 consecutive_errors = 0;
                 state.awaiting_heartbeat_ack = false;
                 let wait_ms = state.next_backoff_ms();
                 warn!(
                     wait_ms,
-                    "gateway session ended; backing off before reconnect"
+                    "inbox capacity backpressure; backing off before reconnect"
+                );
+                Some(Duration::from_millis(wait_ms))
+            }
+            Ok(SessionExit::Backoff { established }) => {
+                if established {
+                    consecutive_errors = 0;
+                } else {
+                    record_session_failure(&mut consecutive_errors, &mut state);
+                }
+                state.awaiting_heartbeat_ack = false;
+                let wait_ms = state.next_backoff_ms();
+                warn!(
+                    wait_ms,
+                    established, "gateway session ended; backing off before reconnect"
                 );
                 Some(Duration::from_millis(wait_ms))
             }
             Err(err) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
                 state.awaiting_heartbeat_ack = false;
                 checkpoint
                     .flush_if_dirty(&cfg.state_dir, &state, &inbox)
                     .await;
-                if consecutive_errors >= 3 && state.resume_gateway_url.is_some() {
-                    warn!(
-                        consecutive_errors,
-                        "repeated gateway errors on resume_gateway_url; falling back to base gateway URL"
-                    );
-                    state.resume_gateway_url = None;
-                }
+                record_session_failure(&mut consecutive_errors, &mut state);
                 let wait_ms = state.next_backoff_ms();
                 warn!(error = %err, wait_ms, "gateway error; backing off before reconnect");
                 Some(Duration::from_millis(wait_ms))
@@ -634,8 +713,11 @@ pub(crate) async fn run_daemon_inner(
                     warn!(
                         pid = std::process::id(),
                         signal = sig,
-                        "oab-client daemon received termination signal during backoff; exiting"
+                        "oab-client daemon received termination signal during backoff; flushing session and exiting"
                     );
+                    checkpoint
+                        .flush_if_dirty(&cfg.state_dir, &state, &inbox)
+                        .await;
                     return Ok(());
                 }
                 _ = sleep(delay) => {}
@@ -651,11 +733,11 @@ pub(crate) async fn run_daemon_inner(
 async fn connect_gateway(
     url: &str,
     proxy_url: Option<&str>,
-    tls_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<(
     WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::handshake::client::Response,
 )> {
+    let tls_connector = test_tls_connector();
     let proxy = crate::proxy::resolve_proxy(url, proxy_url, &|name| std::env::var(name).ok())
         .with_context(|| format!("invalid proxy configuration for {url}"))?;
     let Some(proxy) = proxy else {
@@ -718,62 +800,80 @@ async fn run_single_session(
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
     checkpoint: &mut SessionCheckpoint,
-    tls_connector: Option<tokio_tungstenite::Connector>,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
-    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref(), tls_connector).await?;
+    let (ws_stream, _) = connect_gateway(url, cfg.proxy_url.as_deref()).await?;
     let (mut write, mut read) = ws_stream.split();
+    let mut established = false;
 
-    // Wait for op 10 HELLO
-    let hello_interval_ms = loop {
-        let msg = read
-            .next()
-            .await
-            .context("stream closed before HELLO")?
-            .context("WebSocket read error before HELLO")?;
-        match msg {
-            Message::Text(txt) => {
-                let payload: GatewayPayload = match serde_json::from_str(&txt) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        warn!(error = %err, "ignoring malformed gateway frame before HELLO");
-                        continue;
+    // Wait for op 10 HELLO within an explicit deadline so a silent/stalled
+    // gateway or proxy cannot pin the session forever after WS upgrade.
+    let hello_deadline = hello_timeout();
+    let hello_interval_ms = match tokio::time::timeout(hello_deadline, async {
+        loop {
+            let msg = read
+                .next()
+                .await
+                .context("stream closed before HELLO")?
+                .context("WebSocket read error before HELLO")?;
+            match msg {
+                Message::Text(txt) => {
+                    let payload: GatewayPayload = match serde_json::from_str(&txt) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            warn!(error = %err, "ignoring malformed gateway frame before HELLO");
+                            continue;
+                        }
+                    };
+                    if payload.op == 10 {
+                        let hb = payload
+                            .d
+                            .as_ref()
+                            .and_then(|d| d.get("heartbeat_interval"))
+                            .and_then(|v| v.as_u64())
+                            .context("HELLO missing d.heartbeat_interval")?;
+                        if hb == 0 {
+                            bail!("HELLO d.heartbeat_interval must be > 0");
+                        }
+                        return Ok::<u64, anyhow::Error>(hb);
                     }
-                };
-                if payload.op == 10 {
-                    let hb = payload
-                        .d
-                        .as_ref()
-                        .and_then(|d| d.get("heartbeat_interval"))
-                        .and_then(|v| v.as_u64())
-                        .context("HELLO missing d.heartbeat_interval")?;
-                    if hb == 0 {
-                        bail!("HELLO d.heartbeat_interval must be > 0");
+                }
+                Message::Close(frame) => {
+                    info!(?frame, "gateway closed WebSocket before HELLO");
+                    if is_non_resumable_close(&frame) {
+                        warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
+                        state.on_invalid_session(false);
+                        state.resume_gateway_url = None;
+                        checkpoint.reset();
+                        clear_gateway_session(&cfg.state_dir);
                     }
-                    break hb;
+                    return Ok(0);
                 }
-            }
-            Message::Close(frame) => {
-                info!(?frame, "gateway closed WebSocket before HELLO");
-                if is_non_resumable_close(&frame) {
-                    warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
-                    state.on_invalid_session(false);
-                    state.resume_gateway_url = None;
-                    checkpoint.reset();
-                    clear_gateway_session(&cfg.state_dir);
+                Message::Ping(data) => {
+                    tokio::time::timeout(DEFAULT_WRITE_TIMEOUT, write.send(Message::Pong(data)))
+                        .await
+                        .context("timed out sending Pong before HELLO")??;
                 }
-                return Ok(SessionExit::Backoff);
+                _ => {}
             }
-            Message::Ping(data) => {
-                write.send(Message::Pong(data)).await?;
-            }
-            _ => {}
         }
+    })
+    .await
+    {
+        Ok(Ok(0)) => return Ok(SessionExit::Backoff { established: false }),
+        Ok(Ok(hb)) => hb,
+        Ok(Err(err)) => return Err(err),
+        Err(_) => bail!("timed out waiting for gateway op 10 HELLO"),
     };
 
-    // Send IDENTIFY or RESUME
+    // Send IDENTIFY or RESUME (bounded write timeout)
     let auth_frame = state.build_auth_payload(&cfg.token);
-    write.send(Message::Text(auth_frame.to_string())).await?;
+    tokio::time::timeout(
+        DEFAULT_WRITE_TIMEOUT,
+        write.send(Message::Text(auth_frame.to_string())),
+    )
+    .await
+    .context("timed out sending gateway IDENTIFY/RESUME")??;
 
     let mut hb_timer = interval(Duration::from_millis(hello_interval_ms));
     hb_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -800,7 +900,7 @@ async fn run_single_session(
             maybe_msg = read.next() => {
                 let Some(msg) = maybe_msg else {
                     checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
-                    return Ok(SessionExit::Backoff);
+                    return Ok(SessionExit::Backoff { established });
                 };
                 let msg = msg?;
                 match msg {
@@ -816,18 +916,38 @@ async fn run_single_session(
                         match payload.op {
                             0 => {
                                 // Advance seq ONLY after dispatch & inbox append succeed (F3).
-                                let immediate_persist = handle_dispatch(
+                                match handle_dispatch(
                                     payload.t.as_deref(),
                                     payload.d,
                                     cfg,
                                     state,
                                     inbox,
                                 )
-                                .await?;
-                                state.on_seq(payload.s);
-                                checkpoint
-                                    .maybe_persist(&cfg.state_dir, state, inbox, immediate_persist)
-                                    .await;
+                                .await?
+                                {
+                                    DispatchOutcome::Continue {
+                                        immediate_persist,
+                                        established: dispatch_established,
+                                    } => {
+                                        if dispatch_established {
+                                            established = true;
+                                        }
+                                        state.on_seq(payload.s);
+                                        checkpoint
+                                            .maybe_persist(
+                                                &cfg.state_dir,
+                                                state,
+                                                inbox,
+                                                immediate_persist,
+                                            )
+                                            .await;
+                                    }
+                                    DispatchOutcome::BackpressureReconnect => {
+                                        checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
+                                        let _ = write.close().await;
+                                        return Ok(SessionExit::BackpressureBackoff);
+                                    }
+                                }
                             }
                             1 => {
                                 // Server requested immediate heartbeat; arm ACK expectation (F7).
@@ -880,7 +1000,7 @@ async fn run_single_session(
                         } else {
                             checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                         }
-                        return Ok(SessionExit::Backoff);
+                        return Ok(SessionExit::Backoff { established });
                     }
                     Message::Ping(data) => {
                         write.send(Message::Pong(data)).await?;
@@ -898,11 +1018,15 @@ async fn handle_dispatch(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
-) -> Result<bool> {
+) -> Result<DispatchOutcome> {
     let Some(name) = event_name else {
-        return Ok(false);
+        return Ok(DispatchOutcome::Continue {
+            immediate_persist: false,
+            established: false,
+        });
     };
     let mut immediate_persist = false;
+    let mut established = false;
     match name {
         "READY" => {
             if let Some(d) = data {
@@ -918,12 +1042,14 @@ async fn handle_dispatch(
                 info!(session_id = %session_id, "gateway READY");
                 state.on_ready(session_id, resume_url);
                 immediate_persist = true;
+                established = true;
             }
         }
         "RESUMED" => {
             info!("gateway RESUMED");
             state.on_resumed();
             immediate_persist = true;
+            established = true;
         }
         "MESSAGE_CREATE" => {
             if let Some(d) = data {
@@ -952,7 +1078,11 @@ async fn handle_dispatch(
                                     }
                                 }
                                 AppendOutcome::DroppedCap => {
-                                    // Backpressure already logged by InboxWriter.
+                                    warn!(
+                                        message_id = %msg.id,
+                                        "inbox capacity reached; pausing consumption and reconnecting without advancing seq"
+                                    );
+                                    return Ok(DispatchOutcome::BackpressureReconnect);
                                 }
                             }
                         }
@@ -965,7 +1095,10 @@ async fn handle_dispatch(
         }
         _ => {}
     }
-    Ok(immediate_persist)
+    Ok(DispatchOutcome::Continue {
+        immediate_persist,
+        established,
+    })
 }
 
 #[cfg(test)]
@@ -1514,8 +1647,13 @@ mod tests {
         };
 
         let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
-        let daemon_task =
-            tokio::spawn(async move { run_daemon_inner(cfg, shutdown, Some(connector)).await });
+        let daemon_task = tokio::spawn(TEST_HOOKS.scope(
+            DaemonTestHooks {
+                tls_connector: Some(connector),
+                ..Default::default()
+            },
+            run_daemon_inner(cfg, shutdown),
+        ));
 
         // Wait until both messages appear in inbox.jsonl
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1531,6 +1669,388 @@ mod tests {
                 "timed out waiting for reconnect/resume after TLS unexpected-EOF; unread={unread:?}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = shutdown_tx.send(Some("TEST_DONE"));
+        daemon_task.await.unwrap().unwrap();
+        server_task.await.unwrap();
+    }
+
+    fn make_test_daemon_config(gateway_url: String, state_dir: PathBuf) -> DaemonConfig {
+        DaemonConfig {
+            gateway_url,
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("ch1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir,
+            backoff: BackoffConfig {
+                min_backoff_ms: 30,
+                max_backoff_ms: 80,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: None,
+        }
+    }
+
+    fn make_test_mention_payload(seq: u64, msg_id: &str, content: &str) -> String {
+        json!({
+            "op": 0,
+            "s": seq,
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": msg_id,
+                "channel_id": "ch1",
+                "guild_id": "g1",
+                "author": {"id": "u1", "username": "alice", "bot": false},
+                "content": format!("<@999> {content}"),
+                "timestamp": "2026-12-16T00:00:00Z",
+                "mentions": [{"id": "999"}],
+                "mention_roles": []
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn dropped_cap_does_not_advance_seq_and_resumes_after_drain() {
+        use crate::inbox::{ack_offset, read_unread, InboxLimits};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir_for_server = dir.path().to_path_buf();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: IDENTIFY -> READY(s=1) -> msg-1(s=2, fits) -> msg-2(s=3, DroppedCap)
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let mut ws1 = accept_async(tcp1).await.unwrap();
+            ws1.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _auth1 = ws1.next().await.unwrap().unwrap();
+            ws1.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {"session_id": "cap-sess-1"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(make_test_mention_payload(
+                2,
+                "msg-cap-1",
+                "first",
+            )))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(make_test_mention_payload(
+                3,
+                "msg-cap-2",
+                "second-dropped",
+            )))
+            .await
+            .unwrap();
+
+            // Wait for client to close on backpressure.
+            while let Some(Ok(frame)) = ws1.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+
+            // Simulate consumer draining offset 1 before replay arrives.
+            ack_offset(&state_dir_for_server, 1).unwrap();
+
+            // Connection 2: must RESUME with seq=2 (NOT seq=3!), then receive replayed msg-cap-2.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(tcp2).await.unwrap();
+            ws2.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let auth2_txt = match ws2.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected RESUME text, got {other:?}"),
+            };
+            let auth2: Value = serde_json::from_str(&auth2_txt).unwrap();
+            assert_eq!(auth2["op"], 6, "expected op 6 RESUME after DroppedCap");
+            assert_eq!(auth2["d"]["session_id"], "cap-sess-1");
+            assert_eq!(
+                auth2["d"]["seq"], 2,
+                "seq must remain at last durable append (2) after DroppedCap"
+            );
+
+            ws2.send(Message::Text(
+                json!({"op": 0, "s": 2, "t": "RESUMED", "d": {}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            ws2.send(Message::Text(make_test_mention_payload(
+                3,
+                "msg-cap-2",
+                "second-replayed",
+            )))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let cfg = make_test_daemon_config(
+            format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            dir.path().to_path_buf(),
+        );
+        let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let daemon_task = tokio::spawn(TEST_HOOKS.scope(
+            DaemonTestHooks {
+                inbox_limits: Some(InboxLimits {
+                    max_content_bytes: 1024,
+                    max_inbox_bytes: 4096,
+                    max_inbox_events: 1,
+                }),
+                ..Default::default()
+            },
+            run_daemon_inner(cfg, shutdown),
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let unread = read_unread(dir.path(), 1).unwrap_or_default();
+            if unread.iter().any(|ev| ev.message_id == "msg-cap-2") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for replayed msg-cap-2 after drain; unread={unread:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = shutdown_tx.send(Some("TEST_DONE"));
+        daemon_task.await.unwrap().unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hello_timeout_triggers_backoff_and_reconnect() {
+        use crate::inbox::read_unread;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1: upgrade WebSocket, never send op 10 HELLO.
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let _ws1 = accept_async(tcp1).await.unwrap();
+
+            // Connection 2: send op 10 HELLO, accept IDENTIFY, deliver a mention.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(tcp2).await.unwrap();
+            ws2.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let auth2_txt = match ws2.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected IDENTIFY text, got {other:?}"),
+            };
+            let auth2: Value = serde_json::from_str(&auth2_txt).unwrap();
+            assert_eq!(auth2["op"], 2);
+
+            ws2.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {"session_id": "hello-to-sess-1"}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws2.send(Message::Text(make_test_mention_payload(
+                2,
+                "msg-after-hello-timeout",
+                "recovered",
+            )))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = make_test_daemon_config(
+            format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            dir.path().to_path_buf(),
+        );
+        let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let daemon_task = tokio::spawn(TEST_HOOKS.scope(
+            DaemonTestHooks {
+                hello_timeout: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+            run_daemon_inner(cfg, shutdown),
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let unread = read_unread(dir.path(), 0).unwrap_or_default();
+            if unread
+                .iter()
+                .any(|ev| ev.message_id == "msg-after-hello-timeout")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for reconnect after HELLO timeout; unread={unread:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = shutdown_tx.send(Some("TEST_DONE"));
+        daemon_task.await.unwrap().unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_gateway_url_falls_back_to_base_after_three_failures() {
+        use crate::inbox::read_unread;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let base_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_addr = base_listener.local_addr().unwrap();
+        let resume_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resume_addr = resume_listener.local_addr().unwrap();
+        let resume_url = format!("ws://127.0.0.1:{}/?v=10&encoding=json", resume_addr.port());
+
+        let server_task = tokio::spawn(async move {
+            // Connection 1 (base URL): IDENTIFY -> READY(resume_gateway_url) -> MESSAGE_CREATE(s=2) -> op 7 Reconnect
+            let (tcp1, _) = base_listener.accept().await.unwrap();
+            let mut ws1 = accept_async(tcp1).await.unwrap();
+            ws1.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _auth1 = ws1.next().await.unwrap().unwrap();
+            ws1.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {
+                        "session_id": "fallback-sess-1",
+                        "resume_gateway_url": resume_url
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(make_test_mention_payload(
+                2,
+                "msg-before-fallback",
+                "before",
+            )))
+            .await
+            .unwrap();
+            ws1.send(Message::Text(json!({"op": 7}).to_string()))
+                .await
+                .unwrap();
+            drop(ws1);
+
+            // 3 consecutive failures on resume_gateway_url (mix of abrupt drop + pre-RESUMED Close)
+            for strike in 0..3 {
+                let (tcp_r, _) = resume_listener.accept().await.unwrap();
+                if strike == 1 {
+                    // Strike 2: polite WS Close before HELLO (must still count toward 3 strikes)
+                    let mut ws_r = accept_async(tcp_r).await.unwrap();
+                    let _ = ws_r.close(None).await;
+                } else {
+                    drop(tcp_r);
+                }
+            }
+
+            // 4th connection after READY must fall back to base URL and send op 6 RESUME with same session_id + seq=2.
+            let (tcp_fb, _) = base_listener.accept().await.unwrap();
+            let mut ws_fb = accept_async(tcp_fb).await.unwrap();
+            ws_fb
+                .send(Message::Text(
+                    json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let auth_fb_txt = match ws_fb.next().await.unwrap().unwrap() {
+                Message::Text(t) => t,
+                other => panic!("expected RESUME text on fallback, got {other:?}"),
+            };
+            let auth_fb: Value = serde_json::from_str(&auth_fb_txt).unwrap();
+            assert_eq!(auth_fb["op"], 6, "4th connection must send op 6 RESUME");
+            assert_eq!(auth_fb["d"]["session_id"], "fallback-sess-1");
+            assert_eq!(auth_fb["d"]["seq"], 2);
+
+            ws_fb
+                .send(Message::Text(
+                    json!({"op": 0, "s": 3, "t": "RESUMED", "d": {}}).to_string(),
+                ))
+                .await
+                .unwrap();
+            ws_fb
+                .send(Message::Text(make_test_mention_payload(
+                    4,
+                    "msg-after-fallback",
+                    "after",
+                )))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = make_test_daemon_config(
+            format!("ws://127.0.0.1:{}/?v=10&encoding=json", base_addr.port()),
+            dir.path().to_path_buf(),
+        );
+        let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let daemon_task = tokio::spawn(run_daemon_inner(cfg, shutdown));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let unread = read_unread(dir.path(), 0).unwrap_or_default();
+            if unread.len() >= 2 {
+                assert_eq!(unread[0].message_id, "msg-before-fallback");
+                assert_eq!(unread[1].message_id, "msg-after-fallback");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for 3-strike fallback delivery; unread={unread:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
         let _ = shutdown_tx.send(Some("TEST_DONE"));
