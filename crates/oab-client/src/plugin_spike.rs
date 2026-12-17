@@ -11,7 +11,7 @@
 
 use crate::filter::{DiscordMessage, DiscordUser};
 use crate::inbox::{AppendOutcome, InboxEvent, InboxWriter};
-use crate::trusted::reply_allowed;
+use crate::trusted::{is_trusted_sender, reply_allowed};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,6 +34,14 @@ pub struct PluginManifest {
     pub env_check: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressOutcome {
+    Appended(InboxEvent),
+    Duplicate,
+    DroppedCap,
+    RejectedUntrusted,
+    IoError(String),
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterEventParams {
     pub channel_id: String,
@@ -192,9 +200,17 @@ impl SpikePluginHost {
         Ok(manifest)
     }
 
-    /// Processes a single incoming `adapter.event` request from the plugin, persisting it
-    /// via `InboxWriter::append_event_bounded` before sending the JSON-RPC ack.
-    pub async fn handle_next_event(&mut self, inbox: &mut InboxWriter) -> Result<AppendOutcome> {
+    /// Processes a single incoming `adapter.event` request from the plugin:
+    /// 1. Enforces the host-side `trusted_senders` ingress gate (when non-empty) before touching the inbox.
+    /// 2. Persists via `InboxWriter::append_message_bounded` (`fsync`).
+    /// 3. Sends the corresponding JSON-RPC result/error frame back to the plugin across all three
+    ///    append outcomes (success ack, `DroppedCap` `-32001`, or I/O error `-32003`) so the plugin
+    ///    never hangs waiting for a response.
+    pub async fn handle_next_event(
+        &mut self,
+        inbox: &mut InboxWriter,
+        trusted: &[String],
+    ) -> Result<IngressOutcome> {
         let req = self
             .read_frame()
             .await?
@@ -205,6 +221,20 @@ impl SpikePluginHost {
         let req_id = req.id.context("adapter.event must carry an id for ack")?;
         let params: AdapterEventParams =
             serde_json::from_value(req.params.context("adapter.event missing params")?)?;
+
+        if !trusted.is_empty() && !is_trusted_sender(trusted, &params.author_id) {
+            self.send_error(
+                req_id,
+                -32002,
+                format!(
+                    "untrusted sender {} rejected by host ingress gate",
+                    params.author_id
+                ),
+            )
+            .await?;
+            return Ok(IngressOutcome::RejectedUntrusted);
+        }
+
         let _platform = self
             .manifest
             .as_ref()
@@ -225,26 +255,32 @@ impl SpikePluginHost {
             mentions: Vec::new(),
             mention_roles: Vec::new(),
         };
-        let outcome = inbox.append_message_bounded(&msg)?;
-        match &outcome {
-            AppendOutcome::Appended(saved) => {
+        match inbox.append_message_bounded(&msg) {
+            Ok(AppendOutcome::Appended(saved)) => {
                 self.send_result(req_id, json!({ "status": "acked", "offset": saved.offset }))
                     .await?;
+                Ok(IngressOutcome::Appended(saved))
             }
-            AppendOutcome::Duplicate => {
+            Ok(AppendOutcome::Duplicate) => {
                 self.send_result(req_id, json!({ "status": "duplicate" }))
                     .await?;
+                Ok(IngressOutcome::Duplicate)
             }
-            AppendOutcome::DroppedCap => {
+            Ok(AppendOutcome::DroppedCap) => {
                 self.send_error(
                     req_id,
                     -32001,
                     "inbox capacity reached; do not ack upstream",
                 )
                 .await?;
+                Ok(IngressOutcome::DroppedCap)
+            }
+            Err(err) => {
+                let msg = format!("inbox append failed: {err:#}");
+                self.send_error(req_id, -32003, &msg).await?;
+                Ok(IngressOutcome::IoError(msg))
             }
         }
-        Ok(outcome)
     }
 
     /// Sends an `adapter.reply` RPC only if `trusted_senders` authorizes `event.author_id`.
@@ -289,8 +325,8 @@ impl SpikePluginHost {
         resp.result.context("reply response missing result")
     }
 
-    /// Gracefully shuts down the plugin subprocess.
-    pub async fn shutdown(mut self) -> Result<()> {
+    /// Gracefully shuts down the plugin subprocess and returns its shutdown result.
+    pub async fn shutdown(mut self) -> Result<Option<Value>> {
         let req_id = json!(self.next_id);
         self.next_id += 1;
         let _ = self
@@ -303,8 +339,8 @@ impl SpikePluginHost {
                 error: None,
             })
             .await;
-        let _ = self.read_frame().await;
+        let resp = self.read_frame().await.ok().flatten();
         let _ = self.child.wait().await;
-        Ok(())
+        Ok(resp.and_then(|r| r.result))
     }
 }

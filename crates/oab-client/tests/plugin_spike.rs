@@ -1,5 +1,5 @@
-use oab_client::inbox::{AppendOutcome, InboxLimits, InboxWriter};
-use oab_client::plugin_spike::{SpikePluginHost, PROTOCOL_VERSION};
+use oab_client::inbox::{InboxLimits, InboxWriter, INBOX_FILE};
+use oab_client::plugin_spike::{IngressOutcome, SpikePluginHost, PROTOCOL_VERSION};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -27,9 +27,10 @@ async fn spike_handshake_ingress_ack_and_trusted_reply() {
     assert!(manifest.capabilities.contains(&"ingress".to_string()));
     assert!(manifest.capabilities.contains(&"reply".to_string()));
 
-    let outcome = host.handle_next_event(&mut inbox).await.unwrap();
+    let trusted = vec!["user-42".to_string()];
+    let outcome = host.handle_next_event(&mut inbox, &trusted).await.unwrap();
     let saved = match outcome {
-        AppendOutcome::Appended(ev) => ev,
+        IngressOutcome::Appended(ev) => ev,
         other => panic!("expected Appended, got {other:?}"),
     };
     assert_eq!(saved.message_id, "msg-9001");
@@ -44,7 +45,6 @@ async fn spike_handshake_ingress_ack_and_trusted_reply() {
     assert!(err.to_string().contains("trusted_senders"));
 
     // Trusted sender succeeds via JSON-RPC adapter.reply.
-    let trusted = vec!["user-42".to_string()];
     let reply_res = host
         .send_reply(&saved, &trusted, "ack from host")
         .await
@@ -52,7 +52,37 @@ async fn spike_handshake_ingress_ack_and_trusted_reply() {
     assert_eq!(reply_res["delivered"], true);
     assert_eq!(reply_res["channel_id"], "chan-100");
 
-    host.shutdown().await.unwrap();
+    let shutdown_res = host.shutdown().await.unwrap().unwrap();
+    assert_eq!(
+        shutdown_res["last_event_response"]["result"]["status"],
+        "acked"
+    );
+}
+
+#[tokio::test]
+async fn spike_host_ingress_gate_rejects_untrusted_sender() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut inbox = InboxWriter::open(dir.path()).unwrap();
+
+    let mut host = SpikePluginHost::spawn(
+        spike_bin(),
+        &["--author-id", "other-user"],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
+    let _ = host.handshake().await.unwrap();
+
+    let trusted = vec!["user-42".to_string()];
+    let outcome = host.handle_next_event(&mut inbox, &trusted).await.unwrap();
+    assert_eq!(outcome, IngressOutcome::RejectedUntrusted);
+    assert!(
+        inbox.read_unread(0).unwrap().is_empty(),
+        "untrusted ingress event must not be appended to inbox"
+    );
+
+    let shutdown_res = host.shutdown().await.unwrap().unwrap();
+    assert_eq!(shutdown_res["last_event_response"]["error"]["code"], -32002);
 }
 
 #[tokio::test]
@@ -77,11 +107,11 @@ async fn spike_clean_env_isolates_host_secrets() {
     assert_eq!(env_check["host_secret_leaked"], false);
     assert_eq!(env_check["plugin_token_present"], true);
 
-    let first = host.handle_next_event(&mut inbox).await.unwrap();
-    assert!(matches!(first, AppendOutcome::Appended(_)));
+    let first = host.handle_next_event(&mut inbox, &[]).await.unwrap();
+    assert!(matches!(first, IngressOutcome::Appended(_)));
 
-    let second = host.handle_next_event(&mut inbox).await.unwrap();
-    assert!(matches!(second, AppendOutcome::Duplicate));
+    let second = host.handle_next_event(&mut inbox, &[]).await.unwrap();
+    assert_eq!(second, IngressOutcome::Duplicate);
 
     host.shutdown().await.unwrap();
 }
@@ -104,10 +134,33 @@ async fn spike_inbox_cap_rejects_ack_and_preserves_backpressure() {
         .unwrap();
     let _ = host.handshake().await.unwrap();
 
-    let outcome = host.handle_next_event(&mut inbox).await.unwrap();
-    assert!(matches!(outcome, AppendOutcome::DroppedCap));
+    let outcome = host.handle_next_event(&mut inbox, &[]).await.unwrap();
+    assert_eq!(outcome, IngressOutcome::DroppedCap);
 
-    host.shutdown().await.unwrap();
+    let shutdown_res = host.shutdown().await.unwrap().unwrap();
+    assert_eq!(shutdown_res["last_event_response"]["error"]["code"], -32001);
+}
+
+#[tokio::test]
+async fn spike_inbox_io_error_returns_protocol_error_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut inbox = InboxWriter::open(dir.path()).unwrap();
+
+    // Inject an append I/O failure by replacing inbox.jsonl with a directory.
+    let inbox_path = dir.path().join(INBOX_FILE);
+    let _ = std::fs::remove_file(&inbox_path);
+    std::fs::create_dir(&inbox_path).unwrap();
+
+    let mut host = SpikePluginHost::spawn(spike_bin(), &[], &HashMap::new())
+        .await
+        .unwrap();
+    let _ = host.handshake().await.unwrap();
+
+    let outcome = host.handle_next_event(&mut inbox, &[]).await.unwrap();
+    assert!(matches!(outcome, IngressOutcome::IoError(_)));
+
+    let shutdown_res = host.shutdown().await.unwrap().unwrap();
+    assert_eq!(shutdown_res["last_event_response"]["error"]["code"], -32003);
 }
 
 #[tokio::test]
@@ -120,7 +173,7 @@ async fn spike_poison_line_is_isolated_without_panicking_host() {
         .unwrap();
     let _ = host.handshake().await.unwrap();
 
-    let err = host.handle_next_event(&mut inbox).await.unwrap_err();
+    let err = host.handle_next_event(&mut inbox, &[]).await.unwrap_err();
     assert!(err.to_string().contains("malformed JSON-RPC line"));
 
     host.shutdown().await.unwrap();

@@ -22,6 +22,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let emit_poison = args.iter().any(|a| a == "--emit-poison");
     let emit_duplicate = args.iter().any(|a| a == "--emit-duplicate");
+    let author_id = args
+        .windows(2)
+        .find(|w| w[0] == "--author-id")
+        .map(|w| w[1].as_str())
+        .unwrap_or("user-42");
 
     let stdin = io::stdin();
     let mut lines = io::BufReader::new(stdin.lock()).lines();
@@ -59,6 +64,7 @@ fn main() {
 
     // 2. Emit a simulated inbound mention event and wait for host fsync ack.
     let ev_count = if emit_duplicate { 2 } else { 1 };
+    let mut last_event_response: Value = Value::Null;
     for i in 0..ev_count {
         write_line(&json!({
             "jsonrpc": "2.0",
@@ -67,7 +73,7 @@ fn main() {
             "params": {
                 "channel_id": "chan-100",
                 "guild_id": "guild-1",
-                "author_id": "user-42",
+                "author_id": author_id,
                 "author_username": "pahud",
                 "message_id": "msg-9001",
                 "content": "hello from out-of-tree discord spike",
@@ -75,7 +81,7 @@ fn main() {
             }
         }));
         // Wait for ack/error from host before continuing.
-        let _ = read_line(&mut lines);
+        last_event_response = read_line(&mut lines).unwrap_or(Value::Null);
     }
 
     // 3. Process host -> plugin RPCs (adapter.reply, plugin.shutdown).
@@ -105,7 +111,10 @@ fn main() {
                 write_line(&json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "ok": true }
+                    "result": {
+                        "ok": true,
+                        "last_event_response": last_event_response
+                    }
                 }));
                 break;
             }
