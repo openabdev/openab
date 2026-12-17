@@ -13,7 +13,10 @@ async fn spike_handshake_ingress_ack_and_trusted_reply() {
     let mut inbox = InboxWriter::open(dir.path()).unwrap();
 
     let mut plugin_env = HashMap::new();
-    plugin_env.insert("OAB_PLUGIN_BOT_TOKEN".to_string(), "discord-bot-tok".to_string());
+    plugin_env.insert(
+        "OAB_PLUGIN_BOT_TOKEN".to_string(),
+        "discord-bot-tok".to_string(),
+    );
 
     let mut host = SpikePluginHost::spawn(spike_bin(), &[], &plugin_env)
         .await
@@ -61,7 +64,10 @@ async fn spike_clean_env_isolates_host_secrets() {
     std::env::set_var("OAB_HOST_FORWARD_SECRET", "top-secret-host-only");
 
     let mut plugin_env = HashMap::new();
-    plugin_env.insert("OAB_PLUGIN_BOT_TOKEN".to_string(), "plugin-scoped".to_string());
+    plugin_env.insert(
+        "OAB_PLUGIN_BOT_TOKEN".to_string(),
+        "plugin-scoped".to_string(),
+    );
 
     let mut host = SpikePluginHost::spawn(spike_bin(), &["--emit-duplicate"], &plugin_env)
         .await

@@ -79,7 +79,11 @@ pub struct SpikePluginHost {
 impl SpikePluginHost {
     /// Spawns an out-of-tree adapter binary with a cleared environment so host-only
     /// secrets (e.g. forward webhook secret, vendor token) are never inherited.
-    pub async fn spawn(bin: &Path, args: &[&str], plugin_env: &HashMap<String, String>) -> Result<Self> {
+    pub async fn spawn(
+        bin: &Path,
+        args: &[&str],
+        plugin_env: &HashMap<String, String>,
+    ) -> Result<Self> {
         let mut cmd = Command::new(bin);
         cmd.args(args)
             .env_clear()
@@ -176,10 +180,8 @@ impl SpikePluginHost {
         if let Some(err) = resp.error {
             bail!("handshake rejected ({}): {}", err.code, err.message);
         }
-        let manifest: PluginManifest = serde_json::from_value(
-            resp.result
-                .context("handshake response missing result")?,
-        )?;
+        let manifest: PluginManifest =
+            serde_json::from_value(resp.result.context("handshake response missing result")?)?;
         if manifest.protocol_version != PROTOCOL_VERSION {
             bail!(
                 "incompatible plugin protocol_version: {}",
@@ -234,8 +236,12 @@ impl SpikePluginHost {
                     .await?;
             }
             AppendOutcome::DroppedCap => {
-                self.send_error(req_id, -32001, "inbox capacity reached; do not ack upstream")
-                    .await?;
+                self.send_error(
+                    req_id,
+                    -32001,
+                    "inbox capacity reached; do not ack upstream",
+                )
+                .await?;
             }
         }
         Ok(outcome)
