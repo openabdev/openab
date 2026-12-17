@@ -1747,3 +1747,145 @@ async fn e2e_1667_op9_false_and_close_4009_clear_persisted_session_and_fallback_
 
     server.abort();
 }
+
+#[tokio::test]
+async fn e2e_1701_daemon_logs_pid_and_flushes_session_on_sigterm() {
+    use std::io::Read;
+    let state_dir = TempDir::new().unwrap();
+    let token_file = make_token_file(&state_dir, "sigterm-test-token");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gateway_url = format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port());
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _identify = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 1,
+                "t": "READY",
+                "d": {"session_id": "sigterm-sess-1"}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        // Send a non-immediate-persist dispatch (s=2) followed by an op 1 heartbeat
+        // request. Receiving the client's op 1 reply proves s=2 was processed in memory
+        // while gateway_session.json is still at seq=1 (below stride=25 and interval=2s).
+        ws.send(Message::Text(
+            json!({
+                "op": 0,
+                "s": 2,
+                "t": "TYPING_START",
+                "d": {}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(json!({"op": 1}).to_string()))
+            .await
+            .unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["op"] == 1 {
+                    assert_eq!(v["d"], 2);
+                    break;
+                }
+            }
+        }
+        let _ = ready_tx.send(());
+        // Keep connection open until client terminates on SIGTERM.
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let mut daemon = ChildGuard(
+        oab_cmd()
+            .args([
+                "daemon",
+                "--state-dir",
+                state_dir.path().to_str().unwrap(),
+                "--bot-id",
+                "bot-123",
+                "--guild-id",
+                "guild-1",
+                "--channel-id",
+                "chan-1",
+                "--allowed-author",
+                "user-1",
+                "--gateway-url",
+                &gateway_url,
+                "--allow-insecure-gateway-url",
+                "--token-file",
+                token_file.to_str().unwrap(),
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+
+    let pid = daemon.0.id();
+    tokio::time::timeout(Duration::from_secs(10), ready_rx)
+        .await
+        .expect("timed out waiting for READY + s=2 heartbeat ack")
+        .unwrap();
+
+    // Verify gateway_session.json is still at seq=1 before SIGTERM so the post-SIGTERM
+    // seq=2 assertion isolates the signal-flush path alone.
+    let pre_sigterm = oab_client::gateway::load_gateway_session(state_dir.path())
+        .expect("expected READY to persist seq=1");
+    assert_eq!(
+        pre_sigterm.seq, 1,
+        "seq=2 must not be persisted before SIGTERM"
+    );
+
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to daemon pid {pid}");
+
+    let status = tokio::task::spawn_blocking(move || {
+        let mut stderr_buf = String::new();
+        if let Some(mut err) = daemon.0.stderr.take() {
+            let _ = err.read_to_string(&mut stderr_buf);
+        }
+        let status = daemon.0.wait().unwrap();
+        (status, stderr_buf)
+    })
+    .await
+    .unwrap();
+    assert!(
+        status.0.success(),
+        "daemon should exit 0 on SIGTERM, got {:?}",
+        status.0
+    );
+    let logs = status.1;
+    let pid_needle = pid.to_string();
+    assert!(
+        logs.contains("oab-client daemon started") && logs.contains(&pid_needle),
+        "expected startup pid log in stderr:\n{logs}"
+    );
+    assert!(
+        logs.contains("oab-client daemon received termination signal")
+            && logs.contains("SIGTERM")
+            && logs.contains(&pid_needle),
+        "expected SIGTERM breadcrumb in stderr:\n{logs}"
+    );
+
+    let persisted = oab_client::gateway::load_gateway_session(state_dir.path())
+        .expect("expected gateway_session.json to be flushed on SIGTERM");
+    assert_eq!(persisted.session_id, "sigterm-sess-1");
+    assert_eq!(persisted.seq, 2);
+
+    server.abort();
+}
