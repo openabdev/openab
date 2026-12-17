@@ -944,7 +944,11 @@ async fn run_single_session(
                                     }
                                     DispatchOutcome::BackpressureReconnect => {
                                         checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
-                                        let _ = write.close().await;
+                                        let _ = tokio::time::timeout(
+                                            DEFAULT_WRITE_TIMEOUT,
+                                            write.close(),
+                                        )
+                                        .await;
                                         return Ok(SessionExit::BackpressureBackoff);
                                     }
                                 }
