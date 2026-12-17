@@ -233,16 +233,50 @@ unchanged.
 | `wait` | Block until new inbox events arrive (level-triggered; safe to re-arm). |
 | `ack` | Advance the read watermark. |
 | `hook-check` | Report waiter liveness / in-flight state for supervisor hooks. |
+| `status` | Report daemon + waiter `flock` liveness, Gateway `READY` status, watermark, and unread count. |
 | `forward` | Ordered, at-least-once HTTPS webhook delivery of inbox events (mutually exclusive with `wait`; `v0.2.0+`). |
 | `typing` | Fire the channel typing indicator for a stored event — the receipt signal. `--sustain-secs N` re-fires every ~7 s until the reply for that offset is recorded as sent. |
 | `reply` | Send a reply to a stored event, gated by the trusted-sender list, with an audit trail. |
 
 ## State dir
 
-`inbox.jsonl` (append-only events), `watermark`, `gateway_session.json` (`0600` persisted Gateway resume state), `notify.sock`,
-`daemon.lock`, `trusted_senders.json`, `reply_audit.jsonl`,
+`inbox.jsonl` (append-only events), `watermark`, `gateway_session.json` (`0600` persisted Gateway resume state), `last_seen_ids.json` (`0600` per-channel snowflake cursors for backfill), `daemon_status.json` (`0600` Gateway readiness state), `notify.sock`,
+`daemon.lock`, `waiter.lock`, `trusted_senders.json`, `reply_audit.jsonl`,
 `client_config.json`. State is local files only; the daemon is the
 single writer of the inbox.
+
+
+## Supervision & Self-Healing
+
+Running `oab-client daemon` and `oab-client wait` as ad-hoc background processes does not survive process death or host/VM replacement. `oab-client` uses a **two-layer supervision model** (reference templates in `crates/oab-client/contrib/supervision/`):
+
+1. **Layer 1 — In-VM fast recovery** (handles process crash/`kill` while the host stays up):
+   - **systemd user host**: install `oab-client-daemon.service` and `oab-client-waiter.service` (`Restart=always`, `RestartSec=5` / `2`) and enable lingering so services start on boot and recover within seconds.
+   - **Non-systemd host / container**: run `oab-client-supervise-daemon.sh` and `oab-client-supervise-waiter.sh` (each guarded by its own supervisor `flock`).
+2. **Layer 2 — Runtime-managed cron / guard backstop** (handles **VM/runtime replacement**):
+   - An in-VM supervisor dies with the VM if a replacement runtime does not boot it. In runtimes that restore scheduled jobs across VM replacement (e.g. Muse VM), schedule `oab-client-guard.sh` on a 1–5 minute cron.
+   - `oab-client-guard.sh` probes `oab-client status --state-dir "$STATE_DIR"` (backed by `daemon.lock` and `waiter.lock` `flock`s). If either process is missing, it starts it (via `systemctl --user` if enabled, otherwise via the Layer 1 supervisor scripts).
+   - Because `daemon` holds `daemon.lock` (`DaemonLock`) and `wait` holds `waiter.lock` (`WaiterLock`), the guard cron is a **safe backstop** and never creates duplicate daemons or waiters.
+
+### Enable, status, and logs
+
+```bash
+# Enable systemd user supervision (systemd hosts)
+mkdir -p ~/.config/systemd/user ~/.config/oab-client
+cp crates/oab-client/contrib/supervision/oab-client-*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+loginctl enable-linger "$USER"
+systemctl --user enable --now oab-client-daemon.service oab-client-waiter.service
+
+# Check health (daemon flock, waiter flock, Gateway READY, unread count)
+oab-client status --state-dir "$STATE_DIR"
+oab-client hook-check --state-dir "$STATE_DIR"
+
+# Inspect logs
+journalctl --user -u oab-client-daemon -u oab-client-waiter -n 50 --no-pager
+# Or when using the shell supervisors + guard cron:
+tail -n 50 "$STATE_DIR/logs/daemon.log" "$STATE_DIR/logs/waiter.log"
+```
 
 ## VM replacement & recovery
 
@@ -275,10 +309,10 @@ When a sandboxed VM running `oab-client` is replaced or rebuilt, treat the VM as
    - **`wait` mode**: the agent/supervisor loop arms `oab-client wait` (one-shot per wake; must be re-armed after each wake) and verifies liveness with `oab-client hook-check`.
    - **`forward` mode**: start `oab-client forward` with `--webhook-url-file` (and its required flags) instead of `wait`.
 
-### Message-loss window (explicit expectation)
+### Message-loss window & backfill reconciliation
 
-Discord Gateway is a **live push stream**, not a durable offline queue:
+Discord Gateway is a **live push stream**, so `oab-client` pairs Gateway `RESUME` with a REST history backfill on `READY`:
 
-- Downtime (`old daemon stop → new daemon READY`) is the **minimum** loss window: only events already appended **and `fsync`ed** to `inbox.jsonl` survive; any in-flight event being dispatched at stop time, and any `@mention` sent before the new daemon finishes token vending and reaches Gateway `READY`, is **lost to this inbox** and will **not** be replayed via fresh `IDENTIFY` (there is no history backfill).
-- Restoring `inbox.jsonl` and `watermark` only preserves events already persisted prior to shutdown — it does not backfill mentions sent during the downtime window.
-- If a mention may have arrived during the rebuild window, check Discord channel history directly (or ask the sender to re-mention) once `READY` and the consumer (`wait` or `forward`) are verified.
+- **Short disconnects**: `daemon` persists `gateway_session.json` and attempts Gateway `RESUME` (`op 6`), which replays missed events seamlessly.
+- **Fresh `IDENTIFY` / post-restart recovery**: `daemon` persists per-channel `last_seen_id` snowflakes in `last_seen_ids.json` (and seeds from `inbox.jsonl` if upgrading). Whenever `READY` is reached after a non-resumed session, `daemon` fetches channel history `after=<last_seen_id>` for every known/watched channel, filters for trusted bot mentions, deduplicates by `message_id` against `inbox.jsonl`, appends survivors with `reconciled: true` (preserving original Discord timestamps), updates `last_seen_ids.json`, and wakes `wait` via `notify.sock`.
+- **Residual window**: Only if `state_dir` itself (`inbox.jsonl` and `last_seen_ids.json`) is lost, or if more than 1,000 messages arrive in a single channel during an outage, can older messages fall outside the bounded backfill window.

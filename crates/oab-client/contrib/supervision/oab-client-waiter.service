@@ -1,0 +1,15 @@
+[Unit]
+Description=oab-client inbox waiter supervisor
+After=oab-client-daemon.service
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/oab-client/env
+ExecStart=/usr/local/bin/oab-client-supervise-waiter.sh
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

@@ -2424,3 +2424,213 @@ async fn e2e_1708_reconciliation_filters_trusted_dedupes_and_respects_window() {
     gw.abort();
     rest_handle.abort();
 }
+
+#[tokio::test]
+async fn e2e_1714_backfill_after_last_seen_id_without_gateway_session_is_idempotent_and_wakes_waiter(
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let state_dir = TempDir::new().unwrap();
+
+    // Seed inbox with a prior event (simulating state persisted across VM/runtime restart)
+    // WITHOUT gateway_session.json (fresh IDENTIFY on restart).
+    {
+        let mut inbox = oab_client::inbox::InboxWriter::open(state_dir.path()).unwrap();
+        inbox
+            .append_message(&oab_client::filter::DiscordMessage {
+                id: "1000".to_string(),
+                channel_id: "chan-1".to_string(),
+                guild_id: Some("guild-1".to_string()),
+                author: oab_client::filter::DiscordUser {
+                    id: "trusted-1".into(),
+                    username: Some("alice".into()),
+                    bot: false,
+                },
+                content: "<@bot-123> before outage".into(),
+                timestamp: "2026-12-17T16:00:00Z".into(),
+                mentions: vec![oab_client::filter::DiscordUser {
+                    id: "bot-123".into(),
+                    username: None,
+                    bot: true,
+                }],
+                mention_roles: vec![],
+            })
+            .unwrap();
+    }
+
+    // Arm waiter BEFORE daemon starts so we verify UDS wake on backfilled event.
+    let waiter_listener = oab_client::uds::NotifyListener::bind(state_dir.path()).unwrap();
+    let wake_task = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(5), waiter_listener.wait_signal())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    // Mock REST server asserting `after=1000` is sent and returning missed mention + untrusted msg.
+    let rest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let (rest_tx, mut rest_rx) = tokio::sync::mpsc::channel::<String>(8);
+    let rest_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = rest_listener.accept().await else {
+                break;
+            };
+            let rest_tx = rest_tx.clone();
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line).await;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = rest_tx.send(req_line.clone()).await;
+                let payload = serde_json::json!([
+                    {
+                        "id": "1002",
+                        "channel_id": "chan-1",
+                        "guild_id": "guild-1",
+                        "author": {"id": "trusted-1", "username": "alice", "bot": false},
+                        "content": "<@bot-123> missed during restart",
+                        "timestamp": "2026-12-17T16:05:00Z",
+                        "mentions": [{"id": "bot-123", "bot": true}],
+                        "mention_roles": []
+                    },
+                    {
+                        "id": "1001",
+                        "channel_id": "chan-1",
+                        "guild_id": "guild-1",
+                        "author": {"id": "untrusted-9", "username": "mallory", "bot": false},
+                        "content": "<@bot-123> ignored",
+                        "timestamp": "2026-12-17T16:04:00Z",
+                        "mentions": [{"id": "bot-123", "bot": true}],
+                        "mention_roles": []
+                    }
+                ])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                let _ = w.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Run 1: fresh IDENTIFY -> READY -> backfill after=1000 -> wakes waiter.
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr1 = listener1.local_addr().unwrap();
+    let gw_url1 = format!("ws://{gw_addr1}/?v=10&encoding=json");
+    let (done_tx1, done_rx1) = tokio::sync::oneshot::channel::<()>();
+    let gw1 = tokio::spawn(async move {
+        let (tcp, _) = listener1.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let f: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(f["op"], 2);
+        ws.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-1714-a", "resume_gateway_url": format!("ws://{gw_addr1}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = done_tx1.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg1 = make_daemon_cfg(&state_dir, gw_url1, rest_addr, vec!["trusted-1".into()]);
+    let daemon1 = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg1).await;
+    });
+
+    done_rx1.await.unwrap();
+    let req1 = tokio::time::timeout(Duration::from_secs(5), rest_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        req1.contains("after=1000"),
+        "expected REST request with after=1000, got: {req1}"
+    );
+    wake_task.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    daemon1.abort();
+    gw1.abort();
+
+    // Verify daemon_status.json is ready and inbox has 2 events (1000 + backfilled 1002).
+    let status = oab_client::gateway::read_daemon_status(state_dir.path()).unwrap();
+    assert_eq!(status.status, "ready");
+    let events = oab_client::inbox::read_unread(state_dir.path(), 0).unwrap();
+    assert_eq!(events.len(), 2, "expected 2 events, got: {events:?}");
+    assert_eq!(events[1].message_id, "1002");
+    assert_eq!(events[1].timestamp, "2026-12-17T16:05:00Z");
+    assert!(events[1].reconciled);
+
+    // Run 2 (AC 6 idempotency): remove gateway_session.json to force another IDENTIFY -> READY
+    // and verify second backfill produces zero duplicates and advances cursor to after=1002.
+    let _ = std::fs::remove_file(oab_client::gateway::gateway_session_path(state_dir.path()));
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr2 = listener2.local_addr().unwrap();
+    let gw_url2 = format!("ws://{gw_addr2}/?v=10&encoding=json");
+    let (done_tx2, done_rx2) = tokio::sync::oneshot::channel::<()>();
+    let gw2 = tokio::spawn(async move {
+        let (tcp, _) = listener2.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        ws.send(Message::Text(
+            json!({"op": 10, "d": {"heartbeat_interval": 30000}}).to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = ws.next().await;
+        ws.send(Message::Text(
+            json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-1714-b", "resume_gateway_url": format!("ws://{gw_addr2}")}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let _ = done_tx2.send(());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+
+    let cfg2 = make_daemon_cfg(&state_dir, gw_url2, rest_addr, vec!["trusted-1".into()]);
+    let daemon2 = tokio::spawn(async move {
+        let _ = oab_client::gateway::run_daemon(cfg2).await;
+    });
+
+    done_rx2.await.unwrap();
+    let req2 = tokio::time::timeout(Duration::from_secs(5), rest_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        req2.contains("after=1002"),
+        "expected REST request with after=1002 on second run, got: {req2}"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    daemon2.abort();
+    gw2.abort();
+    rest_handle.abort();
+
+    let events_after = oab_client::inbox::read_unread(state_dir.path(), 0).unwrap();
+    assert_eq!(
+        events_after.len(),
+        2,
+        "idempotent backfill must produce zero duplicates, got: {events_after:?}"
+    );
+}
