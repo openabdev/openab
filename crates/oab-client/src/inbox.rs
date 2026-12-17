@@ -274,6 +274,7 @@ impl InboxWriter {
     }
 
     fn enforce_cap_if_needed(&mut self) -> Result<()> {
+        let _wm_guard = crate::lock::WatermarkLock::acquire(&self.state_dir)?;
         let watermark = read_watermark(&self.state_dir)?;
         if watermark == 0 {
             return Ok(());
@@ -491,8 +492,9 @@ pub fn ack_offset(state_dir: &Path, requested: u64) -> Result<AckResult> {
 }
 
 /// Atomically persist the acked watermark. Callers must hold
-/// [`crate::lock::WatermarkLock`]: `oab-client ack` (via [`ack_offset`]) and
-/// `oab-client forward`'s forward-only ack do.
+/// [`crate::lock::WatermarkLock`]: `oab-client ack` (via [`ack_offset`]),
+/// `oab-client forward`'s forward-only ack, and [`InboxWriter::enforce_cap_if_needed`]
+/// all serialize on it.
 pub fn write_watermark(state_dir: &Path, offset: u64) -> Result<()> {
     ensure_state_dir(state_dir)?;
     let path = watermark_path(state_dir);
@@ -938,5 +940,45 @@ mod tests {
             );
         }
         assert_eq!(reopened.recent_message_ids().len(), MAX_RECENT_MESSAGE_IDS);
+    }
+
+    #[test]
+    fn compaction_waits_for_watermark_lock_and_preserves_rewound_events() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let limits = InboxLimits {
+            max_content_bytes: 1024,
+            max_inbox_bytes: 1024 * 1024,
+            max_inbox_events: 4,
+        };
+        let mut writer = InboxWriter::open_with_limits(&state_dir, limits).unwrap();
+        for i in 1..=4 {
+            writer
+                .append_message(&msg(&format!("m{i}"), &format!("msg {i}")))
+                .unwrap();
+        }
+        ack_offset(&state_dir, 4).unwrap();
+
+        // Hold WatermarkLock as an operator rewind in progress.
+        let guard = crate::lock::WatermarkLock::acquire(&state_dir).unwrap();
+        let handle = std::thread::spawn(move || {
+            writer.enforce_cap_if_needed().unwrap();
+        });
+
+        // Give the compaction thread a moment to reach WatermarkLock::acquire;
+        // because it must wait on the lock, all 4 events remain intact until we
+        // finish rewinding and release the guard.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(read_unread(&state_dir, 0).unwrap().len(), 4);
+
+        // Rewind watermark to 1 while holding WatermarkLock, then release.
+        write_watermark(&state_dir, 1).unwrap();
+        drop(guard);
+
+        handle.join().unwrap();
+
+        let remaining = read_unread(&state_dir, 1).unwrap();
+        let offsets: Vec<u64> = remaining.into_iter().map(|e| e.offset).collect();
+        assert_eq!(offsets, vec![2, 3, 4]);
     }
 }
