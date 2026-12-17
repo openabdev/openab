@@ -1,4 +1,4 @@
-use crate::filter::DiscordMessage;
+use crate::filter::{DiscordMessage, DiscordReactionAdd};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -46,7 +46,7 @@ pub const MAX_RECENT_MESSAGE_IDS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppendOutcome {
-    Appended(InboxEvent),
+    Appended(Box<InboxEvent>),
     /// Dropped because unread events reached the configured inbox cap.
     DroppedCap,
     /// Skipped because this Discord message_id was already recorded.
@@ -84,6 +84,8 @@ pub fn is_newer_snowflake(candidate: &str, current: &str) -> bool {
 pub struct InboxEvent {
     pub offset: u64,
     pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guild_id: Option<String>,
     pub channel_id: String,
@@ -94,6 +96,10 @@ pub struct InboxEvent {
     pub content: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub reconciled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -259,6 +265,53 @@ impl InboxWriter {
         if !msg.id.is_empty() && self.recent_id_set.contains(&msg.id) {
             return Ok(AppendOutcome::Duplicate);
         }
+        let timestamp = if msg.timestamp.is_empty() {
+            chrono::Utc::now().to_rfc3339()
+        } else {
+            msg.timestamp.clone()
+        };
+        let content = truncate_utf8(&msg.content, self.limits.max_content_bytes);
+        let event = InboxEvent {
+            offset: self.next_offset,
+            timestamp,
+            kind: None,
+            guild_id: msg.guild_id.clone(),
+            channel_id: msg.channel_id.clone(),
+            author_id: msg.author.id.clone(),
+            author_username: msg.author.username.clone(),
+            message_id: msg.id.clone(),
+            content,
+            reconciled,
+            emoji_name: None,
+            emoji_id: None,
+        };
+        self.append_event_bounded(event)
+    }
+
+    /// Append a matched reaction event to the inbox (#1680).
+    pub fn append_reaction_bounded(
+        &mut self,
+        reaction: &DiscordReactionAdd,
+    ) -> Result<AppendOutcome> {
+        let content = truncate_utf8(&reaction.emoji.display(), self.limits.max_content_bytes);
+        let event = InboxEvent {
+            offset: self.next_offset,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind: Some("reaction".to_string()),
+            guild_id: reaction.guild_id.clone(),
+            channel_id: reaction.channel_id.clone(),
+            author_id: reaction.user_id.clone(),
+            author_username: reaction.username().map(str::to_string),
+            message_id: reaction.message_id.clone(),
+            content,
+            reconciled: false,
+            emoji_name: reaction.emoji.name.clone(),
+            emoji_id: reaction.emoji.id.clone(),
+        };
+        self.append_event_bounded(event)
+    }
+
+    fn append_event_bounded(&mut self, event: InboxEvent) -> Result<AppendOutcome> {
         if self.event_count >= self.limits.max_inbox_events
             || self.file_bytes >= self.limits.max_inbox_bytes
         {
@@ -273,29 +326,12 @@ impl InboxWriter {
                 file_bytes = self.file_bytes,
                 max_events = self.limits.max_inbox_events,
                 max_bytes = self.limits.max_inbox_bytes,
-                message_id = %msg.id,
+                message_id = %event.message_id,
                 "inbox capacity reached with unread events; dropping new event (backpressure)"
             );
             return Ok(AppendOutcome::DroppedCap);
         }
 
-        let timestamp = if msg.timestamp.is_empty() {
-            chrono::Utc::now().to_rfc3339()
-        } else {
-            msg.timestamp.clone()
-        };
-        let content = truncate_utf8(&msg.content, self.limits.max_content_bytes);
-        let event = InboxEvent {
-            offset: self.next_offset,
-            timestamp: timestamp.clone(),
-            guild_id: msg.guild_id.clone(),
-            channel_id: msg.channel_id.clone(),
-            author_id: msg.author.id.clone(),
-            author_username: msg.author.username.clone(),
-            message_id: msg.id.clone(),
-            content,
-            reconciled,
-        };
         let mut line = serde_json::to_string(&event)?;
         line.push('\n');
         if self.file_bytes + line.len() as u64 > self.limits.max_inbox_bytes {
@@ -305,25 +341,27 @@ impl InboxWriter {
                     event_count = self.event_count,
                     file_bytes = self.file_bytes,
                     max_bytes = self.limits.max_inbox_bytes,
-                    message_id = %msg.id,
+                    message_id = %event.message_id,
                     "inbox byte cap reached with unread events; dropping new event (backpressure)"
                 );
                 return Ok(AppendOutcome::DroppedCap);
             }
         }
         let written_bytes = self.append_line_raw(&line)?;
-        self.last_event_timestamp = Some(timestamp);
-        self.record_channel_max_id(&msg.channel_id, &msg.id);
-        self.record_seen_id(msg.id.clone());
+        self.last_event_timestamp = Some(event.timestamp.clone());
+        if event.kind.as_deref() != Some("reaction") {
+            self.record_channel_max_id(&event.channel_id, &event.message_id);
+            self.record_seen_id(event.message_id.clone());
+        }
         self.next_offset += 1;
         self.event_count += 1;
         self.file_bytes += written_bytes;
-        Ok(AppendOutcome::Appended(event))
+        Ok(AppendOutcome::Appended(Box::new(event)))
     }
 
     pub fn append_message(&mut self, msg: &DiscordMessage) -> Result<InboxEvent> {
         match self.append_message_bounded(msg)? {
-            AppendOutcome::Appended(ev) => Ok(ev),
+            AppendOutcome::Appended(ev) => Ok(*ev),
             AppendOutcome::DroppedCap => {
                 bail!("inbox capacity reached; cannot append message {}", msg.id)
             }
@@ -1040,5 +1078,36 @@ mod tests {
         let remaining = read_unread(&state_dir, 1).unwrap();
         let offsets: Vec<u64> = remaining.into_iter().map(|e| e.offset).collect();
         assert_eq!(offsets, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn append_reaction_records_kind_emoji_and_target_message() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = InboxWriter::open(dir.path()).unwrap();
+        let reaction = DiscordReactionAdd {
+            user_id: "owner-1".to_string(),
+            channel_id: "chan-1".to_string(),
+            message_id: "msg-77".to_string(),
+            guild_id: Some("guild-1".to_string()),
+            member: None,
+            emoji: crate::filter::DiscordEmoji {
+                id: None,
+                name: Some("✅".to_string()),
+            },
+        };
+        let AppendOutcome::Appended(ev) = writer.append_reaction_bounded(&reaction).unwrap() else {
+            panic!("expected reaction to append");
+        };
+        assert_eq!(ev.kind.as_deref(), Some("reaction"));
+        assert_eq!(ev.message_id, "msg-77");
+        assert_eq!(ev.author_id, "owner-1");
+        assert_eq!(ev.emoji_name.as_deref(), Some("✅"));
+        assert_eq!(ev.emoji_id, None);
+        assert_eq!(ev.content, "✅");
+
+        let unread = read_unread(dir.path(), 0).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].kind.as_deref(), Some("reaction"));
+        assert_eq!(unread[0].message_id, "msg-77");
     }
 }

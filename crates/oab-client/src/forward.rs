@@ -333,7 +333,19 @@ pub async fn post_once(
 /// Discord message IDs are globally unique, so they key the event across
 /// re-sends and across inbox rebuilds.
 pub fn idempotency_key(event: &InboxEvent) -> String {
-    format!("discord:{}", event.message_id)
+    if event.kind.as_deref() == Some("reaction") {
+        let emoji = event
+            .emoji_id
+            .as_deref()
+            .or(event.emoji_name.as_deref())
+            .unwrap_or(event.content.as_str());
+        format!(
+            "discord:reaction:{}:{}:{}",
+            event.message_id, event.author_id, emoji
+        )
+    } else {
+        format!("discord:{}", event.message_id)
+    }
 }
 
 fn transport_error_kind(e: reqwest::Error) -> String {
@@ -714,6 +726,7 @@ mod tests {
         let ev = InboxEvent {
             offset: 1,
             timestamp: "t".into(),
+            kind: None,
             guild_id: None,
             channel_id: "c".into(),
             author_id: "a".into(),
@@ -721,7 +734,40 @@ mod tests {
             message_id: "1234".into(),
             content: "x".into(),
             reconciled: false,
+            emoji_name: None,
+            emoji_id: None,
         };
         assert_eq!(idempotency_key(&ev), "discord:1234");
+    }
+
+    #[test]
+    fn reaction_idempotency_key_is_stable_across_offsets() {
+        let base = InboxEvent {
+            offset: 1,
+            timestamp: "t".into(),
+            kind: Some("reaction".into()),
+            guild_id: None,
+            channel_id: "c".into(),
+            author_id: "u1".into(),
+            author_username: None,
+            message_id: "m99".into(),
+            content: "✅".into(),
+            reconciled: false,
+            emoji_name: Some("✅".into()),
+            emoji_id: None,
+        };
+        let replayed = InboxEvent {
+            offset: 42,
+            ..base.clone()
+        };
+        assert_eq!(idempotency_key(&base), "discord:reaction:m99:u1:✅");
+        assert_eq!(idempotency_key(&base), idempotency_key(&replayed));
+
+        let custom = InboxEvent {
+            emoji_id: Some("998877".into()),
+            emoji_name: Some("shipit".into()),
+            ..base
+        };
+        assert_eq!(idempotency_key(&custom), "discord:reaction:m99:u1:998877");
     }
 }
