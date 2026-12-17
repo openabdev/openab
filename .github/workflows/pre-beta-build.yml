@@ -96,7 +96,7 @@ jobs:
           echo "Building: $AGENTS"
 
   # ---------------------------------------------------------------------------
-  # Compile openab (and openab-agent, agy-acp) once per architecture.
+  # Compile openab (and openab-agent) once per architecture.
   # Uploads pre-built binaries as artifacts for the packaging jobs.
   # ---------------------------------------------------------------------------
   compile:
@@ -134,18 +134,11 @@ jobs:
       - name: Build openab-agent
         run: cd openab-agent && printf '\n[workspace]\n' >> Cargo.toml && cargo build --release
 
-      # agy-acp/Cargo.toml already declares [workspace] permanently, so no runtime
-      # injection is needed here — unlike openab-agent above. Appending it
-      # unconditionally would create a duplicate [workspace] table and break the build.
-      - name: Build agy-acp
-        run: cd agy-acp && cargo build --release
-
       - name: Collect binaries
         run: |
           mkdir -p bins
           cp target/release/openab bins/
           cp openab-agent/target/release/openab-agent bins/
-          cp agy-acp/target/release/agy-acp bins/
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4

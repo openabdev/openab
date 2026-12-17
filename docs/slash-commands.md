@@ -48,7 +48,7 @@ When the user picks an option, OpenAB sends `session/set_config_option` to the A
 | claude-code | ❌ No `configOptions` emitted | ❌ | ❌ |
 | codex | ✅ Returns available models via `configOptions` | ✅ Returns the selected model's supported reasoning efforts via `configOptions` | ❌ |
 | gemini | ❌ No `configOptions` emitted; see [Gemini CLI account migration guidance](gemini.md) | ❌ | ❌ |
-| antigravity | ✅ Returns available models via `configOptions`; `agy-acp` fetches them from `agy models`, with cache and static fallback | ❌ | ❌ |
+| antigravity | ✅ Returns available models via `configOptions` via native `agy acp` | ❌ | ❌ |
 | opencode | ✅ Emits model `configOptions` at session creation in OpenCode 1.17.9 (source-confirmed; live OpenAB session capture pending) | ❌ | ❌ |
 | devin | ✅ Emits model `configOptions` at session creation (ACP client evidence; live OpenAB session capture pending) | ❌ | ❌ |
 | cursor-agent | ❌ (tracking: #493) | ❌ | ❌ |

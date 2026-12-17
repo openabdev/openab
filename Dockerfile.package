@@ -2,7 +2,6 @@
 # Expects pre-built binaries at build context paths:
 #   ./bin/openab          (required for all targets)
 #   ./bin/openab-agent    (required for native target)
-#   ./bin/agy-acp         (required for antigravity target)
 #
 # Usage: docker build --target <agent> -f Dockerfile.package --build-context bins=./bin .
 
@@ -15,7 +14,7 @@ ARG NODE24_VERSION=24.24.0
 # Stage: bins — pre-built binaries passed in via build context
 # =============================================================================
 FROM scratch AS bins
-COPY openab openab-agent* agy-acp* /
+COPY openab openab-agent* /
 
 # =============================================================================
 # Stage: base-debian — shared runtime base for debian-based agents
@@ -333,11 +332,11 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # =============================================================================
 FROM base-debian AS antigravity
 # One overridable pin drives the download and all persisted image metadata.
-ARG AGY_VERSION=1.2.13
+ARG AGY_VERSION=1.6.0
 ENV AGY_VERSION="${AGY_VERSION}"
 LABEL dev.openab.agy.version="${AGY_VERSION}"
-ARG AGY_SHA256_AMD64=b0f195d37973be7b08c3b705d7fbbcd948dacb4a3c2176ee52ca29f7159bdc21
-ARG AGY_SHA256_ARM64=43bf59be5895475f8a32d4f94f1241f665986ea41a3622579e03b74e1b63dcfb
+ARG AGY_SHA256_AMD64=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
+ARG AGY_SHA256_ARM64=b638ca47e4d6accf481455061cd8108daea8b89ac92f76594aa06ded6a3b4ae8
 # Explicit opt-in for the nightly TLS-only path. Empty SHA values fail closed
 # for every other caller, including release and pre-beta builds.
 ARG ALLOW_UNVERIFIED_NIGHTLY_DOWNLOADS=false
@@ -361,13 +360,12 @@ RUN ARCH=$(dpkg --print-architecture) && \
 ENV HOME=/home/agent
 WORKDIR /home/agent
 COPY --from=bins --chown=agent:agent /openab /usr/local/bin/openab
-COPY --from=bins --chown=agent:agent /agy-acp /usr/local/bin/agy-acp
 RUN mkdir -p /home/agent/.agy && chown -R agent:agent /home/agent
 USER agent
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ARG AGY_AGENT_COMMAND=agy-acp
-ARG AGY_AGENT_AUTH_COMMAND="agy auth"
+ARG AGY_AGENT_COMMAND="agy acp"
+ARG AGY_AGENT_AUTH_COMMAND="agy acp --login"
 ENV OPENAB_AGENT_COMMAND="${AGY_AGENT_COMMAND}"
 ENV OPENAB_AGENT_AUTH_COMMAND="${AGY_AGENT_AUTH_COMMAND}"
 ENTRYPOINT ["tini", "--"]

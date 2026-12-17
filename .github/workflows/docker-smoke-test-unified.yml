@@ -9,7 +9,6 @@ on:
       - 'crates/**'
       - 'Cargo.*'
       - 'openab-agent/**'
-      - 'agy-acp/**'
       - '.github/scripts/node_base_arg.sh'
       - '.github/workflows/docker-smoke-test-unified.yml'
 
@@ -61,7 +60,7 @@ jobs:
           - { name: kimi, agent: "kimi" }
           - { name: mimocode, agent: "mimo" }
           - { name: opencode, agent: "opencode" }
-          - { name: antigravity, agent: "agy-acp" }
+          - { name: antigravity, agent: "agy" }
           - { name: pi, agent: "pi-acp" }
           - { name: native, agent: "openab-agent" }
           - { name: agentcore, agent: "openab" }

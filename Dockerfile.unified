@@ -52,19 +52,13 @@ RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/li
 # Build openab-agent (used by native variant) — copied late to avoid cache busts
 COPY openab-agent/ openab-agent/
 RUN cd openab-agent && { grep -q '^\[workspace\]' Cargo.toml || printf '\n[workspace]\n' >> Cargo.toml; } && cargo build --release
-# Build agy-acp adapter (used by antigravity variant) — copied late to avoid cache busts
-# agy-acp/Cargo.toml already declares [workspace] permanently (see its own comment), so no
-# runtime injection is needed here — unlike openab-agent above.
-COPY agy-acp/ agy-acp/
-RUN cd agy-acp && cargo build --release
 
 # =============================================================================
 # Stage: builder — resolves to either local_builder or prebuilt registry image
 # =============================================================================
 FROM ${BUILDER_IMAGE} AS builder
 RUN for bin in /build/target/release/openab \
-              /build/openab-agent/target/release/openab-agent \
-              /build/agy-acp/target/release/agy-acp; do \
+              /build/openab-agent/target/release/openab-agent; do \
       test -x "$bin" || { echo "ERROR: missing binary: $bin" >&2; exit 1; }; \
     done
 
@@ -360,9 +354,9 @@ CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 # Target: antigravity
 # =============================================================================
 FROM base-debian AS antigravity
-ENV AGY_VERSION=1.2.13
-ARG AGY_SHA256_AMD64=b0f195d37973be7b08c3b705d7fbbcd948dacb4a3c2176ee52ca29f7159bdc21
-ARG AGY_SHA256_ARM64=43bf59be5895475f8a32d4f94f1241f665986ea41a3622579e03b74e1b63dcfb
+ENV AGY_VERSION=1.6.0
+ARG AGY_SHA256_AMD64=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
+ARG AGY_SHA256_ARM64=b638ca47e4d6accf481455061cd8108daea8b89ac92f76594aa06ded6a3b4ae8
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) ASSET="agy_cli_linux_x64.tar.gz"; sha="${AGY_SHA256_AMD64}" ;; \
@@ -379,13 +373,12 @@ RUN ARCH=$(dpkg --print-architecture) && \
 ENV HOME=/home/agent
 WORKDIR /home/agent
 COPY --from=builder --chown=agent:agent /build/target/release/openab /usr/local/bin/openab
-COPY --from=builder --chown=agent:agent /build/agy-acp/target/release/agy-acp /usr/local/bin/agy-acp
 RUN mkdir -p /home/agent/.agy && chown -R agent:agent /home/agent
 USER agent
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="agy-acp"
-ENV OPENAB_AGENT_AUTH_COMMAND="agy auth"
+ENV OPENAB_AGENT_COMMAND="agy acp"
+ENV OPENAB_AGENT_AUTH_COMMAND="agy acp --login"
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
 
