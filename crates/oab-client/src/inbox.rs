@@ -46,7 +46,7 @@ pub const MAX_RECENT_MESSAGE_IDS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppendOutcome {
-    Appended(InboxEvent),
+    Appended(Box<InboxEvent>),
     /// Dropped because unread events reached the configured inbox cap.
     DroppedCap,
     /// Skipped because this Discord message_id was already recorded.
@@ -289,7 +289,10 @@ impl InboxWriter {
     }
 
     /// Append a matched reaction event to the inbox (#1680).
-    pub fn append_reaction_bounded(&mut self, reaction: &DiscordReactionAdd) -> Result<AppendOutcome> {
+    pub fn append_reaction_bounded(
+        &mut self,
+        reaction: &DiscordReactionAdd,
+    ) -> Result<AppendOutcome> {
         let content = truncate_utf8(&reaction.emoji.display(), self.limits.max_content_bytes);
         let event = InboxEvent {
             offset: self.next_offset,
@@ -353,12 +356,12 @@ impl InboxWriter {
         self.next_offset += 1;
         self.event_count += 1;
         self.file_bytes += written_bytes;
-        Ok(AppendOutcome::Appended(event))
+        Ok(AppendOutcome::Appended(Box::new(event)))
     }
 
     pub fn append_message(&mut self, msg: &DiscordMessage) -> Result<InboxEvent> {
         match self.append_message_bounded(msg)? {
-            AppendOutcome::Appended(ev) => Ok(ev),
+            AppendOutcome::Appended(ev) => Ok(*ev),
             AppendOutcome::DroppedCap => {
                 bail!("inbox capacity reached; cannot append message {}", msg.id)
             }
@@ -1008,7 +1011,6 @@ mod tests {
     }
 
     #[test]
-<<<<<<< HEAD
     fn seed_older_persisted_ids_never_evicts_newer_inbox_ids_at_512_cap() {
         let dir = TempDir::new().unwrap();
         let mut writer = InboxWriter::open(dir.path()).unwrap();

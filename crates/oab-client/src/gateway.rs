@@ -40,7 +40,8 @@ const MAX_RECONCILE_PAGES: usize = 10;
 const MAX_RECONCILE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | DIRECT_MESSAGES (1<<12) | DIRECT_MESSAGE_REACTIONS (1<<13) | MESSAGE_CONTENT (1<<15)
-pub const DISCORD_INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15);
+pub const DISCORD_INTENTS: u64 =
+    (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeartbeatAction {
@@ -1461,8 +1462,8 @@ async fn handle_dispatch(
                                         warn!(error = %err, "failed to send UDS notify");
                                     }
                                 }
-                                AppendOutcome::DroppedCap => {
-                                    // Backpressure already logged by InboxWriter.
+                                AppendOutcome::DroppedCap | AppendOutcome::Duplicate => {
+                                    // Backpressure already logged by InboxWriter; reactions do not deduplicate by message_id.
                                 }
                             }
                         } else {

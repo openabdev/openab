@@ -227,7 +227,13 @@ impl MentionFilter {
             if !self.trusted_bots.iter().any(|id| id == &reaction.user_id) {
                 return false;
             }
-        } else if !self.trusted_senders.iter().any(|id| id == &reaction.user_id) {
+        } else if !self
+            .trusted_senders
+            .iter()
+            .any(|id| id == &reaction.user_id)
+            && !(reaction.member.is_none()
+                && self.trusted_bots.iter().any(|id| id == &reaction.user_id))
+        {
             return false;
         }
         match &reaction.guild_id {
@@ -507,5 +513,90 @@ mod tests {
             ..trusted
         };
         assert!(!filter.matches_reaction(&wrong_channel));
+    }
+
+    #[test]
+    fn reaction_filter_covers_dm_trusted_bots_self_ignore_and_empty_fail_closed() {
+        // 1. DM reaction (guild_id: None, member: None) for trusted_senders and trusted_bots
+        let mut filter = sample_filter();
+        filter.allow_dm = true;
+        filter.trusted_senders = vec!["owner-1".to_string()];
+        filter.trusted_bots = vec!["bot-trusted".to_string()];
+
+        let dm_human = DiscordReactionAdd {
+            user_id: "owner-1".to_string(),
+            channel_id: "dm-1".to_string(),
+            message_id: "msg-1".to_string(),
+            guild_id: None,
+            member: None,
+            emoji: DiscordEmoji {
+                id: None,
+                name: Some("👍".to_string()),
+            },
+        };
+        assert!(filter.matches_reaction(&dm_human));
+
+        let dm_trusted_bot = DiscordReactionAdd {
+            user_id: "bot-trusted".to_string(),
+            ..dm_human.clone()
+        };
+        assert!(
+            filter.matches_reaction(&dm_trusted_bot),
+            "trusted_bots DM reaction with member: None must not be dropped"
+        );
+
+        let dm_untrusted = DiscordReactionAdd {
+            user_id: "stranger".to_string(),
+            ..dm_human.clone()
+        };
+        assert!(!filter.matches_reaction(&dm_untrusted));
+
+        filter.allow_dm = false;
+        assert!(!filter.matches_reaction(&dm_human));
+        assert!(!filter.matches_reaction(&dm_trusted_bot));
+
+        // 2. Self-ignore (user_id == bot_id) even if listed in trusted_senders/trusted_bots
+        filter.trusted_senders.push("bot-123".to_string());
+        filter.trusted_bots.push("bot-123".to_string());
+        let self_reaction = DiscordReactionAdd {
+            user_id: "bot-123".to_string(),
+            guild_id: Some("guild-1".to_string()),
+            channel_id: "chan-1".to_string(),
+            ..dm_human.clone()
+        };
+        assert!(!filter.matches_reaction(&self_reaction));
+
+        // 3. Guild trusted_bots vs untrusted bot
+        let guild_trusted_bot = DiscordReactionAdd {
+            user_id: "bot-trusted".to_string(),
+            guild_id: Some("guild-1".to_string()),
+            channel_id: "chan-1".to_string(),
+            member: Some(DiscordReactionMember {
+                user: Some(DiscordUser {
+                    id: "bot-trusted".to_string(),
+                    username: Some("helper".to_string()),
+                    bot: true,
+                }),
+            }),
+            ..dm_human.clone()
+        };
+        assert!(filter.matches_reaction(&guild_trusted_bot));
+
+        let guild_untrusted_bot = DiscordReactionAdd {
+            user_id: "bot-other".to_string(),
+            ..guild_trusted_bot
+        };
+        assert!(!filter.matches_reaction(&guild_untrusted_bot));
+
+        // 4. Empty trusted_senders and trusted_bots fail closed
+        filter.trusted_senders.clear();
+        filter.trusted_bots.clear();
+        let guild_human = DiscordReactionAdd {
+            user_id: "owner-1".to_string(),
+            guild_id: Some("guild-1".to_string()),
+            channel_id: "chan-1".to_string(),
+            ..dm_human
+        };
+        assert!(!filter.matches_reaction(&guild_human));
     }
 }

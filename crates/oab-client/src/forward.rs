@@ -334,7 +334,15 @@ pub async fn post_once(
 /// re-sends and across inbox rebuilds.
 pub fn idempotency_key(event: &InboxEvent) -> String {
     if event.kind.as_deref() == Some("reaction") {
-        format!("discord:reaction:{}:{}", event.offset, event.message_id)
+        let emoji = event
+            .emoji_id
+            .as_deref()
+            .or(event.emoji_name.as_deref())
+            .unwrap_or(event.content.as_str());
+        format!(
+            "discord:reaction:{}:{}:{}",
+            event.message_id, event.author_id, emoji
+        )
     } else {
         format!("discord:{}", event.message_id)
     }
@@ -730,5 +738,36 @@ mod tests {
             emoji_id: None,
         };
         assert_eq!(idempotency_key(&ev), "discord:1234");
+    }
+
+    #[test]
+    fn reaction_idempotency_key_is_stable_across_offsets() {
+        let base = InboxEvent {
+            offset: 1,
+            timestamp: "t".into(),
+            kind: Some("reaction".into()),
+            guild_id: None,
+            channel_id: "c".into(),
+            author_id: "u1".into(),
+            author_username: None,
+            message_id: "m99".into(),
+            content: "✅".into(),
+            reconciled: false,
+            emoji_name: Some("✅".into()),
+            emoji_id: None,
+        };
+        let replayed = InboxEvent {
+            offset: 42,
+            ..base.clone()
+        };
+        assert_eq!(idempotency_key(&base), "discord:reaction:m99:u1:✅");
+        assert_eq!(idempotency_key(&base), idempotency_key(&replayed));
+
+        let custom = InboxEvent {
+            emoji_id: Some("998877".into()),
+            emoji_name: Some("shipit".into()),
+            ..base
+        };
+        assert_eq!(idempotency_key(&custom), "discord:reaction:m99:u1:998877");
     }
 }
