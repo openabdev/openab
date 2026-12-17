@@ -29,7 +29,18 @@ jobs:
 
             for (const issue of issues.data) {
               if (issue.pull_request) continue;
-              if (issue.labels.some(l => l.name === EXEMPT_LABEL)) continue;
+              if (issue.labels.some(l => l.name === EXEMPT_LABEL)) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: issue.number,
+                    name: label
+                  });
+                } catch (err) {
+                  if (err.status !== 404) throw err;
+                }
+                continue;
+              }
 
               const { data: events } = await github.rest.issues.listEvents({
                 ...context.repo,
