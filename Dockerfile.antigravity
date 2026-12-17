@@ -18,22 +18,14 @@ COPY crates/ crates/
 COPY src/ src/
 RUN touch src/main.rs crates/openab-core/src/lib.rs crates/openab-gateway/src/lib.rs crates/openab-mcp/src/lib.rs crates/openab-cp/src/lib.rs && cargo build --release
 
-# --- Build agy-acp adapter ---
-FROM rust:1-bookworm AS adapter-builder
-WORKDIR /build
-COPY agy-acp/Cargo.toml ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -rf src
-COPY agy-acp/src/ src/
-RUN touch src/main.rs && cargo build --release
-
 # --- Runtime stage ---
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl procps tini unzip && rm -rf /var/lib/apt/lists/*
 
 # Install agy (Google Antigravity CLI) — pinned version
-ENV AGY_VERSION=1.2.13
-ARG AGY_SHA256_AMD64=b0f195d37973be7b08c3b705d7fbbcd948dacb4a3c2176ee52ca29f7159bdc21
-ARG AGY_SHA256_ARM64=43bf59be5895475f8a32d4f94f1241f665986ea41a3622579e03b74e1b63dcfb
+ENV AGY_VERSION=1.6.0
+ARG AGY_SHA256_AMD64=fa87f972d284c69cc2dad2ed3f080c7a3ef2293ab49798ac6f338acd7db8b4c6
+ARG AGY_SHA256_ARM64=b638ca47e4d6accf481455061cd8108daea8b89ac92f76594aa06ded6a3b4ae8
 RUN ARCH=$(dpkg --print-architecture) && \
     case "$ARCH" in \
       amd64) ASSET="agy_cli_linux_x64.tar.gz"; sha="${AGY_SHA256_AMD64}" ;; \
@@ -61,15 +53,14 @@ ENV HOME=/home/agent
 WORKDIR /home/agent
 
 COPY --from=builder --chown=agent:agent /build/target/release/openab /usr/local/bin/openab
-COPY --from=adapter-builder --chown=agent:agent /build/target/release/agy-acp /usr/local/bin/agy-acp
 
 RUN mkdir -p /home/agent/.gemini && chown -R agent:agent /home/agent
 
 USER agent
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
-ENV OPENAB_AGENT_COMMAND="agy-acp"
-ENV OPENAB_AGENT_AUTH_COMMAND="agy auth"
+ENV OPENAB_AGENT_COMMAND="agy acp"
+ENV OPENAB_AGENT_AUTH_COMMAND="agy acp --login"
 
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]

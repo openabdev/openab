@@ -147,7 +147,7 @@ cargo check
 
 ### Agent subprocess environment
 
-OAB spawns agent adapters (agy-acp, codex-acp, etc.) as child processes with a **minimal environment** — only env vars explicitly listed in `[agent].env` config are passed. No `.profile`, `.bashrc`, or login shell is sourced.
+OAB spawns agent adapters and native ACP servers (codex-acp, `agy acp`, etc.) as child processes with a **minimal environment** — only env vars explicitly listed in `[agent].env` config are passed. No `.profile`, `.bashrc`, or login shell is sourced.
 
 If your agent adapter spawns further subprocesses (e.g. `agy`, `codex`), those tools may depend on PATH entries set up by shell init files (fnm, nvm, cargo, etc.). **Do not rely on login shells (`bash -lc`)** — shell metacharacters in user prompts will break argument passing.
 

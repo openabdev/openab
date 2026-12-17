@@ -106,7 +106,7 @@ jobs:
           echo "Building: $SELECTED"
 
   # ---------------------------------------------------------------------------
-  # Compile openab (and openab-agent, agy-acp) once per architecture.
+  # Compile openab (and openab-agent) once per architecture.
   # Identical to pre-beta-build.yml — the openab binary is built from main; only
   # the agent CLI layer is freshened. Uploads binaries as artifacts.
   # ---------------------------------------------------------------------------
@@ -144,17 +144,11 @@ jobs:
       - name: Build openab-agent
         run: cd openab-agent && printf '\n[workspace]\n' >> Cargo.toml && cargo build --release
 
-      # agy-acp/Cargo.toml already declares [workspace] permanently, so no runtime
-      # injection is needed here — unlike openab-agent above.
-      - name: Build agy-acp
-        run: cd agy-acp && cargo build --release
-
       - name: Collect binaries
         run: |
           mkdir -p bins
           cp target/release/openab bins/
           cp openab-agent/target/release/openab-agent bins/
-          cp agy-acp/target/release/agy-acp bins/
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4
