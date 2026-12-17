@@ -720,6 +720,7 @@ mod tests {
             author_username: None,
             message_id: "1234".into(),
             content: "x".into(),
+            reconciled: false,
         };
         assert_eq!(idempotency_key(&ev), "discord:1234");
     }

@@ -438,6 +438,7 @@ async fn main() -> Result<()> {
                 },
                 allow_insecure_ws: args.allow_insecure_gateway_url,
                 proxy_url: args.proxy_url.map(|u| u.as_str().to_string()),
+                discord_api_base: None,
             };
             install_daemon_panic_hook();
             if let Err(err) = run_daemon(cfg).await {
