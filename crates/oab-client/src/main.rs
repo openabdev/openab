@@ -2,12 +2,16 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use oab_client::filter::MentionFilter;
 use oab_client::forward::{run_forward, ForwardConfig, ForwardExit, Shutdown, WebhookUrl};
-use oab_client::gateway::{run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL};
+use oab_client::gateway::{
+    read_daemon_status, run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL,
+};
 use oab_client::hook::evaluate_hook;
 use oab_client::inbox::{
     ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
-use oab_client::lock::{WaiterLock, WatermarkLock};
+use oab_client::lock::{
+    probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
+};
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
@@ -42,6 +46,8 @@ enum Commands {
     Ack(AckArgs),
     /// Evaluate the 3-way hook check (waiter alive / in-flight grace / wake delivery or re-arm).
     HookCheck(HookCheckArgs),
+    /// Report daemon + waiter liveness, Gateway readiness, and inbox unread status.
+    Status(StatusArgs),
     /// Deliver inbox events, in order, to a runtime's inbound HTTP webhook and
     /// ack each one after a 2xx. Exclusive with `wait` on the same state dir.
     Forward(ForwardArgs),
@@ -335,6 +341,13 @@ struct HookCheckArgs {
 }
 
 #[derive(Args, Debug)]
+struct StatusArgs {
+    /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
+}
+
+#[derive(Args, Debug)]
 struct ForwardArgs {
     /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
     #[arg(long, default_value_os_t = default_state_dir())]
@@ -490,6 +503,30 @@ async fn main() -> Result<()> {
         Commands::HookCheck(args) => {
             let decision = evaluate_hook(&args.state_dir, args.grace_secs)?;
             println!("{}", serde_json::to_string(&decision)?);
+        }
+        Commands::Status(args) => {
+            let daemon_info = probe_lock_info(&args.state_dir, DAEMON_LOCK_FILE)?;
+            let waiter_info = probe_lock_info(&args.state_dir, WAITER_LOCK_FILE)?;
+            let daemon_alive = daemon_info.is_some();
+            let waiter_alive = waiter_info.is_some();
+            let daemon_status = read_daemon_status(&args.state_dir);
+            let gateway_ready =
+                daemon_alive && daemon_status.as_ref().is_some_and(|s| s.status == "ready");
+            let watermark = read_watermark(&args.state_dir)?;
+            let unread = read_unread(&args.state_dir, watermark)?;
+            println!(
+                "{}",
+                json!({
+                    "daemon_alive": daemon_alive,
+                    "daemon_pid": daemon_info.map(|i| i.pid),
+                    "waiter_alive": waiter_alive,
+                    "waiter_pid": waiter_info.map(|i| i.pid),
+                    "gateway_ready": gateway_ready,
+                    "daemon_status": daemon_status,
+                    "watermark": watermark,
+                    "unread_count": unread.len(),
+                })
+            );
         }
         Commands::Forward(args) => {
             let code = run_forward_cmd(args).await?;

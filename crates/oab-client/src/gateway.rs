@@ -1,5 +1,5 @@
 use crate::filter::{DiscordMessage, MentionFilter};
-use crate::inbox::{ensure_state_dir, AppendOutcome, InboxWriter};
+use crate::inbox::{ensure_state_dir, is_newer_snowflake, AppendOutcome, InboxWriter};
 use crate::lock::DaemonLock;
 use crate::reply::{decode_http_response, discord_request};
 use crate::token::SecretToken;
@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -30,8 +31,12 @@ const SESSION_PERSIST_INTERVAL: Duration = Duration::from_secs(2);
 const SESSION_PERSIST_SEQ_STRIDE: u64 = 25;
 const DEFAULT_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const LAST_SEEN_IDS_FILE: &str = "last_seen_ids.json";
+pub const DAEMON_STATUS_FILE: &str = "daemon_status.json";
 const RECONCILE_LOOKBACK_SECS: i64 = 60 * 60;
 const RECONCILE_MESSAGE_LIMIT: usize = 50;
+const RECONCILE_PAGE_LIMIT: usize = 100;
+const MAX_RECONCILE_PAGES: usize = 10;
 const MAX_RECONCILE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Discord intents: GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
@@ -226,6 +231,155 @@ impl SessionCheckpoint {
 
 fn is_non_resumable_close(frame: &Option<CloseFrame<'_>>) -> bool {
     matches!(frame.as_ref().map(|f| u16::from(f.code)), Some(4007 | 4009))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LastSeenIds {
+    channels: BTreeMap<String, String>,
+    dirty: bool,
+}
+
+pub fn last_seen_ids_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(LAST_SEEN_IDS_FILE)
+}
+
+pub fn daemon_status_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(DAEMON_STATUS_FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub status: String,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_at: Option<String>,
+    pub updated_at: String,
+}
+
+fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let json = serde_json::to_string_pretty(value)?;
+    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .with_context(|| format!("failed to open temp file {}", tmp_path.display()))?;
+    f.write_all(json.as_bytes())?;
+    f.write_all(
+        b"
+",
+    )?;
+    f.sync_all()?;
+    fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
+    ensure_state_dir(state_dir)?;
+    write_json_0600_atomic(&daemon_status_path(state_dir), status)
+}
+
+pub fn read_daemon_status(state_dir: &Path) -> Option<DaemonStatus> {
+    let path = daemon_status_path(state_dir);
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() > MAX_SESSION_FILE_BYTES {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+impl LastSeenIds {
+    pub fn load(state_dir: &Path, inbox: &InboxWriter) -> Self {
+        let mut channels = BTreeMap::new();
+        let path = last_seen_ids_path(state_dir);
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() <= MAX_SESSION_FILE_BYTES {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    if let Ok(parsed) = serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+                        for (ch, id) in parsed {
+                            if !ch.is_empty() && !id.is_empty() {
+                                channels.insert(ch, id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut dirty = false;
+        for (ch, id) in inbox.known_channel_max_ids() {
+            match channels.get(ch) {
+                Some(cur) if !is_newer_snowflake(id, cur) => {}
+                _ => {
+                    channels.insert(ch.clone(), id.clone());
+                    dirty = true;
+                }
+            }
+        }
+        Self { channels, dirty }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.channels.is_empty()
+    }
+
+    pub fn contains(&self, channel_id: &str) -> bool {
+        self.channels.contains_key(channel_id)
+    }
+
+    pub fn get(&self, channel_id: &str) -> Option<&str> {
+        self.channels.get(channel_id).map(|s| s.as_str())
+    }
+
+    pub fn observe(&mut self, channel_id: &str, message_id: &str) -> bool {
+        if channel_id.is_empty() || message_id.is_empty() {
+            return false;
+        }
+        match self.channels.get(channel_id) {
+            Some(cur) if !is_newer_snowflake(message_id, cur) => false,
+            _ => {
+                self.channels
+                    .insert(channel_id.to_string(), message_id.to_string());
+                self.dirty = true;
+                true
+            }
+        }
+    }
+
+    pub fn target_channels(&self, configured_channel: Option<&str>) -> Vec<String> {
+        let mut set: BTreeSet<String> = self.channels.keys().cloned().collect();
+        if let Some(ch) = configured_channel {
+            if !ch.is_empty() {
+                set.insert(ch.to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn flush_if_dirty(&mut self, state_dir: &Path) {
+        if !self.dirty {
+            return;
+        }
+        if let Err(err) = ensure_state_dir(state_dir)
+            .and_then(|()| write_json_0600_atomic(&last_seen_ids_path(state_dir), &self.channels))
+        {
+            warn!(error = %err, "failed to persist last_seen_ids.json");
+            return;
+        }
+        self.dirty = false;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -672,6 +826,8 @@ pub(crate) async fn run_daemon_inner(
         }
     }
 
+    let mut last_seen = LastSeenIds::load(&cfg.state_dir, &inbox);
+
     let mut checkpoint = SessionCheckpoint {
         last_persisted_seq: if state.should_resume() {
             state.seq
@@ -712,6 +868,18 @@ pub(crate) async fn run_daemon_inner(
                 checkpoint
                     .flush_if_dirty(&cfg.state_dir, &state, &inbox)
                     .await;
+                last_seen.flush_if_dirty(&cfg.state_dir);
+                let _ = write_daemon_status(
+                    &cfg.state_dir,
+                    &DaemonStatus {
+                        status: "stopped".to_string(),
+                        pid: std::process::id(),
+                        session_id: state.session_id.clone(),
+                        auth_mode: None,
+                        ready_at: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                );
                 return Ok(());
             }
             res = run_single_session(
@@ -719,6 +887,7 @@ pub(crate) async fn run_daemon_inner(
                 &cfg,
                 &mut state,
                 &mut inbox,
+                &mut last_seen,
                 &mut checkpoint,
             ) => res,
         };
@@ -875,6 +1044,7 @@ async fn run_single_session(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
+    last_seen: &mut LastSeenIds,
     checkpoint: &mut SessionCheckpoint,
 ) -> Result<SessionExit> {
     validate_gateway_url(url, state.allow_insecure_ws)?;
@@ -1010,6 +1180,7 @@ async fn run_single_session(
                                     cfg,
                                     state,
                                     inbox,
+                                    last_seen,
                                     post_gap_identify,
                                 )
                                 .await?
@@ -1033,6 +1204,7 @@ async fn run_single_session(
                                     }
                                     DispatchOutcome::BackpressureReconnect => {
                                         checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
+                                last_seen.flush_if_dirty(&cfg.state_dir);
                                         let _ = tokio::time::timeout(
                                             DEFAULT_WRITE_TIMEOUT,
                                             write.close(),
@@ -1128,6 +1300,7 @@ async fn handle_dispatch(
     cfg: &DaemonConfig,
     state: &mut GatewayState,
     inbox: &mut InboxWriter,
+    last_seen: &mut LastSeenIds,
     post_gap_identify: bool,
 ) -> Result<DispatchOutcome> {
     let Some(name) = event_name else {
@@ -1160,10 +1333,31 @@ async fn handle_dispatch(
                     gap_duration_ms,
                     "gateway READY"
                 );
-                state.on_ready(session_id, resume_url);
-                if post_gap_identify {
-                    reconcile_missed_mentions(cfg, inbox, lookback_from, ready_at, gap_duration_ms)
-                        .await;
+                state.on_ready(session_id.clone(), resume_url);
+                if let Err(err) = write_daemon_status(
+                    &cfg.state_dir,
+                    &DaemonStatus {
+                        status: "ready".to_string(),
+                        pid: std::process::id(),
+                        session_id: Some(session_id),
+                        auth_mode: Some("identify".to_string()),
+                        ready_at: Some(ready_at.to_rfc3339()),
+                        updated_at: ready_at.to_rfc3339(),
+                    },
+                ) {
+                    warn!(error = %err, "failed to write daemon_status.json on READY");
+                }
+                if post_gap_identify || !last_seen.is_empty() {
+                    reconcile_missed_mentions(
+                        cfg,
+                        inbox,
+                        last_seen,
+                        lookback_from,
+                        ready_at,
+                        gap_duration_ms,
+                        post_gap_identify,
+                    )
+                    .await;
                 }
                 immediate_persist = true;
                 established = true;
@@ -1178,7 +1372,21 @@ async fn handle_dispatch(
                 gap_duration_ms,
                 "gateway RESUMED"
             );
+            let resumed_at = Utc::now();
             state.on_resumed();
+            if let Err(err) = write_daemon_status(
+                &cfg.state_dir,
+                &DaemonStatus {
+                    status: "ready".to_string(),
+                    pid: std::process::id(),
+                    session_id: state.session_id.clone(),
+                    auth_mode: Some("resume".to_string()),
+                    ready_at: Some(resumed_at.to_rfc3339()),
+                    updated_at: resumed_at.to_rfc3339(),
+                },
+            ) {
+                warn!(error = %err, "failed to write daemon_status.json on RESUMED");
+            }
             immediate_persist = true;
             established = true;
         }
@@ -1187,6 +1395,15 @@ async fn handle_dispatch(
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordMessage>(d) {
                     Ok(msg) => {
+                        let track_channel = cfg
+                            .filter
+                            .channel_id
+                            .as_deref()
+                            .is_none_or(|c| c == msg.channel_id)
+                            || last_seen.contains(&msg.channel_id);
+                        if track_channel {
+                            last_seen.observe(&msg.channel_id, &msg.id);
+                        }
                         if cfg.filter.discarded_by_trust_gate(&msg)
                             && cfg.filter.structurally_mentions_bot(&msg)
                         {
@@ -1195,6 +1412,8 @@ async fn handle_dispatch(
                         if cfg.filter.matches(&msg) {
                             match inbox.append_message_bounded(&msg)? {
                                 AppendOutcome::Appended(ev) => {
+                                    last_seen.observe(&msg.channel_id, &msg.id);
+                                    last_seen.flush_if_dirty(&cfg.state_dir);
                                     info!(offset = ev.offset, message_id = %ev.message_id, "appended mention to inbox");
                                     if let Err(err) = send_notify(&cfg.state_dir).await {
                                         warn!(error = %err, "failed to send UDS notify");
@@ -1233,44 +1452,22 @@ async fn handle_dispatch(
     })
 }
 
-async fn reconcile_missed_mentions(
+async fn fetch_channel_messages_page(
     cfg: &DaemonConfig,
-    inbox: &mut InboxWriter,
-    lookback_from: Option<DateTime<Utc>>,
-    ready_at: DateTime<Utc>,
+    channel_id: &str,
+    after_id: Option<&str>,
+    limit: usize,
     gap_duration_ms: u64,
-) {
-    let Some(channel_id) = cfg.filter.channel_id.as_deref() else {
-        info!(
-            gap_duration_ms,
-            "post-gap reconciliation skipped: no watched channel_id configured"
-        );
-        return;
-    };
-    if cfg.filter.trusted_senders.is_empty() {
-        info!(
-            channel_id = %channel_id,
-            gap_duration_ms,
-            "post-gap reconciliation skipped: no trusted senders configured"
-        );
-        return;
-    }
-
-    let max_start = ready_at - chrono::Duration::seconds(RECONCILE_LOOKBACK_SECS);
-    let fallback_from = lookback_from.or_else(|| {
-        inbox
-            .last_event_timestamp()
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-    });
-    let window_start = fallback_from.map(|t| t.max(max_start)).unwrap_or(max_start);
-
+) -> Option<Vec<DiscordMessage>> {
     let base = cfg
         .discord_api_base
         .as_deref()
         .unwrap_or("https://discord.com/api/v10")
         .trim_end_matches('/');
-    let url = format!("{base}/channels/{channel_id}/messages?limit={RECONCILE_MESSAGE_LIMIT}");
+    let url = match after_id {
+        Some(after) => format!("{base}/channels/{channel_id}/messages?after={after}&limit={limit}"),
+        None => format!("{base}/channels/{channel_id}/messages?limit={limit}"),
+    };
 
     let raw = match discord_request(
         "GET",
@@ -1290,7 +1487,7 @@ async fn reconcile_missed_mentions(
                 error = %err,
                 "post-gap reconciliation REST fetch failed; continuing"
             );
-            return;
+            return None;
         }
     };
 
@@ -1307,7 +1504,7 @@ async fn reconcile_missed_mentions(
                 error = %err,
                 "post-gap reconciliation HTTP decode failed; continuing"
             );
-            return;
+            return None;
         }
     };
     if status != 200 {
@@ -1317,11 +1514,11 @@ async fn reconcile_missed_mentions(
             http_status = status,
             "post-gap reconciliation REST endpoint returned non-200; continuing"
         );
-        return;
+        return None;
     }
 
-    let messages: Vec<DiscordMessage> = match serde_json::from_slice(&body) {
-        Ok(msgs) => msgs,
+    match serde_json::from_slice::<Vec<DiscordMessage>>(&body) {
+        Ok(msgs) => Some(msgs),
         Err(err) => {
             warn!(
                 channel_id = %channel_id,
@@ -1329,85 +1526,175 @@ async fn reconcile_missed_mentions(
                 error = %err,
                 "post-gap reconciliation JSON parse failed; continuing"
             );
-            return;
+            None
         }
-    };
+    }
+}
 
-    let scanned = messages.len();
-    // Discord returns newest-first; sort chronologically (oldest-first) for inbox ordering.
-    let mut ordered: Vec<(DateTime<Utc>, DiscordMessage)> = messages
-        .into_iter()
-        .rev()
-        .filter_map(|mut msg| {
-            let ts = DateTime::parse_from_rfc3339(&msg.timestamp)
-                .ok()?
-                .with_timezone(&Utc);
+async fn reconcile_missed_mentions(
+    cfg: &DaemonConfig,
+    inbox: &mut InboxWriter,
+    last_seen: &mut LastSeenIds,
+    lookback_from: Option<DateTime<Utc>>,
+    ready_at: DateTime<Utc>,
+    gap_duration_ms: u64,
+    post_gap_identify: bool,
+) {
+    let channels = last_seen.target_channels(cfg.filter.channel_id.as_deref());
+    if channels.is_empty() {
+        info!(
+            gap_duration_ms,
+            "post-gap reconciliation skipped: no known or watched channel_id configured"
+        );
+        return;
+    }
+    if cfg.filter.trusted_senders.is_empty() {
+        info!(
+            gap_duration_ms,
+            "post-gap reconciliation skipped: no trusted senders configured"
+        );
+        return;
+    }
+
+    let max_start = ready_at - chrono::Duration::seconds(RECONCILE_LOOKBACK_SECS);
+    let fallback_from = lookback_from.or_else(|| {
+        inbox
+            .last_event_timestamp()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    });
+    let window_start = fallback_from.map(|t| t.max(max_start)).unwrap_or(max_start);
+
+    for channel_id in channels {
+        let initial_after = last_seen.get(&channel_id).map(|s| s.to_string());
+        let mut all_msgs: Vec<DiscordMessage> = Vec::new();
+        let mut use_time_window = false;
+
+        if let Some(mut cursor) = initial_after.filter(|id| id.parse::<u64>().is_ok()) {
+            for _page in 0..MAX_RECONCILE_PAGES {
+                let Some(page) = fetch_channel_messages_page(
+                    cfg,
+                    &channel_id,
+                    Some(&cursor),
+                    RECONCILE_PAGE_LIMIT,
+                    gap_duration_ms,
+                )
+                .await
+                else {
+                    break;
+                };
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let mut newest_in_page = cursor.clone();
+                for m in page {
+                    if is_newer_snowflake(&m.id, &newest_in_page) {
+                        newest_in_page = m.id.clone();
+                    }
+                    all_msgs.push(m);
+                }
+                if page_len < RECONCILE_PAGE_LIMIT || newest_in_page == cursor {
+                    break;
+                }
+                cursor = newest_in_page;
+            }
+        } else if post_gap_identify {
+            use_time_window = true;
+            if let Some(page) = fetch_channel_messages_page(
+                cfg,
+                &channel_id,
+                None,
+                RECONCILE_MESSAGE_LIMIT,
+                gap_duration_ms,
+            )
+            .await
+            {
+                all_msgs.extend(page);
+            }
+        } else {
+            continue;
+        }
+
+        let scanned = all_msgs.len();
+        // Sort chronologically (oldest snowflake / timestamp first) for inbox ordering.
+        all_msgs.sort_by(|a, b| match (a.id.parse::<u64>(), b.id.parse::<u64>()) {
+            (Ok(ai), Ok(bi)) => ai.cmp(&bi),
+            _ => a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)),
+        });
+
+        let mut synthesized = 0usize;
+        let mut duplicates = 0usize;
+        let mut dropped = 0usize;
+
+        for mut msg in all_msgs {
             if msg.guild_id.is_none() {
                 msg.guild_id = cfg.filter.guild_id.clone();
             }
-            Some((ts, msg))
-        })
-        .collect();
-    ordered.sort_by_key(|(ts, _)| *ts);
-
-    let mut synthesized = 0usize;
-    let mut duplicates = 0usize;
-    let mut dropped = 0usize;
-
-    for (ts, msg) in ordered {
-        if ts < window_start {
-            continue;
-        }
-        let is_trusted_human = !msg.author.bot
-            && cfg
-                .filter
-                .trusted_senders
-                .iter()
-                .any(|id| id == &msg.author.id);
-        if !is_trusted_human || !cfg.filter.matches(&msg) {
-            continue;
-        }
-        match inbox.append_message_bounded_with_reconciled(&msg, true) {
-            Ok(AppendOutcome::Appended(ev)) => {
-                synthesized += 1;
-                info!(
-                    offset = ev.offset,
-                    message_id = %ev.message_id,
-                    author_id = %ev.author_id,
-                    reconciled = true,
-                    "synthesized reconciled mention into inbox"
-                );
-                if let Err(err) = send_notify(&cfg.state_dir).await {
-                    warn!(error = %err, "failed to send UDS notify for reconciled mention");
+            last_seen.observe(&channel_id, &msg.id);
+            if use_time_window {
+                let Some(ts) = DateTime::parse_from_rfc3339(&msg.timestamp)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc))
+                else {
+                    continue;
+                };
+                if ts < window_start {
+                    continue;
                 }
             }
-            Ok(AppendOutcome::Duplicate) => {
-                duplicates += 1;
+            let is_trusted_human = !msg.author.bot
+                && cfg
+                    .filter
+                    .trusted_senders
+                    .iter()
+                    .any(|id| id == &msg.author.id);
+            if !is_trusted_human || !cfg.filter.matches(&msg) {
+                continue;
             }
-            Ok(AppendOutcome::DroppedCap) => {
-                dropped += 1;
-            }
-            Err(err) => {
-                warn!(
-                    message_id = %msg.id,
-                    error = %err,
-                    "failed to append reconciled mention to inbox"
-                );
+            match inbox.append_message_bounded_with_reconciled(&msg, true) {
+                Ok(AppendOutcome::Appended(ev)) => {
+                    synthesized += 1;
+                    info!(
+                        offset = ev.offset,
+                        message_id = %ev.message_id,
+                        author_id = %ev.author_id,
+                        reconciled = true,
+                        "synthesized reconciled mention into inbox"
+                    );
+                    if let Err(err) = send_notify(&cfg.state_dir).await {
+                        warn!(error = %err, "failed to send UDS notify for reconciled mention");
+                    }
+                }
+                Ok(AppendOutcome::Duplicate) => {
+                    duplicates += 1;
+                }
+                Ok(AppendOutcome::DroppedCap) => {
+                    dropped += 1;
+                }
+                Err(err) => {
+                    warn!(
+                        message_id = %msg.id,
+                        error = %err,
+                        "failed to append reconciled mention to inbox"
+                    );
+                }
             }
         }
+
+        info!(
+            channel_id = %channel_id,
+            ready_at = %ready_at.to_rfc3339(),
+            gap_duration_ms,
+            scanned,
+            synthesized,
+            duplicates,
+            dropped,
+            "post-gap reconciliation complete"
+        );
     }
 
-    info!(
-        channel_id = %channel_id,
-        window_start = %window_start.to_rfc3339(),
-        ready_at = %ready_at.to_rfc3339(),
-        gap_duration_ms,
-        scanned,
-        synthesized,
-        duplicates,
-        dropped,
-        "post-gap reconciliation complete"
-    );
+    last_seen.flush_if_dirty(&cfg.state_dir);
 }
 
 #[cfg(test)]
@@ -2369,5 +2656,62 @@ mod tests {
         let _ = shutdown_tx.send(Some("TEST_DONE"));
         daemon_task.await.unwrap().unwrap();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn last_seen_ids_seeds_from_inbox_advances_monotonically_and_persists_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut inbox = InboxWriter::open(dir.path()).unwrap();
+        let msg1 = DiscordMessage {
+            id: "100".to_string(),
+            channel_id: "ch-1".to_string(),
+            guild_id: Some("g1".to_string()),
+            author: crate::filter::DiscordUser {
+                id: "u1".to_string(),
+                username: None,
+                bot: false,
+            },
+            content: "<@bot> hi".to_string(),
+            timestamp: "2026-12-17T16:00:00Z".to_string(),
+            mentions: vec![],
+            mention_roles: vec![],
+        };
+        inbox.append_message(&msg1).unwrap();
+
+        let mut last_seen = LastSeenIds::load(dir.path(), &inbox);
+        assert_eq!(last_seen.get("ch-1"), Some("100"));
+        assert!(!last_seen.observe("ch-1", "99"));
+        assert!(last_seen.observe("ch-1", "200"));
+        assert!(last_seen.observe("ch-2", "50"));
+        last_seen.flush_if_dirty(dir.path());
+
+        let meta = fs::metadata(last_seen_ids_path(dir.path())).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let reloaded = LastSeenIds::load(dir.path(), &inbox);
+        assert_eq!(reloaded.get("ch-1"), Some("200"));
+        assert_eq!(reloaded.get("ch-2"), Some("50"));
+        let targets = reloaded.target_channels(Some("ch-3"));
+        assert_eq!(targets, vec!["ch-1", "ch-2", "ch-3"]);
+    }
+
+    #[test]
+    fn daemon_status_writes_0600_and_round_trips() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let st = DaemonStatus {
+            status: "ready".to_string(),
+            pid: 4242,
+            session_id: Some("sess-42".to_string()),
+            auth_mode: Some("identify".to_string()),
+            ready_at: Some("2026-12-17T16:00:00Z".to_string()),
+            updated_at: "2026-12-17T16:00:00Z".to_string(),
+        };
+        write_daemon_status(dir.path(), &st).unwrap();
+        let meta = fs::metadata(daemon_status_path(dir.path())).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let loaded = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(loaded, st);
     }
 }

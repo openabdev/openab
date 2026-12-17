@@ -153,29 +153,45 @@ impl WatermarkLock {
     }
 }
 
-/// Probe whether an `oab-client wait` process currently holds the `flock`.
-pub fn is_waiter_alive(state_dir: &Path) -> Result<bool> {
-    let path = waiter_lock_path(state_dir);
+/// Probe whether an exclusive `flock` is currently held on `filename`,
+/// returning its `WaiterInfo` (PID + start timestamp) when alive.
+pub fn probe_lock_info(state_dir: &Path, filename: &str) -> Result<Option<WaiterInfo>> {
+    let path = state_dir.join(filename);
     let file = match OpenOptions::new().read(true).write(true).open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(e).with_context(|| format!("failed to open waiter lock {}", path.display()))
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("failed to open lock {}", path.display())),
     };
 
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
         if err.kind() == ErrorKind::WouldBlock {
-            return Ok(true);
+            let info = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<WaiterInfo>(s.trim()).ok())
+                .unwrap_or(WaiterInfo {
+                    pid: 0,
+                    started_at_ms: 0,
+                });
+            return Ok(Some(info));
         }
         return Err(err).with_context(|| format!("flock probe failed on {}", path.display()));
     }
 
-    // Acquired and immediately released on drop -> no live waiter.
+    // Acquired and immediately released on drop -> no live holder.
     let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-    Ok(false)
+    Ok(None)
+}
+
+/// Probe whether an `oab-client wait` process currently holds the `flock`.
+pub fn is_waiter_alive(state_dir: &Path) -> Result<bool> {
+    Ok(probe_lock_info(state_dir, WAITER_LOCK_FILE)?.is_some())
+}
+
+/// Probe whether an `oab-client daemon` process currently holds the `flock`.
+pub fn is_daemon_alive(state_dir: &Path) -> Result<bool> {
+    Ok(probe_lock_info(state_dir, DAEMON_LOCK_FILE)?.is_some())
 }
 
 #[cfg(test)]

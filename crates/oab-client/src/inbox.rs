@@ -1,7 +1,7 @@
 use crate::filter::DiscordMessage;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -63,6 +63,21 @@ pub struct AckResult {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+/// Compare two Discord snowflake IDs (or numeric strings) chronologically.
+/// Returns `true` if `candidate` is strictly newer than `current`.
+pub fn is_newer_snowflake(candidate: &str, current: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    if current.is_empty() {
+        return true;
+    }
+    match (candidate.parse::<u64>(), current.parse::<u64>()) {
+        (Ok(c), Ok(cur)) => c > cur,
+        _ => (candidate.len(), candidate) > (current.len(), current),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +146,7 @@ pub struct InboxWriter {
     recent_ids: VecDeque<String>,
     recent_id_set: HashSet<String>,
     last_event_timestamp: Option<String>,
+    channel_max_ids: BTreeMap<String, String>,
 }
 
 impl InboxWriter {
@@ -156,10 +172,12 @@ impl InboxWriter {
             recent_ids: VecDeque::new(),
             recent_id_set: HashSet::new(),
             last_event_timestamp: None,
+            channel_max_ids: BTreeMap::new(),
         };
         if let Ok(existing) = read_inbox_events(&path, 0, None) {
             for ev in existing {
                 writer.last_event_timestamp = Some(ev.timestamp);
+                writer.record_channel_max_id(&ev.channel_id, &ev.message_id);
                 writer.record_seen_id(ev.message_id);
             }
         }
@@ -206,6 +224,23 @@ impl InboxWriter {
 
     pub fn last_event_timestamp(&self) -> Option<&str> {
         self.last_event_timestamp.as_deref()
+    }
+
+    pub fn known_channel_max_ids(&self) -> &BTreeMap<String, String> {
+        &self.channel_max_ids
+    }
+
+    fn record_channel_max_id(&mut self, channel_id: &str, message_id: &str) {
+        if channel_id.is_empty() || message_id.is_empty() {
+            return;
+        }
+        match self.channel_max_ids.get(channel_id) {
+            Some(cur) if !is_newer_snowflake(message_id, cur) => {}
+            _ => {
+                self.channel_max_ids
+                    .insert(channel_id.to_string(), message_id.to_string());
+            }
+        }
     }
 
     /// Append a matched message to the inbox. Returns `AppendOutcome::DroppedCap`
@@ -278,6 +313,7 @@ impl InboxWriter {
         }
         let written_bytes = self.append_line_raw(&line)?;
         self.last_event_timestamp = Some(timestamp);
+        self.record_channel_max_id(&msg.channel_id, &msg.id);
         self.record_seen_id(msg.id.clone());
         self.next_offset += 1;
         self.event_count += 1;
