@@ -1,0 +1,60 @@
+name: Auto Triage
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  auto-triage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Add p2 label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --add-label "p2" --repo "${{ github.repository }}"
+
+      - name: Add issue to Muse Board (Project #2)
+        env:
+          GH_TOKEN: ${{ secrets.MUSE_BOARD_TOKEN }}
+          ISSUE_NODE_ID: ${{ github.event.issue.node_id }}
+          PROJECT_ID: PVT_kwDOEFbZWM4Bv_Nt
+          STATUS_FIELD_ID: PVTSSF_lADOEFbZWM4Bv_Ntzht9TZI
+          BACKLOG_OPTION_ID: f75ad846
+          PRIORITY_FIELD_ID: PVTSSF_lADOEFbZWM4Bv_Ntzht-BCQ
+          P2_OPTION_ID: 0d01afc4
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::warning::MUSE_BOARD_TOKEN is not configured; skipping Muse Board (Project #2) sync."
+            exit 0
+          fi
+
+          ITEM_ID=$(gh api graphql \
+            -f query='mutation($projectId: ID!, $contentId: ID!) { addProjectV2ItemById(input: {projectId: $projectId, contentId: $contentId}) { item { id } } }' \
+            -f projectId="$PROJECT_ID" \
+            -f contentId="$ISSUE_NODE_ID" \
+            --jq '.data.addProjectV2ItemById.item.id')
+
+          if [ -z "$ITEM_ID" ] || [ "$ITEM_ID" = "null" ]; then
+            echo "::error::Failed to add issue $ISSUE_NODE_ID to Project $PROJECT_ID"
+            exit 1
+          fi
+
+          gh api graphql \
+            -f query='mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) { updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {singleSelectOptionId: $optionId}}) { projectV2Item { id } } }' \
+            -f projectId="$PROJECT_ID" \
+            -f itemId="$ITEM_ID" \
+            -f fieldId="$STATUS_FIELD_ID" \
+            -f optionId="$BACKLOG_OPTION_ID" > /dev/null
+
+          gh api graphql \
+            -f query='mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) { updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {singleSelectOptionId: $optionId}}) { projectV2Item { id } } }' \
+            -f projectId="$PROJECT_ID" \
+            -f itemId="$ITEM_ID" \
+            -f fieldId="$PRIORITY_FIELD_ID" \
+            -f optionId="$P2_OPTION_ID" > /dev/null
