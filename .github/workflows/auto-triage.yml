@@ -33,9 +33,11 @@ jobs:
               ;;
           esac
 
-          if [ "$is_insider" = "false" ] && [ -n "${AUTHOR_LOGIN:-}" ]; then
+          author_login_lower=$(printf '%s' "${AUTHOR_LOGIN:-}" | LC_ALL=C tr 'A-Z' 'a-z')
+          if [ "$is_insider" = "false" ] && [ -n "$author_login_lower" ]; then
             for allowed in $INSIDER_ALLOWLIST; do
-              if [ "$AUTHOR_LOGIN" = "$allowed" ]; then
+              allowed_lower=$(printf '%s' "$allowed" | LC_ALL=C tr 'A-Z' 'a-z')
+              if [ "$author_login_lower" = "$allowed_lower" ]; then
                 is_insider=true
                 break
               fi
@@ -95,6 +97,7 @@ jobs:
             exit 0
           fi
 
+          # Check up to 20 project items; issues in >20 projects fall back to addProjectV2ItemById.
           EXISTING_ITEM_ID=$(gh api graphql \
             -f query='query($nodeId: ID!) { node(id: $nodeId) { ... on Issue { projectItems(first: 20) { nodes { id project { id } } } } } }' \
             -f nodeId="$ISSUE_NODE_ID" \
