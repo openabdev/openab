@@ -22,7 +22,7 @@ use tokio_tungstenite::{
     tungstenite::{protocol::CloseFrame, Message},
     MaybeTlsStream, WebSocketStream,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub const DEFAULT_GATEWAY_URL: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 pub const GATEWAY_SESSION_FILE: &str = "gateway_session.json";
@@ -383,6 +383,43 @@ impl LastSeenIds {
         }
         self.dirty = false;
     }
+}
+
+/// A gateway close that Discord's close-code table marks Reconnect=false.
+/// Retrying cannot succeed until the operator fixes the token, intents or
+/// configuration, so the daemon exits with this error instead of backing off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalGatewayClose {
+    pub code: u16,
+    pub meaning: &'static str,
+}
+
+impl std::fmt::Display for TerminalGatewayClose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Discord Gateway closed with code {} ({}); Discord does not allow a reconnect after it",
+            self.code, self.meaning
+        )
+    }
+}
+
+impl std::error::Error for TerminalGatewayClose {}
+
+/// The close's reason text comes from the server, so only the code and a
+/// fixed meaning are kept.
+fn terminal_close(frame: &Option<CloseFrame<'_>>) -> Option<TerminalGatewayClose> {
+    let code = u16::from(frame.as_ref()?.code);
+    let meaning = match code {
+        4004 => "authentication failed",
+        4010 => "invalid shard",
+        4011 => "sharding required",
+        4012 => "invalid API version",
+        4013 => "invalid intent(s)",
+        4014 => "disallowed intent(s)",
+        _ => return None,
+    };
+    Some(TerminalGatewayClose { code, meaning })
 }
 
 #[derive(Debug, Clone)]
@@ -939,6 +976,30 @@ pub(crate) async fn run_daemon_inner(
                 );
                 Some(Duration::from_millis(wait_ms))
             }
+            Err(err) if err.is::<TerminalGatewayClose>() => {
+                error!(
+                    error = %err,
+                    "clearing persisted gateway session and exiting instead of reconnecting"
+                );
+                state.on_invalid_session(false);
+                state.resume_gateway_url = None;
+                checkpoint.reset();
+                clear_gateway_session(&cfg.state_dir);
+                last_seen.flush_if_dirty(&cfg.state_dir);
+                let _ = write_daemon_status(
+                    &cfg.state_dir,
+                    &DaemonStatus {
+                        status: "stopped".to_string(),
+                        pid: std::process::id(),
+                        pid_start_time: crate::process::process_start_time(std::process::id()),
+                        session_id: None,
+                        auth_mode: None,
+                        ready_at: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                );
+                return Err(err);
+            }
             Err(err) => {
                 state.awaiting_heartbeat_ack = false;
                 state.mark_disconnected();
@@ -1091,6 +1152,9 @@ async fn run_single_session(
                 }
                 Message::Close(frame) => {
                     info!(?frame, "gateway closed WebSocket before HELLO");
+                    if let Some(terminal) = terminal_close(&frame) {
+                        return Err(terminal.into());
+                    }
                     if is_non_resumable_close(&frame) {
                         warn!("non-resumable gateway close code; clearing persisted session for fresh IDENTIFY");
                         state.on_invalid_session(false);
@@ -1272,6 +1336,9 @@ async fn run_single_session(
                         state.mark_disconnected();
                         let gap_duration_ms = state.gap_duration_ms(Utc::now());
                         info!(?frame, attempted_resume, gap_duration_ms, "gateway closed WebSocket");
+                        if let Some(terminal) = terminal_close(&frame) {
+                            return Err(terminal.into());
+                        }
                         if is_non_resumable_close(&frame) {
                             warn!(
                                 ?frame,
@@ -2001,6 +2068,74 @@ mod tests {
         assert!(gateway_session_path(dir.path()).exists());
         clear_gateway_session(dir.path());
         assert!(!gateway_session_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn close_codes_map_to_exit_identify_or_resume() {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        #[derive(Debug, PartialEq)]
+        enum After {
+            /// Reconnect=false: clear the session and exit non-zero.
+            Exit(&'static str),
+            /// Clear the session and reconnect with a fresh IDENTIFY.
+            Identify,
+            /// Keep the session and reconnect, resuming if it can.
+            Resume,
+        }
+
+        let after = |code: u16| {
+            let frame = Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "reason from the server".into(),
+            });
+            match (terminal_close(&frame), is_non_resumable_close(&frame)) {
+                (Some(close), false) => {
+                    assert_eq!(close.code, code);
+                    After::Exit(close.meaning)
+                }
+                (None, true) => After::Identify,
+                (None, false) => After::Resume,
+                (Some(_), true) => panic!("close {code} is both terminal and re-identify"),
+            }
+        };
+
+        // Discord's Gateway close-code table, plus the plain WebSocket closes 1000 and 1001.
+        let table = [
+            (1000, After::Resume),
+            (1001, After::Resume),
+            (4000, After::Resume),
+            (4001, After::Resume),
+            (4002, After::Resume),
+            (4003, After::Resume),
+            (4004, After::Exit("authentication failed")),
+            (4005, After::Resume),
+            (4007, After::Identify),
+            (4008, After::Resume),
+            (4009, After::Identify),
+            (4010, After::Exit("invalid shard")),
+            (4011, After::Exit("sharding required")),
+            (4012, After::Exit("invalid API version")),
+            (4013, After::Exit("invalid intent(s)")),
+            (4014, After::Exit("disallowed intent(s)")),
+        ];
+        for (code, expected) in table {
+            assert_eq!(after(code), expected, "close {code}");
+        }
+        assert_eq!(terminal_close(&None), None);
+        assert!(!is_non_resumable_close(&None));
+    }
+
+    #[test]
+    fn terminal_close_message_names_the_code_but_not_the_server_reason() {
+        let message = TerminalGatewayClose {
+            code: 4004,
+            meaning: "authentication failed",
+        }
+        .to_string();
+        assert!(message.contains("4004"));
+        assert!(message.contains("authentication failed"));
+        assert!(!message.contains('\n'));
     }
 
     #[test]
@@ -2756,5 +2891,95 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         let loaded = read_daemon_status(dir.path()).unwrap();
         assert_eq!(loaded, st);
+    }
+
+    /// Runs the daemon against one connection that closes with `code`, before
+    /// HELLO or after IDENTIFY/RESUME, and returns the daemon's result.
+    async fn run_until_close(code: u16, before_hello: bool, state_dir: &Path) -> Result<()> {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            if !before_hello {
+                ws.send(Message::Text(
+                    json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                let _auth = ws.next().await.unwrap().unwrap();
+            }
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "closed by test".into(),
+            })))
+            .await
+            .unwrap();
+            // A daemon that retried would connect again here.
+            let reconnected = tokio::time::timeout(Duration::from_millis(1500), listener.accept())
+                .await
+                .is_ok();
+            assert!(!reconnected, "daemon reconnected after close {code}");
+        });
+
+        let cfg = make_test_daemon_config(
+            format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            state_dir.to_path_buf(),
+        );
+        let (_shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let result = tokio::time::timeout(Duration::from_secs(5), run_daemon_inner(cfg, shutdown))
+            .await
+            .expect("daemon kept running after a terminal close");
+        server_task.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn terminal_close_after_identify_clears_session_and_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        save_gateway_session(
+            dir.path(),
+            &PersistedGatewaySession {
+                session_id: "s1".to_string(),
+                seq: 3,
+                resume_gateway_url: None,
+                recent_message_ids: vec![],
+                last_event_at: None,
+            },
+        )
+        .unwrap();
+
+        let err = run_until_close(4014, false, dir.path()).await.unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<TerminalGatewayClose>().map(|c| c.code),
+            Some(4014)
+        );
+        assert!(!gateway_session_path(dir.path()).exists());
+        assert_eq!(
+            read_daemon_status(dir.path()).map(|s| s.status).as_deref(),
+            Some("stopped")
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_close_before_hello_exits() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = run_until_close(4004, true, dir.path()).await.unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<TerminalGatewayClose>().map(|c| c.code),
+            Some(4004)
+        );
+        assert!(!gateway_session_path(dir.path()).exists());
+        assert_eq!(
+            read_daemon_status(dir.path()).map(|s| s.status).as_deref(),
+            Some("stopped")
+        );
     }
 }
