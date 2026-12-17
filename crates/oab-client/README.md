@@ -70,16 +70,26 @@ Follow these four steps in order. **Never** ask for or paste a Discord bot token
 Download the release archive and `SHA256SUMS` from [`oab-client-v0.2.1`](https://github.com/openabdev/openab/releases/tag/oab-client-v0.2.1) (replace `<platform>` with `linux-amd64`, `linux-arm64`, or `darwin-arm64`):
 
 ```sh
-curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/oab-client-0.2.1-<platform>.tar.gz
-curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-tar -xzf oab-client-0.2.1-<platform>.tar.gz
-./oab-client --version
-./oab-client --help
+# Linux:
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/oab-client-0.2.1-<platform>.tar.gz &&
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/SHA256SUMS &&
+sha256sum -c --ignore-missing SHA256SUMS &&
+tar -xzf oab-client-0.2.1-<platform>.tar.gz &&
+./oab-client --version &&
+./oab-client --help &&
+./oab-client daemon --help
+
+# macOS (darwin-arm64; native `shasum` instead of `sha256sum`):
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/oab-client-0.2.1-darwin-arm64.tar.gz &&
+curl -fsSLO https://github.com/openabdev/openab/releases/download/oab-client-v0.2.1/SHA256SUMS &&
+grep 'oab-client-0.2.1-darwin-arm64.tar.gz' SHA256SUMS | shasum -a 256 -c - &&
+tar -xzf oab-client-0.2.1-darwin-arm64.tar.gz &&
+./oab-client --version &&
+./oab-client --help &&
 ./oab-client daemon --help
 ```
 
-**Explicit stopping point:** Confirm `--version` prints `oab-client 0.2.1` and `daemon --help` lists `--token-vendor-url`, `--token-vendor-key-file`, `--proxy-url`, and the `reply` subcommand. If any prerequisite is missing, **stop here and upgrade** rather than falling back to environment-variable tokens or asking for the bot token in chat.
+**Explicit stopping point:** If the download fails or the SHA-256 check does not match, **stop immediately and remove the downloaded archive** (`rm -f oab-client-0.2.1-<platform>.tar.gz`). Confirm `--version` prints `oab-client 0.2.1`, top-level `./oab-client --help` lists the `reply` subcommand, and `daemon --help` lists `--token-vendor-url`, `--token-vendor-key-file`, and `--proxy-url`. If any prerequisite is missing, **stop here and upgrade** rather than falling back to environment-variable tokens or asking for the bot token in chat.
 
 ### 2. First client-key enrollment & state dir setup
 
