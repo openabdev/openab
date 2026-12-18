@@ -32,12 +32,16 @@ pub const MAX_RELAUNCHES_PER_WINDOW: usize = 3;
 
 /// Compute the effective breaker window so it always spans at least
 /// `MAX_RELAUNCHES_PER_WINDOW` relaunches plus the evaluating tick and a
-/// full-cadence jitter margin (`(MAX_RELAUNCHES_PER_WINDOW + 1) * cadence`).
+/// full-cadence jitter margin under strict `<` retention
+/// (`(MAX_RELAUNCHES_PER_WINDOW + 1) * cadence + 1`).
 ///
 /// Preserves `base_window_secs` (600s) at the default 60s cadence and scales
-/// cleanly for slower cadences (e.g. 1200s at 300s cadence).
+/// cleanly for slower cadences (e.g. 1201s at 300s cadence so a 4th tick
+/// delayed by a full 300s cadence at `t0 + 1200` still retains `t0`).
 pub fn effective_breaker_window_secs(base_window_secs: u64, tick_cadence_secs: u64) -> u64 {
-    let min_for_cadence = (MAX_RELAUNCHES_PER_WINDOW as u64 + 1).saturating_mul(tick_cadence_secs);
+    let min_for_cadence = (MAX_RELAUNCHES_PER_WINDOW as u64 + 1)
+        .saturating_mul(tick_cadence_secs)
+        .saturating_add(1);
     base_window_secs.max(min_for_cadence)
 }
 pub const CHURN_MIN_DISTINCT_PIDS: usize = 3;
@@ -138,9 +142,11 @@ impl BreakerState {
         {
             self.last_breaker_escalation_ts = None;
         }
+        // Churn-escalation dedupe always uses fixed WINDOW_SECS (600s)
+        // regardless of breaker window cadence scaling.
         if self
             .last_churn_escalation_ts
-            .is_some_and(|ts| now_secs.saturating_sub(ts) >= window_secs)
+            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WINDOW_SECS)
         {
             self.last_churn_escalation_ts = None;
         }
@@ -1447,9 +1453,9 @@ mod tests {
     fn t1_effective_breaker_window_scales_with_cadence() {
         assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 0), 600);
         assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 60), 600);
-        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 199), 796);
-        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 200), 800);
-        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 300), 1200);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 199), 797);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 200), 801);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 300), 1201);
     }
 
     #[test]
@@ -1497,7 +1503,7 @@ mod tests {
         assert_eq!(res4.exit_code, 3);
         assert!(res4.escalate);
 
-        // After the scaled 1200s window expires, t0 is pruned and relaunch resumes.
+        // At t0+1201, the scaled 1201s window has expired for t0 (1201 < 1201 is false).
         let launched5 = Cell::new(false);
         let res5 = evaluate_combined_hook_with_launcher_and_cadence(
             dir.path(),
@@ -1576,6 +1582,165 @@ mod tests {
         )
         .unwrap();
         assert!(launched5.get());
+        assert_eq!(res5.verdict, SupervisionVerdict::RepairFailed);
+        assert_eq!(res5.supervision.attempts_in_window, 3);
+    }
+
+    #[test]
+    fn f1_300s_cadence_churn_escalation_uses_fixed_600s_window() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let cadence = 300u64;
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+
+        let write_churn_at = |now: u64| {
+            write_live_supervisor(dir.path(), true, now, start);
+            write_spawn_ring_log(
+                dir.path(),
+                &[
+                    SpawnLogEntry {
+                        pid: 201,
+                        start_ts: now - 200,
+                        exit_ts: Some(now - 190),
+                        ..Default::default()
+                    },
+                    SpawnLogEntry {
+                        pid: 202,
+                        start_ts: now - 150,
+                        exit_ts: Some(now - 135),
+                        ..Default::default()
+                    },
+                    SpawnLogEntry {
+                        pid: 203,
+                        start_ts: now - 20,
+                        exit_ts: None,
+                        ..Default::default()
+                    },
+                ],
+            )
+            .unwrap();
+        };
+
+        // First churn tick escalates.
+        write_churn_at(t0);
+        let first = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            cadence,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(first.verdict, SupervisionVerdict::EscalatedChurn);
+        assert!(first.escalate);
+
+        // Within fixed 600s window (t0 + 599), churn MUST NOT re-escalate.
+        let t_within = t0 + WINDOW_SECS - 1;
+        write_churn_at(t_within);
+        let within = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            t_within * 1000,
+            cadence,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(within.verdict, SupervisionVerdict::EscalatedChurn);
+        assert!(
+            !within.escalate,
+            "churn must stay deduped within fixed 600s window"
+        );
+
+        // At t0 + 600, churn MUST re-escalate even though breaker window is 1201s.
+        let t_after = t0 + WINDOW_SECS;
+        write_churn_at(t_after);
+        let after = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            t_after * 1000,
+            cadence,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(after.verdict, SupervisionVerdict::EscalatedChurn);
+        assert!(
+            after.escalate,
+            "churn must re-escalate at fixed 600s even under 300s cadence"
+        );
+    }
+
+    #[test]
+    fn f2_300s_cadence_full_cadence_jitter_boundary_trips_breaker_open() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let cadence = 300u64;
+
+        // Ticks 1..=3 at t0, t0+300, t0+600.
+        for (i, offset) in [0u64, 300, 600].into_iter().enumerate() {
+            let res = evaluate_combined_hook_with_launcher_and_cadence(
+                dir.path(),
+                120,
+                false,
+                0,
+                (t0 + offset) * 1000,
+                cadence,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(res.verdict, SupervisionVerdict::RepairFailed);
+            assert_eq!(res.supervision.attempts_in_window, i + 1);
+        }
+
+        // Tick 4 delayed by one full cadence (nominal t0+900 + 300 jitter = t0+1200)
+        // MUST retain t0 under strict `<` retention (1200 < 1201) and trip BreakerOpen.
+        let launched4 = Cell::new(false);
+        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 1200) * 1000,
+            cadence,
+            |_| {
+                launched4.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !launched4.get(),
+            "breaker must block 4th relaunch at exact full-cadence jitter boundary t0+1200"
+        );
+        assert_eq!(res4.verdict, SupervisionVerdict::BreakerOpen);
+        assert_eq!(res4.exit_code, 3);
+        assert!(res4.escalate);
+
+        // One second past the boundary (t0+1201), t0 is pruned and relaunch resumes.
+        let launched5 = Cell::new(false);
+        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 1201) * 1000,
+            cadence,
+            |_| {
+                launched5.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            launched5.get(),
+            "relaunch must resume at t0+1201 once scaled window expires"
+        );
         assert_eq!(res5.verdict, SupervisionVerdict::RepairFailed);
         assert_eq!(res5.supervision.attempts_in_window, 3);
     }
