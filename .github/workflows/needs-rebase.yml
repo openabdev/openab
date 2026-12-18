@@ -31,6 +31,8 @@ jobs:
                 pull_number: pr.number
               });
 
+              if (detail.mergeable === null) continue;
+
               const hasRebase = detail.labels.some(l => l.name === REBASE);
               const conflicting = detail.mergeable === false;
 
@@ -52,11 +54,6 @@ jobs:
                   issue_number: pr.number,
                   name: REBASE
                 }).catch(() => {});
-                await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: pr.number,
-                  name: CONTRIBUTOR
-                }).catch(() => {});
-                console.log(`#${pr.number} — removed ${REBASE} + ${CONTRIBUTOR}`);
+                console.log(`#${pr.number} — removed ${REBASE}`);
               }
             }
