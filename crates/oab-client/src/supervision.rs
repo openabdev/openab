@@ -8,14 +8,15 @@ use crate::lock::{daemon_lock_path, probe_lock_info, DAEMON_LOCK_FILE};
 use crate::process::{is_pid_alive_with_start_time, process_start_time};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SUPERVISOR_STATUS_FILE: &str = "supervisor_status.json";
@@ -31,6 +32,10 @@ pub const CHURN_MIN_DISTINCT_PIDS: usize = 3;
 pub const CHURN_MEDIAN_LIFETIME_MAX_SECS: u64 = 60;
 pub const CHURN_MAX_NON_READY_SECS: u64 = 300;
 pub const SPAWN_RING_MAX_ENTRIES: usize = 128;
+pub const SUPERVISOR_POLL_INTERVAL_SECS: u64 = 5;
+pub const SUPERVISOR_BASE_BACKOFF_SECS: u64 = 5;
+pub const SUPERVISOR_MAX_BACKOFF_SECS: u64 = 60;
+pub const MAX_STDERR_TAIL_BYTES: usize = 1024;
 
 const MAX_SUPERVISION_FILE_BYTES: u64 = 256 * 1024;
 
@@ -85,12 +90,16 @@ pub struct SupervisorStatus {
     pub heartbeat_ts: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnLogEntry {
     pub pid: u32,
     pub start_ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,10 +491,7 @@ where
 
     let read_only = dry_run || concurrent_tick;
 
-    // Phase 1: Wake-chain check (always runs, never masked).
-    let wake = evaluate_hook_at(state_dir, grace_secs, current_ms)?;
-
-    // Phase 2: Daemon-supervision pass.
+    // Phase 1: Daemon-supervision pass.
     let daemon_healthy = is_daemon_healthy(state_dir);
     let supervisor_alive = is_supervisor_alive(state_dir, now_secs);
     let spawn_entries = read_spawn_ring_log(state_dir);
@@ -573,6 +579,9 @@ where
         }
     };
 
+    // Phase 2: Wake-chain check (runs after supervision/repair so wake reflects post-repair state).
+    let wake = evaluate_hook_at(state_dir, grace_secs, current_ms)?;
+
     let attempts_after = breaker.attempts.len();
     let exit_code = verdict.exit_code();
 
@@ -596,8 +605,102 @@ where
     })
 }
 
+#[derive(Debug, Clone)]
+struct SupervisorLoopConfig<'a> {
+    program: &'a Path,
+    args: &'a [String],
+    poll_interval: Duration,
+    base_backoff: Duration,
+    max_backoff: Duration,
+    max_attempts_in_window: usize,
+    window_secs: u64,
+}
+
+#[derive(Default)]
+struct StderrTailState {
+    buf: VecDeque<u8>,
+    eof: bool,
+}
+
+fn spawn_stderr_drain(stderr: std::process::ChildStderr) -> Arc<Mutex<StderrTailState>> {
+    let state = Arc::new(Mutex::new(StderrTailState::default()));
+    let state_clone = Arc::clone(&state);
+    std::thread::spawn(move || {
+        let mut reader = stderr;
+        let mut chunk = [0u8; 512];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = state_clone.lock() {
+                        for &b in &chunk[..n] {
+                            if guard.buf.len() >= MAX_STDERR_TAIL_BYTES {
+                                guard.buf.pop_front();
+                            }
+                            guard.buf.push_back(b);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut guard) = state_clone.lock() {
+            guard.eof = true;
+        }
+    });
+    state
+}
+
+fn collect_stderr_tail(state: &Arc<Mutex<StderrTailState>>) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        if let Ok(guard) = state.lock() {
+            if guard.eof || Instant::now() >= deadline {
+                if guard.buf.is_empty() {
+                    return None;
+                }
+                let bytes: Vec<u8> = guard.buf.iter().copied().collect();
+                let s = String::from_utf8_lossy(&bytes).trim().to_string();
+                return if s.is_empty() { None } else { Some(s) };
+            }
+        } else {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn compute_backoff(base: Duration, max: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures <= 1 {
+        return base.min(max);
+    }
+    let shift = (consecutive_failures - 1).min(10);
+    let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    base.saturating_mul(mult).min(max)
+}
+
 /// In-VM supervisor loop for `oab-client daemon`, launched detached by `hook-check`.
 pub fn run_supervise_daemon(state_dir: &Path) -> Result<()> {
+    let cfg = load_client_config(state_dir)?;
+    let daemon_args = assemble_daemon_args(state_dir, &cfg)?;
+    let exe = std::env::current_exe().context("failed to resolve current_exe")?;
+    let loop_cfg = SupervisorLoopConfig {
+        program: &exe,
+        args: &daemon_args,
+        poll_interval: Duration::from_secs(SUPERVISOR_POLL_INTERVAL_SECS),
+        base_backoff: Duration::from_secs(SUPERVISOR_BASE_BACKOFF_SECS),
+        max_backoff: Duration::from_secs(SUPERVISOR_MAX_BACKOFF_SECS),
+        max_attempts_in_window: MAX_RELAUNCHES_PER_WINDOW,
+        window_secs: WINDOW_SECS,
+    };
+    run_supervise_daemon_with_config(state_dir, &loop_cfg)
+}
+
+fn run_supervise_daemon_with_config(
+    state_dir: &Path,
+    config: &SupervisorLoopConfig<'_>,
+) -> Result<()> {
     ensure_state_dir(state_dir)?;
     let lock_path = state_dir.join(SUPERVISOR_LOCK_FILE);
     let lock_file = OpenOptions::new()
@@ -617,10 +720,6 @@ pub fn run_supervise_daemon(state_dir: &Path) -> Result<()> {
         return Err(err).with_context(|| format!("flock failed on {}", lock_path.display()));
     }
 
-    let cfg = load_client_config(state_dir)?;
-    let daemon_args = assemble_daemon_args(state_dir, &cfg)?;
-    let exe = std::env::current_exe().context("failed to resolve current_exe")?;
-
     let sup_pid = std::process::id();
     let sup_start_time = process_start_time(sup_pid);
     write_supervisor_status(
@@ -633,26 +732,45 @@ pub fn run_supervise_daemon(state_dir: &Path) -> Result<()> {
         },
     )?;
 
+    let mut attempt_timestamps: Vec<u64> = Vec::new();
+    let mut consecutive_fast_failures: u32 = 0;
+
     loop {
         let start_ts = now_ms() / 1000;
-        let mut child = Command::new(&exe)
-            .args(&daemon_args)
+        attempt_timestamps.retain(|&ts| start_ts.saturating_sub(ts) < config.window_secs);
+        if attempt_timestamps.len() >= config.max_attempts_in_window {
+            let _ = write_supervisor_status(
+                state_dir,
+                &SupervisorStatus {
+                    ready: false,
+                    pid: sup_pid,
+                    pid_start_time: sup_start_time,
+                    heartbeat_ts: start_ts,
+                },
+            );
+            return Ok(());
+        }
+        attempt_timestamps.push(start_ts);
+
+        let mut child = Command::new(config.program)
+            .args(config.args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn oab-client daemon")?;
 
+        let stderr_state = child.stderr.take().map(spawn_stderr_drain);
         let child_pid = child.id();
         let mut entries = read_spawn_ring_log(state_dir);
         entries.push(SpawnLogEntry {
             pid: child_pid,
             start_ts,
-            exit_ts: None,
+            ..Default::default()
         });
         let _ = write_spawn_ring_log(state_dir, &entries);
 
-        loop {
+        let exit_status = loop {
             let _ = write_supervisor_status(
                 state_dir,
                 &SupervisorStatus {
@@ -663,12 +781,13 @@ pub fn run_supervise_daemon(state_dir: &Path) -> Result<()> {
                 },
             );
             match child.try_wait()? {
-                Some(_) => break,
-                None => std::thread::sleep(Duration::from_secs(5)),
+                Some(status) => break status,
+                None => std::thread::sleep(config.poll_interval),
             }
-        }
+        };
 
         let exit_ts = now_ms() / 1000;
+        let stderr_tail = stderr_state.as_ref().and_then(collect_stderr_tail);
         let mut entries = read_spawn_ring_log(state_dir);
         if let Some(last) = entries
             .iter_mut()
@@ -676,9 +795,36 @@ pub fn run_supervise_daemon(state_dir: &Path) -> Result<()> {
             .find(|e| e.pid == child_pid && e.exit_ts.is_none())
         {
             last.exit_ts = Some(exit_ts);
+            last.exit_code = exit_status.code();
+            last.stderr_tail = stderr_tail;
         }
         let _ = write_spawn_ring_log(state_dir, &entries);
-        std::thread::sleep(Duration::from_secs(5));
+
+        attempt_timestamps.retain(|&ts| exit_ts.saturating_sub(ts) < config.window_secs);
+        if attempt_timestamps.len() >= config.max_attempts_in_window {
+            let _ = write_supervisor_status(
+                state_dir,
+                &SupervisorStatus {
+                    ready: false,
+                    pid: sup_pid,
+                    pid_start_time: sup_start_time,
+                    heartbeat_ts: exit_ts,
+                },
+            );
+            return Ok(());
+        }
+
+        if exit_ts.saturating_sub(start_ts) >= CHURN_MEDIAN_LIFETIME_MAX_SECS {
+            consecutive_fast_failures = 0;
+        } else {
+            consecutive_fast_failures = consecutive_fast_failures.saturating_add(1);
+        }
+        let backoff = compute_backoff(
+            config.base_backoff,
+            config.max_backoff,
+            consecutive_fast_failures,
+        );
+        std::thread::sleep(backoff);
     }
 }
 #[cfg(test)]
@@ -832,16 +978,19 @@ mod tests {
                     pid: 101,
                     start_ts: now_secs - 200,
                     exit_ts: Some(now_secs - 190),
+                    ..Default::default()
                 },
                 SpawnLogEntry {
                     pid: 102,
                     start_ts: now_secs - 150,
                     exit_ts: Some(now_secs - 135),
+                    ..Default::default()
                 },
                 SpawnLogEntry {
                     pid: 103,
                     start_ts: now_secs - 20,
                     exit_ts: None,
+                    ..Default::default()
                 },
             ],
         )
@@ -885,16 +1034,19 @@ mod tests {
                 pid: 201,
                 start_ts: now_secs - 580,
                 exit_ts: Some(now_secs - 200),
+                ..Default::default()
             },
             SpawnLogEntry {
                 pid: 202,
                 start_ts: now_secs - 195,
                 exit_ts: Some(now_secs - 95),
+                ..Default::default()
             },
             SpawnLogEntry {
                 pid: 203,
                 start_ts: now_secs - 90,
                 exit_ts: None,
+                ..Default::default()
             },
         ];
         assert!(!detect_churn(&stable, now_secs));
@@ -905,16 +1057,19 @@ mod tests {
                 pid: 301,
                 start_ts: now_secs - 580,
                 exit_ts: Some(now_secs - 510), // 70s
+                ..Default::default()
             },
             SpawnLogEntry {
                 pid: 302,
                 start_ts: now_secs - 300,
                 exit_ts: Some(now_secs - 230), // 70s
+                ..Default::default()
             },
             SpawnLogEntry {
                 pid: 303,
                 start_ts: now_secs - 80,
                 exit_ts: None, // 80s -> total uptime 220s, non-ready 380s > 300s
+                ..Default::default()
             },
         ];
         assert!(detect_churn(&majority_down, now_secs));
@@ -1122,5 +1277,112 @@ mod tests {
         assert_eq!(Healthy.severity(), Supervised.severity());
         assert_eq!(Healthy.max_by_severity(Repaired), Repaired);
         assert_eq!(Repaired.max_by_severity(BreakerOpen), BreakerOpen);
+    }
+
+    #[test]
+    fn f1_supervise_daemon_bounds_crash_loop_and_captures_stderr_tail() {
+        let dir = TempDir::new().unwrap();
+        let args = vec![
+            "-c".to_string(),
+            "echo 'fatal: bad token' >&2; exit 1".to_string(),
+        ];
+        let cfg = SupervisorLoopConfig {
+            program: Path::new("/bin/sh"),
+            args: &args,
+            poll_interval: Duration::from_millis(10),
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+            max_attempts_in_window: MAX_RELAUNCHES_PER_WINDOW,
+            window_secs: WINDOW_SECS,
+        };
+
+        run_supervise_daemon_with_config(dir.path(), &cfg).unwrap();
+
+        let entries = read_spawn_ring_log(dir.path());
+        assert_eq!(entries.len(), MAX_RELAUNCHES_PER_WINDOW);
+        for entry in &entries {
+            assert!(entry.exit_ts.is_some());
+            assert_eq!(entry.exit_code, Some(1));
+            assert_eq!(entry.stderr_tail.as_deref(), Some("fatal: bad token"));
+        }
+
+        let sup = read_supervisor_status(dir.path()).unwrap();
+        assert!(!sup.ready);
+        assert!(!is_supervisor_alive(dir.path(), now_ms() / 1000));
+    }
+
+    #[test]
+    fn f1_stderr_tail_is_bounded_to_max_bytes() {
+        let dir = TempDir::new().unwrap();
+        let args = vec![
+            "-c".to_string(),
+            "printf '%4096s' '' | tr ' ' 'A' >&2; echo 'TAIL_END' >&2; exit 2".to_string(),
+        ];
+        let cfg = SupervisorLoopConfig {
+            program: Path::new("/bin/sh"),
+            args: &args,
+            poll_interval: Duration::from_millis(10),
+            base_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+            max_attempts_in_window: 1,
+            window_secs: WINDOW_SECS,
+        };
+
+        run_supervise_daemon_with_config(dir.path(), &cfg).unwrap();
+
+        let entries = read_spawn_ring_log(dir.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].exit_code, Some(2));
+        let tail = entries[0].stderr_tail.as_deref().unwrap();
+        assert!(tail.len() <= MAX_STDERR_TAIL_BYTES);
+        assert!(tail.ends_with("TAIL_END"));
+    }
+
+    #[test]
+    fn f2_repaired_path_evaluates_wake_against_post_repair_state() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+
+        // Pre-repair: daemon absent, inbox empty, waiter absent (pre-repair wake would be WakeRearm).
+        // Repair launcher brings daemon ready AND starts a waiter.
+        let _waiter_holder: std::cell::RefCell<Option<WaiterLock>> = std::cell::RefCell::new(None);
+        let res = evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |d| {
+            write_ready_daemon(d, pid, start);
+            *_waiter_holder.borrow_mut() = Some(WaiterLock::acquire(d).unwrap());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(res.verdict, SupervisionVerdict::Repaired);
+        assert_eq!(
+            res.wake,
+            HookDecision::Silent {
+                reason: "waiter_alive".to_string(),
+            }
+        );
+
+        // Also verify post-repair WakeDelivery when repair brings daemon ready and an unread message arrives.
+        drop(_waiter_holder);
+        let dir2 = TempDir::new().unwrap();
+        let res2 =
+            evaluate_combined_hook_with_launcher(dir2.path(), 120, false, 0, t0 * 1000, |d| {
+                write_ready_daemon(d, pid, start);
+                let mut writer = InboxWriter::open(d).unwrap();
+                writer.append_message(&sample_msg("m-post-repair")).unwrap();
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(res2.verdict, SupervisionVerdict::Repaired);
+        assert_eq!(
+            res2.wake,
+            HookDecision::WakeDelivery {
+                count: 1,
+                from_offset: 1,
+                to_offset: 1,
+            }
+        );
     }
 }
