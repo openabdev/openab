@@ -1,0 +1,28 @@
+name: auto-triage sync check
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/auto-triage.yml"
+      - "scripts/ci/check-auto-triage-sync.py"
+      - ".github/workflows/auto-triage-sync-check.yml"
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-triage-sync-check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check auto-triage.yml sync across openabdev repos
+        run: python3 scripts/ci/check-auto-triage-sync.py
