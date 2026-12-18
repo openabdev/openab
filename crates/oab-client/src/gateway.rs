@@ -253,6 +253,8 @@ pub struct DaemonStatus {
     pub status: String,
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_mode: Option<String>,
@@ -876,6 +878,7 @@ pub(crate) async fn run_daemon_inner(
                     &DaemonStatus {
                         status: "stopped".to_string(),
                         pid: std::process::id(),
+                        pid_start_time: crate::process::process_start_time(std::process::id()),
                         session_id: state.session_id.clone(),
                         auth_mode: None,
                         ready_at: None,
@@ -1339,6 +1342,7 @@ async fn handle_dispatch(
                     &DaemonStatus {
                         status: "ready".to_string(),
                         pid: std::process::id(),
+                        pid_start_time: crate::process::process_start_time(std::process::id()),
                         session_id: Some(session_id),
                         auth_mode: Some("identify".to_string()),
                         ready_at: Some(ready_at.to_rfc3339()),
@@ -1379,6 +1383,7 @@ async fn handle_dispatch(
                 &DaemonStatus {
                     status: "ready".to_string(),
                     pid: std::process::id(),
+                    pid_start_time: crate::process::process_start_time(std::process::id()),
                     session_id: state.session_id.clone(),
                     auth_mode: Some("resume".to_string()),
                     ready_at: Some(resumed_at.to_rfc3339()),
@@ -2740,6 +2745,7 @@ mod tests {
         let st = DaemonStatus {
             status: "ready".to_string(),
             pid: 4242,
+            pid_start_time: Some(123456),
             session_id: Some("sess-42".to_string()),
             auth_mode: Some("identify".to_string()),
             ready_at: Some("2026-12-17T16:00:00Z".to_string()),

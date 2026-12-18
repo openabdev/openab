@@ -38,6 +38,38 @@ pub const CLIENT_CONFIG_FILE: &str = "client_config.json";
 pub struct ClientConfig {
     pub token_source: SourceSpec,
     pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonLaunchConfig>,
+}
+
+/// Non-secret daemon CLI flags recorded at daemon startup so `hook-check` /
+/// the supervisor can assemble `oab-client daemon` arguments from config
+/// without caller-hardcoded copies or raw tokens in argv.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonLaunchConfig {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub allow_dm: bool,
+    #[serde(default)]
+    pub allow_all_scopes: bool,
+    #[serde(default)]
+    pub allow_all_authors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_bots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_senders: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_url: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_gateway_url: bool,
 }
 
 /// Serializable shape of a `TokenSource` — kinds and locations only,
@@ -139,6 +171,15 @@ pub fn record_client_config(
     source: &TokenSource,
     proxy_url: Option<&str>,
 ) -> Result<()> {
+    record_client_config_with_daemon(state_dir, source, proxy_url, None)
+}
+
+pub fn record_client_config_with_daemon(
+    state_dir: &Path,
+    source: &TokenSource,
+    proxy_url: Option<&str>,
+    daemon: Option<DaemonLaunchConfig>,
+) -> Result<()> {
     // The recorded proxy URL never carries credentials: proxy userinfo
     // is a secret, and this file's contract is "shapes, never secrets".
     // A credentialed proxy is recorded in its redacted (userinfo-free)
@@ -157,6 +198,7 @@ pub fn record_client_config(
     let cfg = ClientConfig {
         token_source: SourceSpec::describe(source),
         proxy_url: recorded_proxy,
+        daemon,
     };
     let raw = serde_json::to_string_pretty(&cfg)?;
     let path = client_config_path(state_dir);
@@ -180,6 +222,109 @@ pub fn load_client_config(state_dir: &Path) -> Result<ClientConfig> {
     let raw = read_secret_file(&path, "client config file")?;
     serde_json::from_str(&raw)
         .with_context(|| format!("{} is not a valid client config", path.display()))
+}
+
+/// Assemble `oab-client daemon` arguments from `client_config.json`.
+/// Fails closed if daemon launch config is absent or token source is unavailable.
+/// Never places raw token values in argv.
+pub fn assemble_daemon_args(state_dir: &Path, cfg: &ClientConfig) -> Result<Vec<String>> {
+    let daemon = cfg.daemon.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "client_config.json in {} has no daemon launch configuration;              cannot assemble daemon args",
+            state_dir.display()
+        )
+    })?;
+    if daemon.bot_id.trim().is_empty() {
+        bail!("client_config.json has empty daemon.bot_id");
+    }
+
+    let mut args = vec![
+        "daemon".to_string(),
+        "--state-dir".to_string(),
+        state_dir.to_string_lossy().into_owned(),
+        "--bot-id".to_string(),
+        daemon.bot_id.clone(),
+    ];
+
+    if let Some(guild_id) = &daemon.guild_id {
+        args.push("--guild-id".to_string());
+        args.push(guild_id.clone());
+    }
+    if let Some(channel_id) = &daemon.channel_id {
+        args.push("--channel-id".to_string());
+        args.push(channel_id.clone());
+    }
+    if let Some(role_id) = &daemon.role_id {
+        args.push("--role-id".to_string());
+        args.push(role_id.clone());
+    }
+    if daemon.allow_dm {
+        args.push("--allow-dm".to_string());
+    }
+    if daemon.allow_all_scopes {
+        args.push("--allow-all-scopes".to_string());
+    }
+    if daemon.allow_all_authors {
+        args.push("--allow-all-authors".to_string());
+    }
+    for author in &daemon.allowed_authors {
+        args.push("--allowed-author".to_string());
+        args.push(author.clone());
+    }
+    for bot in &daemon.trusted_bots {
+        args.push("--trusted-bot".to_string());
+        args.push(bot.clone());
+    }
+    for sender in &daemon.trusted_senders {
+        args.push("--trusted-sender".to_string());
+        args.push(sender.clone());
+    }
+    if let Some(gateway_url) = &daemon.gateway_url {
+        args.push("--gateway-url".to_string());
+        args.push(gateway_url.clone());
+    }
+    if daemon.allow_insecure_gateway_url {
+        args.push("--allow-insecure-gateway-url".to_string());
+    }
+    if let Some(proxy_url) = &cfg.proxy_url {
+        args.push("--proxy-url".to_string());
+        args.push(proxy_url.clone());
+    }
+
+    match &cfg.token_source {
+        SourceSpec::File { path } => {
+            args.push("--token-file".to_string());
+            args.push(path.to_string_lossy().into_owned());
+        }
+        SourceSpec::Env {
+            var,
+            allow_insecure,
+        } => {
+            args.push("--token-env".to_string());
+            args.push(var.clone());
+            if *allow_insecure {
+                args.push("--allow-insecure-token-env".to_string());
+            }
+        }
+        SourceSpec::Vendor {
+            url,
+            key_file,
+            allow_insecure_url,
+        } => {
+            args.push("--token-vendor-url".to_string());
+            args.push(url.clone());
+            args.push("--token-vendor-key-file".to_string());
+            args.push(key_file.to_string_lossy().into_owned());
+            if *allow_insecure_url {
+                args.push("--allow-insecure-vendor-url".to_string());
+            }
+        }
+        SourceSpec::Unavailable { reason } => {
+            bail!("cannot assemble daemon args: {reason}");
+        }
+    }
+
+    Ok(args)
 }
 
 #[cfg(unix)]
@@ -269,5 +414,54 @@ mod tests {
         let dir = tmp_state("missing");
         let err = format!("{:#}", load_client_config(&dir).unwrap_err());
         assert!(err.contains("no send configuration recorded"), "{err}");
+    }
+
+    #[test]
+    fn assemble_daemon_args_from_config_and_fail_closed_on_unavailable() {
+        let dir = tmp_state("assemble");
+        let daemon_cfg = DaemonLaunchConfig {
+            bot_id: "bot-999".to_string(),
+            guild_id: Some("g1".to_string()),
+            channel_id: Some("c1".to_string()),
+            role_id: None,
+            allow_dm: false,
+            allow_all_scopes: false,
+            allow_all_authors: false,
+            allowed_authors: vec!["u1".to_string()],
+            trusted_bots: vec![],
+            trusted_senders: vec!["u1".to_string()],
+            gateway_url: Some("ws://127.0.0.1:9999".to_string()),
+            allow_insecure_gateway_url: true,
+        };
+        record_client_config_with_daemon(
+            &dir,
+            &TokenSource::File(PathBuf::from("/run/secrets/bot_token")),
+            Some("http://127.0.0.1:3128"),
+            Some(daemon_cfg),
+        )
+        .unwrap();
+        let cfg = load_client_config(&dir).unwrap();
+        let args = assemble_daemon_args(&dir, &cfg).unwrap();
+        assert!(args.contains(&"daemon".to_string()));
+        assert!(args.contains(&"--bot-id".to_string()));
+        assert!(args.contains(&"bot-999".to_string()));
+        assert!(args.contains(&"--token-file".to_string()));
+        assert!(args.contains(&"/run/secrets/bot_token".to_string()));
+        assert!(args.contains(&"--proxy-url".to_string()));
+
+        // Inherited fd source must fail closed
+        record_client_config_with_daemon(&dir, &TokenSource::Fd(7), None, cfg.daemon).unwrap();
+        let fd_cfg = load_client_config(&dir).unwrap();
+        assert!(assemble_daemon_args(&dir, &fd_cfg).is_err());
+
+        // Missing daemon section must fail closed
+        record_client_config(
+            &dir,
+            &TokenSource::File(PathBuf::from("/run/secrets/t")),
+            None,
+        )
+        .unwrap();
+        let no_daemon_cfg = load_client_config(&dir).unwrap();
+        assert!(assemble_daemon_args(&dir, &no_daemon_cfg).is_err());
     }
 }
