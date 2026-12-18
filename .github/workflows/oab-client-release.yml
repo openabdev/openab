@@ -251,4 +251,16 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          gh release create "${TAG}"             --repo "${GITHUB_REPOSITORY}"             --title "oab-client v${VERSION}"             --generate-notes             oab-client-*.tar.gz SHA256SUMS
+          # oab-client-v0.2.1 was tagged before the quickstart landed in README.md.
+          # Point it at main so the anchor is valid; future tags contain the guide.
+          QUICKSTART_REF="${TAG}"
+          if [ "${TAG}" = "oab-client-v0.2.1" ]; then
+            QUICKSTART_REF="main"
+          fi
+          NOTES="See the [Quickstart on a fresh Muse VM](https://github.com/${GITHUB_REPOSITORY}/blob/${QUICKSTART_REF}/crates/oab-client/README.md#quickstart-on-a-fresh-muse-vm-v021) for installation and setup instructions."
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "oab-client v${VERSION}" \
+            --notes "${NOTES}" \
+            --generate-notes \
+            oab-client-*.tar.gz SHA256SUMS
