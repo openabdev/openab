@@ -26,8 +26,20 @@ pub const HOOK_CHECK_LOCK_FILE: &str = "hook_check.lock";
 pub const SUPERVISOR_LOCK_FILE: &str = "supervisor-daemon.lock";
 
 pub const WINDOW_SECS: u64 = 600;
+pub const DEFAULT_TICK_CADENCE_SECS: u64 = 60;
 pub const SUPERVISOR_HEARTBEAT_MAX_AGE_SECS: u64 = 30;
 pub const MAX_RELAUNCHES_PER_WINDOW: usize = 3;
+
+/// Compute the effective breaker window so it always spans at least
+/// `MAX_RELAUNCHES_PER_WINDOW` relaunches plus the evaluating tick and a
+/// full-cadence jitter margin (`(MAX_RELAUNCHES_PER_WINDOW + 1) * cadence`).
+///
+/// Preserves `base_window_secs` (600s) at the default 60s cadence and scales
+/// cleanly for slower cadences (e.g. 1200s at 300s cadence).
+pub fn effective_breaker_window_secs(base_window_secs: u64, tick_cadence_secs: u64) -> u64 {
+    let min_for_cadence = (MAX_RELAUNCHES_PER_WINDOW as u64 + 1).saturating_mul(tick_cadence_secs);
+    base_window_secs.max(min_for_cadence)
+}
 pub const CHURN_MIN_DISTINCT_PIDS: usize = 3;
 pub const CHURN_MEDIAN_LIFETIME_MAX_SECS: u64 = 60;
 pub const CHURN_MAX_NON_READY_SECS: u64 = 300;
@@ -114,17 +126,21 @@ pub struct BreakerState {
 
 impl BreakerState {
     pub fn prune(&mut self, now_secs: u64) {
+        self.prune_with_window(now_secs, WINDOW_SECS);
+    }
+
+    pub fn prune_with_window(&mut self, now_secs: u64, window_secs: u64) {
         self.attempts
-            .retain(|&ts| now_secs.saturating_sub(ts) < WINDOW_SECS);
+            .retain(|&ts| now_secs.saturating_sub(ts) < window_secs);
         if self
             .last_breaker_escalation_ts
-            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WINDOW_SECS)
+            .is_some_and(|ts| now_secs.saturating_sub(ts) >= window_secs)
         {
             self.last_breaker_escalation_ts = None;
         }
         if self
             .last_churn_escalation_ts
-            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WINDOW_SECS)
+            .is_some_and(|ts| now_secs.saturating_sub(ts) >= window_secs)
         {
             self.last_churn_escalation_ts = None;
         }
@@ -455,13 +471,30 @@ pub fn evaluate_combined_hook(
     dry_run: bool,
     repair_wait_ms: u64,
 ) -> Result<CombinedHookVerdict> {
+    evaluate_combined_hook_with_cadence(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        DEFAULT_TICK_CADENCE_SECS,
+    )
+}
+
+pub fn evaluate_combined_hook_with_cadence(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    tick_cadence_secs: u64,
+) -> Result<CombinedHookVerdict> {
     let current_ms = now_ms();
-    evaluate_combined_hook_with_launcher(
+    evaluate_combined_hook_with_launcher_and_cadence(
         state_dir,
         grace_secs,
         dry_run,
         repair_wait_ms,
         current_ms,
+        tick_cadence_secs,
         spawn_supervisor_detached,
     )
 }
@@ -477,7 +510,31 @@ pub fn evaluate_combined_hook_with_launcher<F>(
 where
     F: FnOnce(&Path) -> Result<()>,
 {
+    evaluate_combined_hook_with_launcher_and_cadence(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        current_ms,
+        DEFAULT_TICK_CADENCE_SECS,
+        launcher,
+    )
+}
+
+pub fn evaluate_combined_hook_with_launcher_and_cadence<F>(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    current_ms: u64,
+    tick_cadence_secs: u64,
+    launcher: F,
+) -> Result<CombinedHookVerdict>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
     let now_secs = current_ms / 1000;
+    let breaker_window_secs = effective_breaker_window_secs(WINDOW_SECS, tick_cadence_secs);
 
     // Scope 6: non-blocking tick lock. Dry-run never mutates state (including creating lock files).
     let (_tick_guard, concurrent_tick) = if dry_run {
@@ -498,7 +555,7 @@ where
     let churn_detected = supervisor_alive && detect_churn(&spawn_entries, now_secs);
 
     let mut breaker = read_breaker_state(state_dir);
-    breaker.prune(now_secs);
+    breaker.prune_with_window(now_secs, breaker_window_secs);
     let attempts_in_window = breaker.attempts.len();
     let breaker_open = attempts_in_window >= MAX_RELAUNCHES_PER_WINDOW;
 
@@ -549,7 +606,7 @@ where
     } else {
         // Scope 3: record attempt BEFORE launching.
         breaker.attempts.push(now_secs);
-        breaker.prune(now_secs);
+        breaker.prune_with_window(now_secs, breaker_window_secs);
         write_breaker_state(state_dir, &breaker)?;
 
         match launcher(state_dir) {
@@ -1384,5 +1441,142 @@ mod tests {
                 to_offset: 1,
             }
         );
+    }
+
+    #[test]
+    fn t1_effective_breaker_window_scales_with_cadence() {
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 0), 600);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 60), 600);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 199), 796);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 200), 800);
+        assert_eq!(effective_breaker_window_secs(WINDOW_SECS, 300), 1200);
+    }
+
+    #[test]
+    fn t1_300s_cadence_consecutive_relaunches_trigger_breaker_open() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let cadence = 300u64;
+
+        // Ticks 1..=3 at t0, t0+300, t0+600 all fail to bring daemon ready.
+        for (i, offset) in [0u64, 300, 600].into_iter().enumerate() {
+            let res = evaluate_combined_hook_with_launcher_and_cadence(
+                dir.path(),
+                120,
+                false,
+                0,
+                (t0 + offset) * 1000,
+                cadence,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(res.verdict, SupervisionVerdict::RepairFailed);
+            assert_eq!(res.supervision.attempts_in_window, i + 1);
+        }
+
+        // Tick 4 at t0+900 (plus 15s jitter -> t0+915) MUST still trip BreakerOpen.
+        let launched4 = Cell::new(false);
+        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 915) * 1000,
+            cadence,
+            |_| {
+                launched4.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            !launched4.get(),
+            "breaker must block 4th relaunch at 300s cadence"
+        );
+        assert_eq!(res4.verdict, SupervisionVerdict::BreakerOpen);
+        assert_eq!(res4.exit_code, 3);
+        assert!(res4.escalate);
+
+        // After the scaled 1200s window expires, t0 is pruned and relaunch resumes.
+        let launched5 = Cell::new(false);
+        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 1201) * 1000,
+            cadence,
+            |_| {
+                launched5.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(
+            launched5.get(),
+            "relaunch must resume after scaled window expires"
+        );
+        assert_eq!(res5.verdict, SupervisionVerdict::RepairFailed);
+        assert_eq!(res5.supervision.attempts_in_window, 3);
+    }
+
+    #[test]
+    fn t1_60s_cadence_regression_preserves_600s_window() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let cadence = 60u64;
+
+        for (i, offset) in [0u64, 60, 120].into_iter().enumerate() {
+            let res = evaluate_combined_hook_with_launcher_and_cadence(
+                dir.path(),
+                120,
+                false,
+                0,
+                (t0 + offset) * 1000,
+                cadence,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(res.verdict, SupervisionVerdict::RepairFailed);
+            assert_eq!(res.supervision.attempts_in_window, i + 1);
+        }
+
+        let launched4 = Cell::new(false);
+        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 180) * 1000,
+            cadence,
+            |_| {
+                launched4.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!launched4.get());
+        assert_eq!(res4.verdict, SupervisionVerdict::BreakerOpen);
+        assert_eq!(res4.exit_code, 3);
+        assert!(res4.escalate);
+
+        // At t0+601, default 600s window has expired for t0.
+        let launched5 = Cell::new(false);
+        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 601) * 1000,
+            cadence,
+            |_| {
+                launched5.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(launched5.get());
+        assert_eq!(res5.verdict, SupervisionVerdict::RepairFailed);
+        assert_eq!(res5.supervision.attempts_in_window, 3);
     }
 }

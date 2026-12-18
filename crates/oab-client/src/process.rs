@@ -32,6 +32,24 @@ fn parse_linux_proc_stat_start_time(raw: &str) -> Option<u64> {
     start_field.parse::<u64>().ok()
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
+fn parse_ps_state_and_lstart(output: &str) -> Option<String> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_idx = trimmed.find(char::is_whitespace)?;
+    let state = &trimmed[..split_idx];
+    if state.starts_with('Z') || state.starts_with('X') {
+        return None;
+    }
+    let lstart = trimmed[split_idx..].trim();
+    if lstart.is_empty() {
+        return None;
+    }
+    Some(lstart.to_string())
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn process_start_time(pid: u32) -> Option<u64> {
     if pid == 0 {
@@ -45,16 +63,14 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         }
     }
     let out = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        return None;
-    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let s = parse_ps_state_and_lstart(&stdout)?;
     // FNV-1a 64-bit hash of the lstart string as a stable per-process token.
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in s.as_bytes() {
@@ -97,5 +113,37 @@ mod tests {
 
         let zombie = "1234 (oab-client) Z 1 1234 1234 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 1 0 987654 1024 10 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0";
         assert_eq!(parse_linux_proc_stat_start_time(zombie), None);
+    }
+
+    #[test]
+    fn parses_ps_state_and_lstart_and_rejects_zombie_dead_or_malformed() {
+        assert_eq!(
+            parse_ps_state_and_lstart("S    Fri Dec 18 14:43:29 2026\n"),
+            Some("Fri Dec 18 14:43:29 2026".to_string())
+        );
+        assert_eq!(
+            parse_ps_state_and_lstart("R Fri Dec 18 14:43:29 2026"),
+            Some("Fri Dec 18 14:43:29 2026".to_string())
+        );
+        assert_eq!(
+            parse_ps_state_and_lstart("  Ss+  Fri Dec 18 14:43:29 2026  \n"),
+            Some("Fri Dec 18 14:43:29 2026".to_string())
+        );
+        assert_eq!(
+            parse_ps_state_and_lstart("Z    Fri Dec 18 14:43:29 2026\n"),
+            None
+        );
+        assert_eq!(
+            parse_ps_state_and_lstart("Z+   Fri Dec 18 14:43:29 2026\n"),
+            None
+        );
+        assert_eq!(
+            parse_ps_state_and_lstart("X    Fri Dec 18 14:43:29 2026\n"),
+            None
+        );
+        assert_eq!(parse_ps_state_and_lstart(""), None);
+        assert_eq!(parse_ps_state_and_lstart("   \n"), None);
+        assert_eq!(parse_ps_state_and_lstart("S"), None);
+        assert_eq!(parse_ps_state_and_lstart("S   \n"), None);
     }
 }

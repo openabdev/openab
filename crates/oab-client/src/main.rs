@@ -12,7 +12,9 @@ use oab_client::inbox::{
 use oab_client::lock::{
     probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
 };
-use oab_client::supervision::{evaluate_combined_hook, run_supervise_daemon};
+use oab_client::supervision::{
+    evaluate_combined_hook_with_cadence, run_supervise_daemon, DEFAULT_TICK_CADENCE_SECS,
+};
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
@@ -350,6 +352,10 @@ struct HookCheckArgs {
     /// Bounded wait in milliseconds for post-relaunch daemon READY check.
     #[arg(long, default_value_t = 3000)]
     repair_wait_ms: u64,
+
+    /// Tick cadence in seconds used to scale the relaunch circuit-breaker window.
+    #[arg(long, default_value_t = DEFAULT_TICK_CADENCE_SECS)]
+    tick_cadence_secs: u64,
 }
 
 #[derive(Args, Debug)]
@@ -538,11 +544,12 @@ async fn main() -> Result<()> {
             }
         }
         Commands::HookCheck(args) => {
-            let verdict = evaluate_combined_hook(
+            let verdict = evaluate_combined_hook_with_cadence(
                 &args.state_dir,
                 args.grace_secs,
                 args.dry_run,
                 args.repair_wait_ms,
+                args.tick_cadence_secs,
             )?;
             println!("{}", serde_json::to_string(&verdict)?);
             if verdict.exit_code != 0 {
