@@ -93,8 +93,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::warning::MUSE_BOARD_TOKEN is not configured; skipping Muse Board (Project #2) sync."
-            exit 0
+            echo "::error::MUSE_BOARD_TOKEN is not configured; cannot sync Muse Board (Project #2)."
+            exit 1
           fi
 
           # Check up to 20 project items; issues in >20 projects fall back to addProjectV2ItemById.
