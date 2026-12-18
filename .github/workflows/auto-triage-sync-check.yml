@@ -17,6 +17,11 @@ concurrency:
   group: auto-triage-sync-check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+# NOTE: Expected to fail until all remaining #83 rollout PRs merge
+# (currently only octobroker#85; openab-pty#153 is already merged).
+# Do NOT configure this workflow as a required branch-protection check:
+# on PRs it compares the PR branch against openab@main, so any PR editing
+# auto-triage.yml will fail until merged.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -24,5 +29,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Self-test auto-triage sync checker
+        run: python3 scripts/ci/check-auto-triage-sync.py --self-test
       - name: Check auto-triage.yml sync across openabdev repos
         run: python3 scripts/ci/check-auto-triage-sync.py
