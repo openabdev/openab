@@ -546,13 +546,13 @@ async fn wait_is_refused_while_forward_holds_the_state_dir() {
 
     // hook-check sees an active consumer.
     let out = Command::new(bin_path())
-        .args(["hook-check", "--state-dir"])
+        .args(["hook-check", "--dry-run", "--state-dir"])
         .arg(dir.path())
         .output()
         .unwrap();
     let decision: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(decision["action"], "silent");
-    assert_eq!(decision["reason"], "waiter_alive");
+    assert_eq!(decision["wake"]["action"], "silent");
+    assert_eq!(decision["wake"]["reason"], "waiter_alive");
 }
 
 #[tokio::test]

@@ -1,17 +1,18 @@
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
+use oab_client::client_config::{record_client_config_with_daemon, DaemonLaunchConfig};
 use oab_client::filter::MentionFilter;
 use oab_client::forward::{run_forward, ForwardConfig, ForwardExit, Shutdown, WebhookUrl};
 use oab_client::gateway::{
     read_daemon_status, run_daemon, BackoffConfig, DaemonConfig, DEFAULT_GATEWAY_URL,
 };
-use oab_client::hook::evaluate_hook;
 use oab_client::inbox::{
     ack_offset, inbox_path, now_ms, read_unread, read_watermark, set_in_flight,
 };
 use oab_client::lock::{
     probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
 };
+use oab_client::supervision::{evaluate_combined_hook, run_supervise_daemon};
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
@@ -44,8 +45,11 @@ enum Commands {
     Typing(TypingArgs),
     /// Advance the persistent watermark to <offset> and clear/update in_flight state.
     Ack(AckArgs),
-    /// Evaluate the 3-way hook check (waiter alive / in-flight grace / wake delivery or re-arm).
+    /// Run the combined daemon-supervision and wake-chain hook tick.
     HookCheck(HookCheckArgs),
+    /// Internal detached supervisor loop for `oab-client daemon`.
+    #[command(hide = true)]
+    SuperviseDaemon(SuperviseDaemonArgs),
     /// Report daemon + waiter liveness, Gateway readiness, and inbox unread status.
     Status(StatusArgs),
     /// Deliver inbox events, in order, to a runtime's inbound HTTP webhook and
@@ -338,6 +342,20 @@ struct HookCheckArgs {
     /// Grace window in seconds for an in-flight batch before hook re-delivers.
     #[arg(long, default_value_t = 120)]
     grace_secs: u64,
+
+    /// Check and emit verdict only; no launches and no state mutations.
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+
+    /// Bounded wait in milliseconds for post-relaunch daemon READY check.
+    #[arg(long, default_value_t = 3000)]
+    repair_wait_ms: u64,
+}
+
+#[derive(Args, Debug)]
+struct SuperviseDaemonArgs {
+    #[arg(long, default_value_os_t = default_state_dir())]
+    state_dir: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -408,6 +426,24 @@ async fn main() -> Result<()> {
         Commands::Daemon(args) => {
             let trusted_senders =
                 oab_client::trusted::load_trusted_senders(&args.state_dir, &args.trusted_senders)?;
+            let daemon_launch_cfg = DaemonLaunchConfig {
+                bot_id: args.bot_id.clone(),
+                guild_id: args.guild_id.clone(),
+                channel_id: args.channel_id.clone(),
+                role_id: args.role_id.clone(),
+                allow_dm: args.allow_dm,
+                allow_all_scopes: args.allow_all_scopes,
+                allow_all_authors: args.allow_all_authors,
+                allowed_authors: args.allowed_authors.clone(),
+                trusted_bots: args.trusted_bots.clone(),
+                trusted_senders: args.trusted_senders.clone(),
+                gateway_url: if args.gateway_url == DEFAULT_GATEWAY_URL {
+                    None
+                } else {
+                    Some(args.gateway_url.clone())
+                },
+                allow_insecure_gateway_url: args.allow_insecure_gateway_url,
+            };
             let filter = MentionFilter {
                 bot_id: args.bot_id,
                 guild_id: args.guild_id,
@@ -431,10 +467,11 @@ async fn main() -> Result<()> {
             // Record the token-source shape for the send commands:
             // reply/typing read client_config.json and take no token
             // flags of their own (by design — see client_config.rs).
-            if let Err(e) = oab_client::client_config::record_client_config(
+            if let Err(e) = record_client_config_with_daemon(
                 &args.state_dir,
                 &source,
                 args.proxy_url.as_ref().map(|u| u.as_str()),
+                Some(daemon_launch_cfg),
             ) {
                 eprintln!("warning: failed to record client config for reply/typing: {e:#}");
             }
@@ -501,8 +538,19 @@ async fn main() -> Result<()> {
             }
         }
         Commands::HookCheck(args) => {
-            let decision = evaluate_hook(&args.state_dir, args.grace_secs)?;
-            println!("{}", serde_json::to_string(&decision)?);
+            let verdict = evaluate_combined_hook(
+                &args.state_dir,
+                args.grace_secs,
+                args.dry_run,
+                args.repair_wait_ms,
+            )?;
+            println!("{}", serde_json::to_string(&verdict)?);
+            if verdict.exit_code != 0 {
+                std::process::exit(verdict.exit_code);
+            }
+        }
+        Commands::SuperviseDaemon(args) => {
+            run_supervise_daemon(&args.state_dir)?;
         }
         Commands::Status(args) => {
             let daemon_info = probe_lock_info(&args.state_dir, DAEMON_LOCK_FILE)?;

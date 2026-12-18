@@ -2,6 +2,7 @@ use futures_util::{SinkExt, StreamExt};
 use oab_client::gateway::DISCORD_INTENTS;
 use oab_client::hook::HookDecision;
 use oab_client::inbox::{read_in_flight, read_unread, read_watermark};
+use oab_client::supervision::{CombinedHookVerdict, SupervisionVerdict};
 use oab_client::uds::notify_socket_path;
 use serde_json::{json, Value};
 use std::fs;
@@ -234,9 +235,10 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
         .output()
         .unwrap();
     assert!(hook_out.status.success());
-    let dec: HookDecision = serde_json::from_slice(&hook_out.stdout).unwrap();
+    let combined: CombinedHookVerdict = serde_json::from_slice(&hook_out.stdout).unwrap();
+    assert_eq!(combined.verdict, SupervisionVerdict::Healthy);
     assert_eq!(
-        dec,
+        combined.wake,
         HookDecision::Silent {
             reason: "in_flight_grace".to_string()
         }
@@ -286,9 +288,10 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
         ])
         .output()
         .unwrap();
-    let dec_alive: HookDecision = serde_json::from_slice(&hook_alive.stdout).unwrap();
+    let combined_alive: CombinedHookVerdict = serde_json::from_slice(&hook_alive.stdout).unwrap();
+    assert_eq!(combined_alive.verdict, SupervisionVerdict::Healthy);
     assert_eq!(
-        dec_alive,
+        combined_alive.wake,
         HookDecision::Silent {
             reason: "waiter_alive".to_string()
         }
@@ -306,9 +309,10 @@ async fn e2e_discord_gateway_to_wait_ack_and_sigkill_hook_check() {
         ])
         .output()
         .unwrap();
-    let dec_dead: HookDecision = serde_json::from_slice(&hook_dead.stdout).unwrap();
+    let combined_dead: CombinedHookVerdict = serde_json::from_slice(&hook_dead.stdout).unwrap();
+    assert_eq!(combined_dead.verdict, SupervisionVerdict::Healthy);
     assert_eq!(
-        dec_dead,
+        combined_dead.wake,
         HookDecision::WakeRearm {
             reason: "waiter_gone_empty_inbox".to_string()
         }
@@ -2633,4 +2637,130 @@ async fn e2e_1714_backfill_after_last_seen_id_without_gateway_session_is_idempot
         2,
         "idempotent backfill must produce zero duplicates, got: {events_after:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
+    use oab_client::client_config::{record_client_config_with_daemon, DaemonLaunchConfig};
+    use oab_client::gateway::read_daemon_status;
+    use oab_client::supervision::{
+        breaker_state_path, read_supervisor_status, spawn_ring_log_path,
+    };
+    use oab_client::token::TokenSource;
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gw_url = format!("ws://{addr}/?v=10&encoding=json");
+    let server_task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(tcp).await.unwrap();
+        let hello = json!({"op": 10, "d": {"heartbeat_interval": 30_000}});
+        ws.send(Message::Text(hello.to_string())).await.unwrap();
+        let _ident = ws.next().await.unwrap().unwrap();
+        let ready = json!({
+            "op": 0, "s": 1, "t": "READY",
+            "d": {"session_id": "sess-1726", "resume_gateway_url": null}
+        });
+        ws.send(Message::Text(ready.to_string())).await.unwrap();
+        // Keep connection open until aborted
+        while ws.next().await.is_some() {}
+    });
+
+    let state_dir = TempDir::new().unwrap();
+    let token_path = state_dir.path().join("bot.token");
+    std::fs::write(&token_path, "test-bot-token-1726\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    record_client_config_with_daemon(
+        state_dir.path(),
+        &TokenSource::File(token_path),
+        None,
+        Some(DaemonLaunchConfig {
+            bot_id: "bot-1726".to_string(),
+            guild_id: Some("g-1".to_string()),
+            channel_id: Some("c-1".to_string()),
+            role_id: None,
+            allow_dm: false,
+            allow_all_scopes: false,
+            allow_all_authors: true,
+            allowed_authors: vec![],
+            trusted_bots: vec![],
+            trusted_senders: vec![],
+            gateway_url: Some(gw_url),
+            allow_insecure_gateway_url: true,
+        }),
+    )
+    .unwrap();
+
+    // 1) --dry-run when daemon is down: exit 2, dry_run=true, no breaker file created
+    let dry_out = oab_cmd()
+        .args([
+            "hook-check",
+            "--dry-run",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dry_out.status.code(), Some(2));
+    let dry_v: CombinedHookVerdict = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_v.verdict, SupervisionVerdict::RepairFailed);
+    assert!(dry_v.dry_run);
+    assert!(!dry_v.escalate);
+    assert!(!breaker_state_path(state_dir.path()).exists());
+
+    // 2) Real hook-check: launches detached supervise-daemon -> daemon reaches READY -> repaired (exit 1)
+    let repair_out = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "5000",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        repair_out.status.code(),
+        Some(1),
+        "expected exit 1 (repaired), stdout={}, stderr={}, sup={:?}, daemon={:?}",
+        String::from_utf8_lossy(&repair_out.stdout),
+        String::from_utf8_lossy(&repair_out.stderr),
+        read_supervisor_status(state_dir.path()),
+        read_daemon_status(state_dir.path())
+    );
+    let repair_v: CombinedHookVerdict = serde_json::from_slice(&repair_out.stdout).unwrap();
+    assert_eq!(repair_v.verdict, SupervisionVerdict::Repaired);
+    assert!(!repair_v.escalate);
+    assert!(repair_v.supervision.daemon_healthy);
+    assert_eq!(
+        repair_v.wake,
+        HookDecision::WakeRearm {
+            reason: "waiter_gone_empty_inbox".to_string()
+        }
+    );
+    assert!(spawn_ring_log_path(state_dir.path()).exists());
+
+    // 3) Next hook-check sees daemon healthy -> exit 0, verdict=healthy
+    let healthy_out = oab_cmd()
+        .args([
+            "hook-check",
+            "--state-dir",
+            state_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(healthy_out.status.code(), Some(0));
+    let healthy_v: CombinedHookVerdict = serde_json::from_slice(&healthy_out.stdout).unwrap();
+    assert_eq!(healthy_v.verdict, SupervisionVerdict::Healthy);
+
+    // Clean up detached supervisor and daemon
+    if let Some(sup) = read_supervisor_status(state_dir.path()) {
+        unsafe { libc::kill(sup.pid as libc::pid_t, libc::SIGKILL) };
+    }
+    if let Some(d) = read_daemon_status(state_dir.path()) {
+        unsafe { libc::kill(d.pid as libc::pid_t, libc::SIGKILL) };
+    }
+    server_task.abort();
 }

@@ -232,11 +232,15 @@ unchanged.
 | `daemon` | Gateway loop: filter mentions, append to the inbox, signal waiters over a Unix socket. |
 | `wait` | Block until new inbox events arrive (level-triggered; safe to re-arm). |
 | `ack` | Advance the read watermark. |
-| `hook-check` | Report waiter liveness / in-flight state for supervisor hooks. |
+| `hook-check` | Combined wake-chain check and local daemon-supervision tick (JSON verdict + exit code). |
 | `status` | Report daemon + waiter `flock` liveness, Gateway `READY` status, watermark, and unread count. |
 | `forward` | Ordered, at-least-once HTTPS webhook delivery of inbox events (mutually exclusive with `wait`; `v0.2.0+`). |
 | `typing` | Fire the channel typing indicator for a stored event — the receipt signal. `--sustain-secs N` re-fires every ~7 s until the reply for that offset is recorded as sent. |
 | `reply` | Send a reply to a stored event, gated by the trusted-sender list, with an audit trail. |
+
+### `hook-check` supervision tick
+
+`oab-client hook-check --state-dir "$STATE_DIR" [--grace-secs 120] [--dry-run] [--repair-wait-ms 3000]` runs both the wake-chain check and the local daemon-supervision pass in one tick, emitting JSON with `verdict`, `exit_code`, `escalate` (`true` once per 600 s window on `breaker_open` / `escalated_churn`), `supervision`, and `wake` (never masked by the supervision headline). Exit codes: `healthy` = 0, `supervised` = 0, `repaired` = 1, `repair_failed` = 2, `breaker_open` = 3, `escalated_churn` = 4. A live supervisor (`supervisor_status.json` ready + heartbeat ≤ 30 s + PID start-time match) suppresses relaunches; otherwise `hook-check` relaunches `supervise-daemon` detached with args from `client_config.json` (max 3 attempts per 600 s). `--dry-run` and concurrent ticks (`concurrent_tick: true`) are strictly read-only. Messages arriving during a repair window are recovered by the daemon's reconnect backfill (`last_seen_ids.json`).
 
 ## State dir
 
