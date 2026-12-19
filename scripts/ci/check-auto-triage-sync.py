@@ -26,8 +26,8 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_ORG = "openabdev"
+# openab itself is the local canonical source and must not be compared against openab@main.
 DEFAULT_REPOS = (
-    "openab",
     "openab-computer",
     "openab-sb",
     "openab-pty",
@@ -190,10 +190,16 @@ def run_self_test() -> int:
         "/repos/openabdev/ok-repo/contents/.github/workflows/auto-triage.yml": canonical_content,
         "/repos/openabdev/drift-repo/contents/.github/workflows/auto-triage.yml": drifted_content,
     }
+    for repo in DEFAULT_REPOS:
+        files[f"/repos/{DEFAULT_ORG}/{repo}/contents/.github/workflows/auto-triage.yml"] = canonical_content
+    # Set after the loop so a stale openab@main fixture is never overwritten even if openab is listed.
+    files["/repos/openabdev/openab/contents/.github/workflows/auto-triage.yml"] = drifted_content
+    requested_paths: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
+            requested_paths.append(parsed.path)
             content = files.get(parsed.path)
             if content is None:
                 self.send_response(404)
@@ -268,11 +274,35 @@ def run_self_test() -> int:
             )
             assert err_rc == 1, f"expected exit 1 for missing file, got {err_rc}:\n{err_buf.getvalue()}"
             assert "ERROR (HTTP 404)" in err_buf.getvalue(), err_buf.getvalue()
+
+            # Canonical-update PR scenario: openab@main still holds old bytes while
+            # downstream repos already match the proposed local canonical file.
+            # DEFAULT_REPOS must omit openab so no tautological self-comparison occurs.
+            assert "openab" not in DEFAULT_REPOS and f"{DEFAULT_ORG}/openab" not in DEFAULT_REPOS
+            requested_paths.clear()
+            canon_buf = io.StringIO()
+            canon_rc = check_repos(
+                canonical_path=canonical_path,
+                repos=list(DEFAULT_REPOS),
+                org=DEFAULT_ORG,
+                workflow_path=DEFAULT_WORKFLOW_PATH,
+                ref=DEFAULT_REF,
+                api_base=api_base,
+                token=None,
+                out=canon_buf,
+            )
+            assert canon_rc == 0, f"expected exit 0 for canonical-update scenario, got {canon_rc}:\n{canon_buf.getvalue()}"
+            canon_path = f"/repos/{DEFAULT_ORG}/openab/contents/.github/workflows/auto-triage.yml"
+            assert canon_path not in requested_paths, f"unexpected self-comparison request to {canon_path}"
+            assert f"{DEFAULT_ORG}/openab " not in canon_buf.getvalue(), canon_buf.getvalue()
     finally:
         server.shutdown()
         server.server_close()
 
-    print("self-test PASSED: identical -> exit 0, 1-byte drift -> exit 1 with diff, HTTP 404 -> exit 1")
+    print(
+        "self-test PASSED: identical -> exit 0, 1-byte drift -> exit 1 with diff, "
+        "HTTP 404 -> exit 1, canonical-update PR omits openab self-comparison -> exit 0"
+    )
     return 0
 
 
@@ -300,7 +330,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--repos",
         nargs="+",
         default=list(DEFAULT_REPOS),
-        help="Target repos (name or owner/name). Defaults to the 7 openabdev repos.",
+        help="Target repos (name or owner/name). Defaults to the 6 downstream openabdev repos (openab is the local canonical source).",
     )
     parser.add_argument(
         "--ref",
@@ -315,7 +345,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline self-test (identical, 1-byte drift, and HTTP 404 cases).",
+        help="Run offline self-test (identical, 1-byte drift, HTTP 404, and canonical-update cases).",
     )
     return parser.parse_args(argv)
 
