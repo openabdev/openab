@@ -274,21 +274,43 @@ pub fn is_daemon_healthy(state_dir: &Path) -> bool {
     true
 }
 
+/// Startup state of the most recently spawned daemon PID (when not yet `ready`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStartupState {
+    /// No live spawned process matches the last `(pid, pid_start_time)`.
+    NotRunning,
+    /// Exact `(pid, pid_start_time)` is alive within `STARTUP_GRACE_SECS`.
+    Starting,
+    /// Exact `(pid, pid_start_time)` is still alive past `STARTUP_GRACE_SECS`
+    /// (e.g. stuck retrying Gateway while holding `daemon.lock`).
+    StartTimeout,
+}
+
+/// Classify the most recently spawned daemon entry by exact `(pid, pid_start_time)`
+/// liveness and `STARTUP_GRACE_SECS` age.
+pub fn last_spawn_startup_state(entries: &[SpawnLogEntry], now_secs: u64) -> SpawnStartupState {
+    let Some(last) = entries.last() else {
+        return SpawnStartupState::NotRunning;
+    };
+    if last.start_ts > now_secs {
+        return SpawnStartupState::NotRunning;
+    }
+    if !is_pid_alive_with_start_time(last.pid, last.pid_start_time) {
+        return SpawnStartupState::NotRunning;
+    }
+    if now_secs.saturating_sub(last.start_ts) < STARTUP_GRACE_SECS {
+        SpawnStartupState::Starting
+    } else {
+        SpawnStartupState::StartTimeout
+    }
+}
+
 /// Return true when the most recently spawned daemon PID is still alive
 /// (matching `(pid, pid_start_time)`) and within `STARTUP_GRACE_SECS` of its
 /// `start_ts`. Used to prevent duplicate spawns and double-burned breaker
 /// budget while a slow startup (e.g. token vending) is still in flight.
 pub fn is_daemon_starting(entries: &[SpawnLogEntry], now_secs: u64) -> bool {
-    let Some(last) = entries.last() else {
-        return false;
-    };
-    if last.start_ts > now_secs {
-        return false;
-    }
-    if now_secs.saturating_sub(last.start_ts) >= STARTUP_GRACE_SECS {
-        return false;
-    }
-    is_pid_alive_with_start_time(last.pid, last.pid_start_time)
+    last_spawn_startup_state(entries, now_secs) == SpawnStartupState::Starting
 }
 
 /// Detect daemon churn within the default rolling `WINDOW_SECS` (600 s) window.
@@ -491,7 +513,11 @@ where
     // Phase 1: Hook-only daemon-supervision pass.
     let daemon_healthy = is_daemon_healthy(state_dir);
     let spawn_entries = read_spawn_ring_log(state_dir);
-    let daemon_starting = !daemon_healthy && is_daemon_starting(&spawn_entries, now_secs);
+    let startup_state = if daemon_healthy {
+        SpawnStartupState::NotRunning
+    } else {
+        last_spawn_startup_state(&spawn_entries, now_secs)
+    };
     let churn_detected = detect_churn_with_window(&spawn_entries, now_secs, breaker_window_secs);
 
     let mut breaker = read_breaker_state(state_dir);
@@ -504,7 +530,7 @@ where
         // AC1: daemon ready + pid alive + start-time match (+ held lock) -> healthy, zero state writes.
         // Checked before churn so a genuinely healthy daemon is never masked.
         (SupervisionVerdict::Healthy, "daemon_ready".to_string())
-    } else if daemon_starting {
+    } else if startup_state == SpawnStartupState::Starting {
         // Bounded startup ownership: last spawned PID is still alive within STARTUP_GRACE_SECS.
         // Do NOT spawn a duplicate daemon and do NOT burn breaker budget.
         (SupervisionVerdict::Healthy, "daemon_starting".to_string())
@@ -519,6 +545,15 @@ where
         (
             SupervisionVerdict::EscalatedChurn,
             "daemon_churn_detected".to_string(),
+        )
+    } else if startup_state == SpawnStartupState::StartTimeout {
+        // B11: past STARTUP_GRACE_SECS, the original exact (pid, pid_start_time) is STILL alive
+        // (e.g. stuck in Gateway retry while holding daemon.lock). Do NOT spawn a duplicate that
+        // would fetch a second vendor token, burn breaker budget, and reset the quiet period.
+        escalate = true;
+        (
+            SupervisionVerdict::RepairFailed,
+            "daemon_start_timeout".to_string(),
         )
     } else if breaker_open {
         // AC5: 4th would-be relaunch inside window -> breaker_open, escalate once per window.
@@ -973,7 +1008,8 @@ mod tests {
         assert_eq!(starting.supervision.attempts_in_window, 0);
         assert!(!breaker_state_path(dir.path()).exists());
 
-        // Past STARTUP_GRACE_SECS, the same unready PID becomes relaunchable.
+        // Past STARTUP_GRACE_SECS, if the exact (pid, pid_start_time) is STILL alive,
+        // B11 option (a): do NOT spawn a duplicate; escalate as daemon_start_timeout.
         let launched_late = Cell::new(false);
         let late = evaluate_combined_hook_with_launcher(
             dir.path(),
@@ -987,8 +1023,42 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(launched_late.get(), "expired startup grace must relaunch");
-        assert_eq!(late.supervision.attempts_in_window, 1);
+        assert!(
+            !launched_late.get(),
+            "past-grace live PID must NOT trigger a duplicate spawn"
+        );
+        assert_eq!(late.verdict, SupervisionVerdict::RepairFailed);
+        assert_eq!(late.exit_code, 2);
+        assert!(late.escalate);
+        assert_eq!(late.supervision.reason, "daemon_start_timeout");
+        assert_eq!(late.supervision.attempts_in_window, 0);
+
+        // Once the prior process is gone (dead / mismatched start_time), relaunch proceeds.
+        write_spawn_ring_log(
+            dir.path(),
+            &[SpawnLogEntry {
+                pid,
+                pid_start_time: start.map(|s| s.wrapping_add(1)),
+                start_ts: t0 - 10 + STARTUP_GRACE_SECS - 5,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let launched_dead = Cell::new(false);
+        let dead = evaluate_combined_hook_with_launcher(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 - 10 + STARTUP_GRACE_SECS) * 1000,
+            |_| {
+                launched_dead.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(launched_dead.get(), "dead/mismatched PID must relaunch");
+        assert_eq!(dead.supervision.attempts_in_window, 1);
 
         // If 3 distinct PIDs exist in the window BUT daemon is now READY/healthy,
         // healthy MUST NOT be masked by churn.

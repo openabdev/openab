@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Layer 2 runtime-managed cron / backstop guard for oab-client.
+# Periodic cron / backstop guard for oab-client.
 # Safe to run periodically (e.g. every 1-5 minutes):
 # - Respects daemon.lock and waiter.lock (never spawns duplicates).
 # - Uses `oab-client hook-check` to relaunch the daemon directly when unhealthy (no daemon supervisor).

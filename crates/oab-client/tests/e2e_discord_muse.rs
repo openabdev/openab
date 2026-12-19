@@ -2947,3 +2947,162 @@ async fn e2e_round2_slow_vendor_startup_race_single_spawn_and_single_vendor_requ
     vendor_task.abort();
     gw_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_round3_b11_past_grace_boundary_no_duplicate_spawn_or_vendor_request() {
+    use oab_client::client_config::{record_client_config_with_daemon, DaemonLaunchConfig};
+    use oab_client::process::is_pid_alive_with_start_time;
+    use oab_client::supervision::{read_spawn_ring_log, write_spawn_ring_log, STARTUP_GRACE_SECS};
+    use oab_client::token::TokenSource;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Fast fake vendor HTTP server returning 200 OK immediately.
+    let vendor_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vendor_addr = vendor_listener.local_addr().unwrap();
+    let vendor_url = format!("http://{vendor_addr}/v1/token");
+    let vendor_requests = Arc::new(AtomicUsize::new(0));
+    let vendor_reqs_srv = Arc::clone(&vendor_requests);
+    let vendor_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = vendor_listener.accept().await {
+            let counter = Arc::clone(&vendor_reqs_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = "test-vended-token-b11";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Blackholing fake Gateway: accepts TCP and holds it open without ever sending HELLO/READY.
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+    let gw_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = gw_listener.accept().await {
+            held.push(tcp);
+        }
+    });
+
+    let state_dir = TempDir::new().unwrap();
+    let key_path = state_dir.path().join("client.key");
+    std::fs::write(&key_path, "test-vendor-client-key-b11\n").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    record_client_config_with_daemon(
+        state_dir.path(),
+        &TokenSource::Vendor {
+            url: vendor_url,
+            key_source: Box::new(TokenSource::File(key_path)),
+            allow_insecure_url: true,
+        },
+        None,
+        Some(DaemonLaunchConfig {
+            bot_id: "bot-b11".to_string(),
+            guild_id: Some("g-1".to_string()),
+            channel_id: Some("c-1".to_string()),
+            role_id: None,
+            allow_dm: false,
+            allow_all_scopes: false,
+            allow_all_authors: true,
+            allowed_authors: vec![],
+            trusted_bots: vec![],
+            trusted_senders: vec![],
+            gateway_url: Some(gw_url),
+            allow_insecure_gateway_url: true,
+        }),
+    )
+    .unwrap();
+
+    let state_arg = state_dir.path().to_str().unwrap().to_string();
+    let tick1 = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "300",
+            "--state-dir",
+            &state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(tick1.status.code(), Some(2));
+    let v1: CombinedHookVerdict = serde_json::from_slice(&tick1.stdout).unwrap();
+    assert_eq!(v1.supervision.reason, "daemon_relaunched_not_ready");
+    assert_eq!(v1.supervision.attempts_in_window, 1);
+
+    // Wait until the daemon completes the fast vendor fetch and stalls on the blackhole Gateway.
+    let mut fetched = false;
+    for _ in 0..50 {
+        if vendor_requests.load(Ordering::SeqCst) >= 1 {
+            fetched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(fetched, "daemon should have fetched token from fast vendor");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut entries = read_spawn_ring_log(state_dir.path());
+    assert_eq!(entries.len(), 1);
+    let orig_pid = entries[0].pid;
+    let orig_start_time = entries[0].pid_start_time;
+    assert!(
+        is_pid_alive_with_start_time(orig_pid, orig_start_time),
+        "original daemon PID must still be alive before past-grace tick"
+    );
+
+    // Age start_ts to 151s ago (STARTUP_GRACE_SECS + 1) while keeping exact (pid, pid_start_time).
+    entries[0].start_ts = entries[0].start_ts.saturating_sub(STARTUP_GRACE_SECS + 1);
+    write_spawn_ring_log(state_dir.path(), &entries).unwrap();
+
+    // Tick 2 at past-grace boundary: MUST NOT spawn a second daemon or make a second vendor fetch.
+    let tick2 = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "300",
+            "--state-dir",
+            &state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        tick2.status.code(),
+        Some(2),
+        "past-grace tick must return RepairFailed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&tick2.stdout),
+        String::from_utf8_lossy(&tick2.stderr)
+    );
+    let v2: CombinedHookVerdict = serde_json::from_slice(&tick2.stdout).unwrap();
+    assert_eq!(v2.verdict, SupervisionVerdict::RepairFailed);
+    assert_eq!(v2.supervision.reason, "daemon_start_timeout");
+    assert!(v2.escalate, "daemon_start_timeout must escalate");
+    assert_eq!(v2.supervision.attempts_in_window, 1);
+
+    let entries_after = read_spawn_ring_log(state_dir.path());
+    assert_eq!(
+        entries_after.len(),
+        1,
+        "zero second spawn allowed past grace"
+    );
+    assert_eq!(
+        vendor_requests.load(Ordering::SeqCst),
+        1,
+        "zero second vendor request allowed past grace"
+    );
+
+    // Clean up stuck daemon & mock servers
+    unsafe { libc::kill(orig_pid as libc::pid_t, libc::SIGKILL) };
+    vendor_task.abort();
+    gw_task.abort();
+}

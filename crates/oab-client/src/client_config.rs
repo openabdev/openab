@@ -42,8 +42,8 @@ pub struct ClientConfig {
     pub daemon: Option<DaemonLaunchConfig>,
 }
 
-/// Non-secret daemon CLI flags recorded at daemon startup so `hook-check` /
-/// the supervisor can assemble `oab-client daemon` arguments from config
+/// Non-secret daemon CLI flags recorded at daemon startup so `hook-check`
+/// can assemble `oab-client daemon` arguments from config
 /// without caller-hardcoded copies or raw tokens in argv.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonLaunchConfig {
