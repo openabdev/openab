@@ -187,12 +187,13 @@ def run_self_test() -> int:
     drifted_content = b"name: auto-triage\non: [issue]\n"  # 1-byte shorter
 
     files = {
-        "/repos/openabdev/openab/contents/.github/workflows/auto-triage.yml": drifted_content,
         "/repos/openabdev/ok-repo/contents/.github/workflows/auto-triage.yml": canonical_content,
         "/repos/openabdev/drift-repo/contents/.github/workflows/auto-triage.yml": drifted_content,
     }
     for repo in DEFAULT_REPOS:
         files[f"/repos/{DEFAULT_ORG}/{repo}/contents/.github/workflows/auto-triage.yml"] = canonical_content
+    # Set after the loop so a stale openab@main fixture is never overwritten even if openab is listed.
+    files["/repos/openabdev/openab/contents/.github/workflows/auto-triage.yml"] = drifted_content
     requested_paths: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -344,7 +345,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline self-test (identical, 1-byte drift, and HTTP 404 cases).",
+        help="Run offline self-test (identical, 1-byte drift, HTTP 404, and canonical-update cases).",
     )
     return parser.parse_args(argv)
 
