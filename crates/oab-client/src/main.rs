@@ -12,9 +12,7 @@ use oab_client::inbox::{
 use oab_client::lock::{
     probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
 };
-use oab_client::supervision::{
-    evaluate_combined_hook_with_cadence, run_supervise_daemon, DEFAULT_TICK_CADENCE_SECS,
-};
+use oab_client::supervision::{evaluate_combined_hook_with_cadence, DEFAULT_TICK_CADENCE_SECS};
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
@@ -49,9 +47,6 @@ enum Commands {
     Ack(AckArgs),
     /// Run the combined daemon-supervision and wake-chain hook tick.
     HookCheck(HookCheckArgs),
-    /// Internal detached supervisor loop for `oab-client daemon`.
-    #[command(hide = true)]
-    SuperviseDaemon(SuperviseDaemonArgs),
     /// Report daemon + waiter liveness, Gateway readiness, and inbox unread status.
     Status(StatusArgs),
     /// Deliver inbox events, in order, to a runtime's inbound HTTP webhook and
@@ -359,12 +354,6 @@ struct HookCheckArgs {
 }
 
 #[derive(Args, Debug)]
-struct SuperviseDaemonArgs {
-    #[arg(long, default_value_os_t = default_state_dir())]
-    state_dir: PathBuf,
-}
-
-#[derive(Args, Debug)]
 struct StatusArgs {
     /// Directory for inbox.jsonl, watermark, notify.sock, and lock state.
     #[arg(long, default_value_os_t = default_state_dir())]
@@ -555,9 +544,6 @@ async fn main() -> Result<()> {
             if verdict.exit_code != 0 {
                 std::process::exit(verdict.exit_code);
             }
-        }
-        Commands::SuperviseDaemon(args) => {
-            run_supervise_daemon(&args.state_dir)?;
         }
         Commands::Status(args) => {
             let daemon_info = probe_lock_info(&args.state_dir, DAEMON_LOCK_FILE)?;

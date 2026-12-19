@@ -1,6 +1,5 @@
 [Unit]
 Description=oab-client inbox waiter supervisor
-After=oab-client-daemon.service
 
 [Service]
 Type=simple

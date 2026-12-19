@@ -2640,12 +2640,10 @@ async fn e2e_1714_backfill_after_last_seen_id_without_gateway_session_is_idempot
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
+async fn e2e_1726_hook_check_dry_run_and_direct_daemon_relaunch() {
     use oab_client::client_config::{record_client_config_with_daemon, DaemonLaunchConfig};
     use oab_client::gateway::read_daemon_status;
-    use oab_client::supervision::{
-        breaker_state_path, read_supervisor_status, spawn_ring_log_path,
-    };
+    use oab_client::supervision::{breaker_state_path, read_spawn_ring_log, spawn_ring_log_path};
     use oab_client::token::TokenSource;
     use std::os::unix::fs::PermissionsExt;
 
@@ -2710,7 +2708,7 @@ async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
     assert!(!dry_v.escalate);
     assert!(!breaker_state_path(state_dir.path()).exists());
 
-    // 2) Real hook-check: launches detached supervise-daemon -> daemon reaches READY -> repaired (exit 1)
+    // 2) Real hook-check: directly launches detached daemon -> daemon reaches READY -> repaired (exit 1)
     let repair_out = oab_cmd()
         .args([
             "hook-check",
@@ -2724,10 +2722,9 @@ async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
     assert_eq!(
         repair_out.status.code(),
         Some(1),
-        "expected exit 1 (repaired), stdout={}, stderr={}, sup={:?}, daemon={:?}",
+        "expected exit 1 (repaired), stdout={}, stderr={}, daemon={:?}",
         String::from_utf8_lossy(&repair_out.stdout),
         String::from_utf8_lossy(&repair_out.stderr),
-        read_supervisor_status(state_dir.path()),
         read_daemon_status(state_dir.path())
     );
     let repair_v: CombinedHookVerdict = serde_json::from_slice(&repair_out.stdout).unwrap();
@@ -2741,6 +2738,10 @@ async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
         }
     );
     assert!(spawn_ring_log_path(state_dir.path()).exists());
+    let spawn_entries = read_spawn_ring_log(state_dir.path());
+    assert_eq!(spawn_entries.len(), 1);
+    let daemon_st = read_daemon_status(state_dir.path()).unwrap();
+    assert_eq!(spawn_entries[0].pid, daemon_st.pid);
 
     // 3) Next hook-check sees daemon healthy -> exit 0, verdict=healthy
     let healthy_out = oab_cmd()
@@ -2755,12 +2756,7 @@ async fn e2e_1726_hook_check_dry_run_and_detached_supervisor_relaunch() {
     let healthy_v: CombinedHookVerdict = serde_json::from_slice(&healthy_out.stdout).unwrap();
     assert_eq!(healthy_v.verdict, SupervisionVerdict::Healthy);
 
-    // Clean up detached supervisor and daemon
-    if let Some(sup) = read_supervisor_status(state_dir.path()) {
-        unsafe { libc::kill(sup.pid as libc::pid_t, libc::SIGKILL) };
-    }
-    if let Some(d) = read_daemon_status(state_dir.path()) {
-        unsafe { libc::kill(d.pid as libc::pid_t, libc::SIGKILL) };
-    }
+    // Clean up detached daemon
+    unsafe { libc::kill(daemon_st.pid as libc::pid_t, libc::SIGKILL) };
     server_task.abort();
 }
