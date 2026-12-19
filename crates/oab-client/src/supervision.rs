@@ -96,10 +96,13 @@ pub struct SpawnLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start_time: Option<u64>,
     pub start_ts: u64,
+    /// Legacy field; no longer written in hook-only mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_ts: Option<u64>,
+    /// Legacy field; no longer written in hook-only mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Legacy field; no longer written in hook-only mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr_tail: Option<String>,
 }
@@ -112,6 +115,12 @@ pub struct BreakerState {
     pub last_breaker_escalation_ts: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_churn_escalation_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_start_timeout_escalation_ts: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_start_timeout_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_start_timeout_pid_start_time: Option<u64>,
 }
 
 impl BreakerState {
@@ -135,6 +144,16 @@ impl BreakerState {
             .is_some_and(|ts| now_secs.saturating_sub(ts) >= WINDOW_SECS)
         {
             self.last_churn_escalation_ts = None;
+        }
+        // Start-timeout escalation dedupe uses fixed WINDOW_SECS (600s)
+        // and also re-arms if the stuck (pid, pid_start_time) changes.
+        if self
+            .last_start_timeout_escalation_ts
+            .is_some_and(|ts| now_secs.saturating_sub(ts) >= WINDOW_SECS)
+        {
+            self.last_start_timeout_escalation_ts = None;
+            self.last_start_timeout_pid = None;
+            self.last_start_timeout_pid_start_time = None;
         }
     }
 }
@@ -550,7 +569,21 @@ where
         // B11: past STARTUP_GRACE_SECS, the original exact (pid, pid_start_time) is STILL alive
         // (e.g. stuck in Gateway retry while holding daemon.lock). Do NOT spawn a duplicate that
         // would fetch a second vendor token, burn breaker budget, and reset the quiet period.
-        escalate = true;
+        // Dedupe escalation once per WINDOW_SECS (600s), re-arming if the stuck PID changes.
+        let last_spawn = spawn_entries.last();
+        let last_pid = last_spawn.map(|e| e.pid);
+        let last_pid_start = last_spawn.and_then(|e| e.pid_start_time);
+        let same_stuck_pid = breaker.last_start_timeout_pid == last_pid
+            && breaker.last_start_timeout_pid_start_time == last_pid_start;
+        if breaker.last_start_timeout_escalation_ts.is_none() || !same_stuck_pid {
+            escalate = true;
+            if !read_only {
+                breaker.last_start_timeout_escalation_ts = Some(now_secs);
+                breaker.last_start_timeout_pid = last_pid;
+                breaker.last_start_timeout_pid_start_time = last_pid_start;
+                write_breaker_state(state_dir, &breaker)?;
+            }
+        }
         (
             SupervisionVerdict::RepairFailed,
             "daemon_start_timeout".to_string(),
@@ -1033,6 +1066,59 @@ mod tests {
         assert_eq!(late.supervision.reason, "daemon_start_timeout");
         assert_eq!(late.supervision.attempts_in_window, 0);
 
+        // Second tick inside 600s for the same stuck PID stays RepairFailed but dedupes escalate.
+        let late_dup = evaluate_combined_hook_with_launcher(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 - 10 + STARTUP_GRACE_SECS + 10) * 1000,
+            |_| panic!("must not launch while stuck PID is alive"),
+        )
+        .unwrap();
+        assert_eq!(late_dup.verdict, SupervisionVerdict::RepairFailed);
+        assert_eq!(late_dup.supervision.reason, "daemon_start_timeout");
+        assert!(
+            !late_dup.escalate,
+            "start timeout escalation must be deduped within 600s for the same stuck PID"
+        );
+
+        // After WINDOW_SECS (600s), escalation re-arms for the still-stuck PID.
+        let late_rearm = evaluate_combined_hook_with_launcher(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 - 10 + STARTUP_GRACE_SECS + WINDOW_SECS) * 1000,
+            |_| panic!("must not launch while stuck PID is alive"),
+        )
+        .unwrap();
+        assert_eq!(late_rearm.supervision.reason, "daemon_start_timeout");
+        assert!(
+            late_rearm.escalate,
+            "start timeout escalation must re-arm after 600s window expiry"
+        );
+
+        // A new stuck PID (simulated via changed recorded pid_start_time matched in state)
+        // or direct state mismatch re-arms immediately inside the 600s window.
+        let mut brk = read_breaker_state(dir.path());
+        brk.last_start_timeout_pid = Some(pid.wrapping_add(1));
+        write_breaker_state(dir.path(), &brk).unwrap();
+        let late_new_pid = evaluate_combined_hook_with_launcher(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 - 10 + STARTUP_GRACE_SECS + WINDOW_SECS + 10) * 1000,
+            |_| panic!("must not launch while stuck PID is alive"),
+        )
+        .unwrap();
+        assert_eq!(late_new_pid.supervision.reason, "daemon_start_timeout");
+        assert!(
+            late_new_pid.escalate,
+            "start timeout escalation must re-arm when the stuck PID changes"
+        );
+
         // Once the prior process is gone (dead / mismatched start_time), relaunch proceeds.
         write_spawn_ring_log(
             dir.path(),
@@ -1209,8 +1295,7 @@ mod tests {
             dir.path(),
             &BreakerState {
                 attempts: vec![t0 - 30, t0 - 20, t0 - 10],
-                last_breaker_escalation_ts: None,
-                last_churn_escalation_ts: None,
+                ..Default::default()
             },
         )
         .unwrap();

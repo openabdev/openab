@@ -3089,6 +3089,28 @@ async fn e2e_round3_b11_past_grace_boundary_no_duplicate_spawn_or_vendor_request
     assert!(v2.escalate, "daemon_start_timeout must escalate");
     assert_eq!(v2.supervision.attempts_in_window, 1);
 
+    // Tick 3 (immediate second past-grace tick): still RepairFailed + daemon_start_timeout,
+    // escalation deduped to false, still zero second spawn and zero second vendor request.
+    let tick3 = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "300",
+            "--state-dir",
+            &state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(tick3.status.code(), Some(2));
+    let v3: CombinedHookVerdict = serde_json::from_slice(&tick3.stdout).unwrap();
+    assert_eq!(v3.verdict, SupervisionVerdict::RepairFailed);
+    assert_eq!(v3.supervision.reason, "daemon_start_timeout");
+    assert!(
+        !v3.escalate,
+        "consecutive past-grace tick must dedupe escalate to false"
+    );
+    assert_eq!(v3.supervision.attempts_in_window, 1);
+
     let entries_after = read_spawn_ring_log(state_dir.path());
     assert_eq!(
         entries_after.len(),
