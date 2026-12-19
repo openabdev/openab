@@ -2760,3 +2760,190 @@ async fn e2e_1726_hook_check_dry_run_and_direct_daemon_relaunch() {
     unsafe { libc::kill(daemon_st.pid as libc::pid_t, libc::SIGKILL) };
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_round2_slow_vendor_startup_race_single_spawn_and_single_vendor_request() {
+    use oab_client::client_config::{record_client_config_with_daemon, DaemonLaunchConfig};
+    use oab_client::gateway::read_daemon_status;
+    use oab_client::supervision::{read_breaker_state, read_spawn_ring_log};
+    use oab_client::token::TokenSource;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Fake vendor HTTP server that waits 3s before returning the bot token,
+    // counting every incoming HTTP request.
+    let vendor_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let vendor_addr = vendor_listener.local_addr().unwrap();
+    let vendor_url = format!("http://{vendor_addr}/v1/token");
+    let vendor_requests = Arc::new(AtomicUsize::new(0));
+    let vendor_reqs_srv = Arc::clone(&vendor_requests);
+    let vendor_task = tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = vendor_listener.accept().await {
+            let counter = Arc::clone(&vendor_reqs_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let body = "test-vended-token-round2";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Fake Gateway WS server that sends HELLO -> READY once daemon connects.
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_url = format!("ws://{gw_addr}/?v=10&encoding=json");
+    let gw_task = tokio::spawn(async move {
+        if let Ok((tcp, _)) = gw_listener.accept().await {
+            let mut ws = accept_async(tcp).await.unwrap();
+            let hello = json!({"op": 10, "d": {"heartbeat_interval": 30_000}});
+            ws.send(Message::Text(hello.to_string())).await.unwrap();
+            let _ident = ws.next().await.unwrap().unwrap();
+            let ready = json!({
+                "op": 0, "s": 1, "t": "READY",
+                "d": {"session_id": "sess-round2", "resume_gateway_url": null}
+            });
+            ws.send(Message::Text(ready.to_string())).await.unwrap();
+            while ws.next().await.is_some() {}
+        }
+    });
+
+    let state_dir = TempDir::new().unwrap();
+    let key_path = state_dir.path().join("client.key");
+    std::fs::write(&key_path, "test-vendor-client-key\n").unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    record_client_config_with_daemon(
+        state_dir.path(),
+        &TokenSource::Vendor {
+            url: vendor_url,
+            key_source: Box::new(TokenSource::File(key_path)),
+            allow_insecure_url: true,
+        },
+        None,
+        Some(DaemonLaunchConfig {
+            bot_id: "bot-round2".to_string(),
+            guild_id: Some("g-1".to_string()),
+            channel_id: Some("c-1".to_string()),
+            role_id: None,
+            allow_dm: false,
+            allow_all_scopes: false,
+            allow_all_authors: true,
+            allowed_authors: vec![],
+            trusted_bots: vec![],
+            trusted_senders: vec![],
+            gateway_url: Some(gw_url),
+            allow_insecure_gateway_url: true,
+        }),
+    )
+    .unwrap();
+
+    // Tick 1: spawns detached daemon with short repair-wait-ms (200ms) so it returns
+    // BEFORE the 3s vendor delay finishes.
+    let state_arg = state_dir.path().to_str().unwrap().to_string();
+    let tick1 = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "200",
+            "--state-dir",
+            &state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        tick1.status.code(),
+        Some(2),
+        "tick 1 should return repair_failed while vendor is still pending: {}",
+        String::from_utf8_lossy(&tick1.stdout)
+    );
+    let v1: CombinedHookVerdict = serde_json::from_slice(&tick1.stdout).unwrap();
+    assert_eq!(v1.supervision.reason, "daemon_relaunched_not_ready");
+    assert_eq!(v1.supervision.attempts_in_window, 1);
+
+    // Tick 2: fires immediately while daemon is still waiting on the 3s vendor call.
+    // MUST recognize `daemon_starting`, NOT spawn a duplicate, and NOT burn breaker budget!
+    let tick2 = oab_cmd()
+        .args([
+            "hook-check",
+            "--repair-wait-ms",
+            "200",
+            "--state-dir",
+            &state_arg,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        tick2.status.code(),
+        Some(0),
+        "tick 2 must return calm healthy/starting verdict: stdout={}, stderr={}",
+        String::from_utf8_lossy(&tick2.stdout),
+        String::from_utf8_lossy(&tick2.stderr)
+    );
+    let v2: CombinedHookVerdict = serde_json::from_slice(&tick2.stdout).unwrap();
+    assert_eq!(v2.verdict, SupervisionVerdict::Healthy);
+    assert_eq!(v2.supervision.reason, "daemon_starting");
+    assert!(!v2.supervision.daemon_healthy);
+    assert_eq!(
+        v2.supervision.attempts_in_window, 1,
+        "breaker budget must NOT be double-burned during startup grace"
+    );
+
+    // Wait for the slow vendor call + Gateway READY handshake to finish.
+    let mut ready_seen = false;
+    for _ in 0..80 {
+        if read_daemon_status(state_dir.path()).is_some_and(|s| s.status == "ready") {
+            ready_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        ready_seen,
+        "daemon should reach READY after 3s vendor delay"
+    );
+
+    // Tick 3: daemon is now genuinely READY.
+    let tick3 = oab_cmd()
+        .args(["hook-check", "--state-dir", &state_arg])
+        .output()
+        .unwrap();
+    assert_eq!(tick3.status.code(), Some(0));
+    let v3: CombinedHookVerdict = serde_json::from_slice(&tick3.stdout).unwrap();
+    assert_eq!(v3.verdict, SupervisionVerdict::Healthy);
+    assert_eq!(v3.supervision.reason, "daemon_ready");
+    assert!(v3.supervision.daemon_healthy);
+
+    let spawn_entries = read_spawn_ring_log(state_dir.path());
+    assert_eq!(
+        spawn_entries.len(),
+        1,
+        "expected EXACTLY 1 spawn across 2 pre-READY hook-check ticks, got: {spawn_entries:?}"
+    );
+    assert_eq!(
+        vendor_requests.load(Ordering::SeqCst),
+        1,
+        "expected EXACTLY 1 vendor request across 2 pre-READY hook-check ticks"
+    );
+    let breaker = read_breaker_state(state_dir.path());
+    assert_eq!(
+        breaker.attempts.len(),
+        1,
+        "breaker must record exactly 1 attempt"
+    );
+
+    // Clean up detached daemon & mock servers
+    let daemon_st = read_daemon_status(state_dir.path()).unwrap();
+    unsafe { libc::kill(daemon_st.pid as libc::pid_t, libc::SIGKILL) };
+    vendor_task.abort();
+    gw_task.abort();
+}

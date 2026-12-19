@@ -334,9 +334,29 @@ single writer of the inbox.
 Running `oab-client daemon` as an ad-hoc background process does not survive process death or host/VM replacement. `oab-client` uses **hook-only supervision** (there is no in-product `supervise-daemon`, no `supervisor_status.json`, and no systemd daemon unit):
 
 - Schedule `oab-client hook-check --state-dir "$STATE_DIR" [--tick-cadence-secs <interval>]` on a runtime-managed periodic tick (e.g. every 60 s or 300 s).
-- Each tick is short-lived and stateless. If the daemon is unhealthy (`daemon_status.json` not `ready`, PID/start-time mismatch, or `daemon.lock` unheld), `hook-check` freshly reads `client_config.json` and directly relaunches `oab-client daemon` detached (guarded by `hook_check.lock` and `daemon.lock`, bounded by the cadence-scaled circuit breaker).
-- Every relaunch is recorded in `daemon_spawn_log.jsonl` for churn detection.
-- Reference waiter/guard helper templates remain in `crates/oab-client/contrib/supervision/`.
+- Each tick is short-lived and stateless. If the daemon is unhealthy (`daemon_status.json` not `ready`, PID/start-time mismatch, or `daemon.lock` unheld), `hook-check` first checks whether the most recently spawned PID is still alive (matching `(pid, pid_start_time)`) within `STARTUP_GRACE_SECS` (150 s, covering slow token vending); if so, it returns `healthy` with `reason: "daemon_starting"` without spawning a duplicate or burning breaker budget. Otherwise, it freshly reads `client_config.json` and directly relaunches `oab-client daemon` detached (guarded by `hook_check.lock` and `daemon.lock`, bounded by the cadence-scaled circuit breaker).
+- Every relaunch records `(pid, pid_start_time, start_ts)` in `daemon_spawn_log.jsonl` for startup ownership and churn detection (`>= 3` distinct PIDs started inside the cadence-scaled window while unhealthy; a genuinely healthy daemon is never masked by churn).
+- **Diagnostics trade-off**: detached `hook-only` spawning **reduces** per-exit diagnostics compared to the removed in-product supervisor — `stderr_tail` and `exit_code` are no longer captured in `daemon_spawn_log.jsonl`.
+- Reference waiter/guard helper templates remain in `crates/oab-client/contrib/supervision/`. `oab-client-guard.sh` forwards `--tick-cadence-secs` (via arg or `TICK_CADENCE_SECS`) and preserves `oab-client hook-check` JSON stdout.
+
+### Upgrading from v0.2.x (supervisor removal)
+
+1. Stop, disable, and remove the `oab-client-daemon.service` systemd unit (if installed):
+   ```bash
+   systemctl --user disable --now oab-client-daemon.service 2>/dev/null || true
+   rm -f ~/.config/systemd/user/oab-client-daemon.service
+   systemctl --user daemon-reload
+   ```
+2. Remove any old `oab-client-supervise-daemon.sh` script copies from your deployment host.
+3. Remove stale supervisor files from `$STATE_DIR`:
+   ```bash
+   rm -f "$STATE_DIR/supervisor-daemon.lock" "$STATE_DIR/supervisor_status.json"
+   ```
+4. Install the `oab-client` `0.3.0` binary and redeploy `contrib/supervision/oab-client-guard.sh` (pass `--tick-cadence-secs <interval>` or set `TICK_CADENCE_SECS` if running on a non-60 s cadence).
+5. Verify the hook-only supervision path with a read-only check:
+   ```bash
+   oab-client hook-check --state-dir "$STATE_DIR" --dry-run
+   ```
 
 ### Status and manual tick
 
