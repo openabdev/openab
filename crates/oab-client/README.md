@@ -319,7 +319,7 @@ unchanged.
 
 ### `hook-check` supervision tick
 
-`oab-client hook-check --state-dir "$STATE_DIR" [--grace-secs 120] [--dry-run] [--repair-wait-ms 3000]` runs both the wake-chain check and the local daemon-supervision pass in one tick, emitting JSON with `verdict`, `exit_code`, `escalate` (`true` once per 600 s window on `breaker_open` / `escalated_churn`), `supervision`, and `wake` (never masked by the supervision headline). Exit codes: `healthy` = 0, `supervised` = 0, `repaired` = 1, `repair_failed` = 2, `breaker_open` = 3, `escalated_churn` = 4. A live supervisor (`supervisor_status.json` ready + heartbeat ≤ 30 s + PID start-time match) suppresses relaunches; otherwise `hook-check` relaunches `supervise-daemon` detached with args from `client_config.json` (max 3 attempts per 600 s). `--dry-run` and concurrent ticks (`concurrent_tick: true`) are strictly read-only. Messages arriving during a repair window are recovered by the daemon's reconnect backfill (`last_seen_ids.json`). Deployments running `oab-client hook-check` on a non-60 s interval should pass `--tick-cadence-secs <interval>` matching their actual tick cadence so the circuit-breaker window scales accordingly.
+`oab-client hook-check --state-dir "$STATE_DIR" [--grace-secs 120] [--dry-run] [--repair-wait-ms 3000]` is the sole supervision entry point (hook-only supervision; there is no in-product supervisor daemon or `supervisor_status.json`). Each stateless tick runs both the local daemon check and the wake-chain check, emitting JSON with `verdict`, `exit_code`, `escalate` (`true` once per window on `breaker_open` / once per 600 s on `escalated_churn`), `supervision`, and `wake` (never masked by the supervision headline). Exit codes: `healthy` = 0, `repaired` = 1, `repair_failed` = 2, `breaker_open` = 3, `escalated_churn` = 4. When the daemon is unhealthy (`daemon_status.json` not `ready`, PID/start-time mismatch, or `daemon.lock` unheld), `hook-check` directly relaunches `oab-client daemon` detached, freshly re-reading `client_config.json` on every relaunch (max 3 attempts per effective window, recorded in `daemon_spawn_log.jsonl`). `--dry-run` and concurrent ticks (`concurrent_tick: true`) are strictly read-only. Messages arriving during a repair window are recovered by the daemon's reconnect backfill (`last_seen_ids.json`). Deployments running `oab-client hook-check` on a non-60 s interval should pass `--tick-cadence-secs <interval>` matching their actual tick cadence so the circuit-breaker window (`max(600, 4 * cadence + 1)`) scales accordingly.
 
 ## State dir
 
@@ -331,34 +331,42 @@ single writer of the inbox.
 
 ## Supervision & Self-Healing
 
-Running `oab-client daemon` and `oab-client wait` as ad-hoc background processes does not survive process death or host/VM replacement. `oab-client` uses a **two-layer supervision model** (reference templates in `crates/oab-client/contrib/supervision/`):
+Running `oab-client daemon` as an ad-hoc background process does not survive process death or host/VM replacement. `oab-client` uses **hook-only supervision** (there is no in-product `supervise-daemon`, no `supervisor_status.json`, and no systemd daemon unit):
 
-1. **Layer 1 — In-VM fast recovery** (handles process crash/`kill` while the host stays up):
-   - **systemd user host**: install `oab-client-daemon.service` and `oab-client-waiter.service` (`Restart=always`, `RestartSec=5` / `2`) and enable lingering so services start on boot and recover within seconds.
-   - **Non-systemd host / container**: run `oab-client-supervise-daemon.sh` and `oab-client-supervise-waiter.sh` (each guarded by its own supervisor `flock`).
-2. **Layer 2 — Runtime-managed cron / guard backstop** (handles **VM/runtime replacement**):
-   - An in-VM supervisor dies with the VM if a replacement runtime does not boot it. In runtimes that restore scheduled jobs across VM replacement (e.g. Muse VM), schedule `oab-client-guard.sh` on a 1–5 minute cron.
-   - `oab-client-guard.sh` probes `oab-client status --state-dir "$STATE_DIR"` (backed by `daemon.lock` and `waiter.lock` `flock`s). If either process is missing, it starts it (via `systemctl --user` if enabled, otherwise via the Layer 1 supervisor scripts).
-   - Because `daemon` holds `daemon.lock` (`DaemonLock`) and `wait` holds `waiter.lock` (`WaiterLock`), the guard cron is a **safe backstop** and never creates duplicate daemons or waiters.
+- Schedule `oab-client hook-check --state-dir "$STATE_DIR" [--tick-cadence-secs <interval>]` on a runtime-managed periodic tick (e.g. every 60 s or 300 s).
+- Each tick is short-lived and stateless. If the daemon is unhealthy (`daemon_status.json` not `ready`, PID/start-time mismatch, or `daemon.lock` unheld), `hook-check` first checks whether the most recently spawned PID is still alive (matching `(pid, pid_start_time)`) within `STARTUP_GRACE_SECS` (150 s, covering slow token vending); if so, it returns `healthy` with `reason: "daemon_starting"` without spawning a duplicate or burning breaker budget. Otherwise, it freshly reads `client_config.json` and directly relaunches `oab-client daemon` detached (guarded by `hook_check.lock` and `daemon.lock`, bounded by the cadence-scaled circuit breaker).
+- Every relaunch records `(pid, pid_start_time, start_ts)` in `daemon_spawn_log.jsonl` for startup ownership and churn detection (`>= 3` distinct PIDs started inside the cadence-scaled window while unhealthy; a genuinely healthy daemon is never masked by churn).
+- **Diagnostics trade-off**: detached `hook-only` spawning **reduces** per-exit diagnostics compared to the removed in-product supervisor — `stderr_tail` and `exit_code` are no longer captured in `daemon_spawn_log.jsonl`.
+- Reference waiter/guard helper templates remain in `crates/oab-client/contrib/supervision/`. `oab-client-guard.sh` forwards `--tick-cadence-secs` (via arg or `TICK_CADENCE_SECS`) and preserves `oab-client hook-check` JSON stdout.
 
-### Enable, status, and logs
+### Upgrading from v0.2.x (supervisor removal)
+
+1. Stop, disable, and remove the `oab-client-daemon.service` systemd unit (if installed):
+   ```bash
+   systemctl --user disable --now oab-client-daemon.service 2>/dev/null || true
+   rm -f ~/.config/systemd/user/oab-client-daemon.service
+   systemctl --user daemon-reload
+   ```
+2. Remove any old `oab-client-supervise-daemon.sh` script copies from your deployment host.
+3. Remove stale supervisor files from `$STATE_DIR`:
+   ```bash
+   rm -f "$STATE_DIR/supervisor-daemon.lock" "$STATE_DIR/supervisor_status.json"
+   ```
+4. Install the `oab-client` `0.3.0` binary and redeploy `contrib/supervision/oab-client-guard.sh` (pass `--tick-cadence-secs <interval>` or set `TICK_CADENCE_SECS` if running on a non-60 s cadence).
+5. Verify the hook-only supervision path with a read-only check:
+   ```bash
+   oab-client hook-check --state-dir "$STATE_DIR" --dry-run
+   ```
+
+### Status and manual tick
 
 ```bash
-# Enable systemd user supervision (systemd hosts)
-mkdir -p ~/.config/systemd/user ~/.config/oab-client
-cp crates/oab-client/contrib/supervision/oab-client-*.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-loginctl enable-linger "$USER"
-systemctl --user enable --now oab-client-daemon.service oab-client-waiter.service
-
 # Check health (daemon flock, waiter flock, Gateway READY, unread count)
 oab-client status --state-dir "$STATE_DIR"
-oab-client hook-check --state-dir "$STATE_DIR"
 
-# Inspect logs
-journalctl --user -u oab-client-daemon -u oab-client-waiter -n 50 --no-pager
-# Or when using the shell supervisors + guard cron:
-tail -n 50 "$STATE_DIR/logs/daemon.log" "$STATE_DIR/logs/waiter.log"
+# Run a single supervision + wake-chain tick (dry-run is strictly read-only)
+oab-client hook-check --state-dir "$STATE_DIR" --dry-run
+oab-client hook-check --state-dir "$STATE_DIR"
 ```
 
 ## VM replacement & recovery
