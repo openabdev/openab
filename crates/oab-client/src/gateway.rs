@@ -250,11 +250,27 @@ pub fn daemon_status_path(state_dir: &Path) -> PathBuf {
 
 /// Subsystem name recorded in `daemon_status.json` when vendor token auth fails.
 pub const DEGRADED_REASON_VENDOR_AUTH: &str = "vendor_auth";
+/// Subsystem name recorded in `daemon_status.json` when a Gateway heartbeat ACK (op 11) is missed.
+pub const DEGRADED_REASON_GATEWAY_HEARTBEAT: &str = "gateway_heartbeat";
+/// Subsystem name recorded in `daemon_status.json` on Gateway dispatch/frame failures or backpressure.
+pub const DEGRADED_REASON_GATEWAY_DISPATCH: &str = "gateway_dispatch";
 /// Advisory flock file serializing read-modify-write updates to `daemon_status.json`.
 pub const DAEMON_STATUS_LOCK_FILE: &str = "daemon_status.lock";
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+/// Per-reason degraded continuity tracking so unrelated single-failure spikes
+/// across different subsystems never combine to trigger an escalation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedReasonState {
+    #[serde(default)]
+    pub since: u64,
+    #[serde(default)]
+    pub last_failure_at: u64,
+    #[serde(default)]
+    pub failure_count: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,18 +286,21 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_at: Option<String>,
     pub updated_at: String,
-    /// Epoch seconds when the current continuous degraded episode began.
+    /// Epoch seconds when the current continuous degraded episode began (earliest active reason `since`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_since: Option<u64>,
-    /// Epoch seconds of the most recent failure in the current degraded episode.
+    /// Epoch seconds of the most recent failure across active degraded reasons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_last_failure_at: Option<u64>,
-    /// Number of degraded failures observed in the current continuous episode.
+    /// Total number of degraded failures observed across active degraded reasons.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub degraded_failure_count: u64,
-    /// Named subsystem(s) currently causing degradation.
+    /// Named subsystem(s) currently causing degradation (sorted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    /// Per-reason continuity state keyed by subsystem reason name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub degraded_reason_states: BTreeMap<String, DegradedReasonState>,
 }
 
 struct DaemonStatusLockGuard {
@@ -346,6 +365,49 @@ pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()
     write_json_0600_atomic(&daemon_status_path(state_dir), status)
 }
 
+/// Migrate legacy PR 1 top-level degraded fields (written before `degraded_reason_states`
+/// existed) into per-reason state before mutating, so upgrading never silently resets
+/// or drops existing `vendor_auth` continuity.
+fn migrate_legacy_degraded_fields(st: &mut DaemonStatus) {
+    if !st.degraded_reason_states.is_empty() {
+        return;
+    }
+    let Some(since) = st.degraded_since else {
+        return;
+    };
+    if st.degraded_reasons.is_empty() {
+        return;
+    }
+    let last_failure_at = st.degraded_last_failure_at.unwrap_or(since).max(since);
+    let failure_count = st.degraded_failure_count.max(1);
+    for reason in &st.degraded_reasons {
+        st.degraded_reason_states.insert(
+            reason.clone(),
+            DegradedReasonState {
+                since,
+                last_failure_at,
+                failure_count,
+            },
+        );
+    }
+}
+
+/// Recompute the backward-compatible top-level summary fields from `degraded_reason_states`.
+fn recompute_degraded_summary(st: &mut DaemonStatus) {
+    st.degraded_reasons = st.degraded_reason_states.keys().cloned().collect();
+    st.degraded_since = st.degraded_reason_states.values().map(|s| s.since).min();
+    st.degraded_last_failure_at = st
+        .degraded_reason_states
+        .values()
+        .map(|s| s.last_failure_at)
+        .max();
+    st.degraded_failure_count = st
+        .degraded_reason_states
+        .values()
+        .map(|s| s.failure_count)
+        .fold(0u64, u64::saturating_add);
+}
+
 /// Write `status` atomically while preserving prior degraded episode fields
 /// if the existing `daemon_status.json` belongs to the same daemon identity
 /// `(pid, pid_start_time)` and `status` carries none of its own.
@@ -353,13 +415,17 @@ pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()
 fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
     let _lock = DaemonStatusLockGuard::acquire(state_dir)?;
     let mut next = status.clone();
-    if next.degraded_since.is_none() && next.degraded_reasons.is_empty() {
+    if next.degraded_since.is_none()
+        && next.degraded_reasons.is_empty()
+        && next.degraded_reason_states.is_empty()
+    {
         if let Some(prev) = read_daemon_status(state_dir) {
             if prev.pid == next.pid && prev.pid_start_time == next.pid_start_time {
                 next.degraded_since = prev.degraded_since;
                 next.degraded_last_failure_at = prev.degraded_last_failure_at;
                 next.degraded_failure_count = prev.degraded_failure_count;
                 next.degraded_reasons = prev.degraded_reasons;
+                next.degraded_reason_states = prev.degraded_reason_states;
             }
         }
     }
@@ -370,23 +436,26 @@ fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStat
 ///
 /// - No-op if `daemon_status.json` does not exist (never fabricates a status file).
 /// - Serialized with `daemon_status.lock` across all read-modify-write paths.
-/// - Preserves the original `degraded_since` across repeated failures while
-///   advancing `degraded_last_failure_at` and incrementing `degraded_failure_count`
-///   so `hook-check` can require sustained continuity rather than a single spike.
+/// - Tracks continuity per reason in `degraded_reason_states` and derives
+///   backward-compatible summary fields (`degraded_since`, `degraded_reasons`,
+///   `degraded_last_failure_at`, `degraded_failure_count`).
 pub fn record_daemon_degraded_reason(state_dir: &Path, reason: &str, now_secs: u64) -> Result<()> {
     let _lock = DaemonStatusLockGuard::acquire(state_dir)?;
     let Some(mut st) = read_daemon_status(state_dir) else {
         return Ok(());
     };
-    if st.degraded_since.is_none() {
-        st.degraded_since = Some(now_secs);
-    }
-    st.degraded_last_failure_at = Some(now_secs.max(st.degraded_last_failure_at.unwrap_or(0)));
-    st.degraded_failure_count = st.degraded_failure_count.saturating_add(1);
-    if !st.degraded_reasons.iter().any(|r| r == reason) {
-        st.degraded_reasons.push(reason.to_string());
-        st.degraded_reasons.sort();
-    }
+    migrate_legacy_degraded_fields(&mut st);
+    let entry = st
+        .degraded_reason_states
+        .entry(reason.to_string())
+        .or_insert(DegradedReasonState {
+            since: now_secs,
+            last_failure_at: now_secs,
+            failure_count: 0,
+        });
+    entry.last_failure_at = now_secs.max(entry.last_failure_at);
+    entry.failure_count = entry.failure_count.saturating_add(1);
+    recompute_degraded_summary(&mut st);
     write_daemon_status(state_dir, &st)
 }
 
@@ -394,19 +463,24 @@ pub fn record_daemon_degraded_reason(state_dir: &Path, reason: &str, now_secs: u
 ///
 /// - Serialized with `daemon_status.lock` across all read-modify-write paths.
 /// - No-op (zero write) if `daemon_status.json` is absent or does not contain `reason`.
-/// - Clears `degraded_since`, `degraded_last_failure_at`, and `degraded_failure_count`
-///   when the last degraded reason is removed.
+/// - Recomputes summary fields from remaining reasons, clearing all degraded
+///   fields when the last reason is removed.
 pub fn clear_daemon_degraded_reason(state_dir: &Path, reason: &str) -> Result<()> {
     let _lock = DaemonStatusLockGuard::acquire(state_dir)?;
     let Some(mut st) = read_daemon_status(state_dir) else {
         return Ok(());
     };
+    migrate_legacy_degraded_fields(&mut st);
+    let removed_state = st.degraded_reason_states.remove(reason).is_some();
     let before = st.degraded_reasons.len();
     st.degraded_reasons.retain(|r| r != reason);
-    if st.degraded_reasons.len() == before {
+    let removed_legacy = st.degraded_reasons.len() != before;
+    if !removed_state && !removed_legacy {
         return Ok(());
     }
-    if st.degraded_reasons.is_empty() {
+    if !st.degraded_reason_states.is_empty() || removed_state {
+        recompute_degraded_summary(&mut st);
+    } else if st.degraded_reasons.is_empty() {
         st.degraded_since = None;
         st.degraded_last_failure_at = None;
         st.degraded_failure_count = 0;
@@ -846,6 +920,7 @@ enum DispatchOutcome {
     Continue {
         immediate_persist: bool,
         established: bool,
+        user_event_succeeded: bool,
     },
     BackpressureReconnect,
 }
@@ -1044,6 +1119,7 @@ pub(crate) async fn run_daemon_inner(
                         degraded_last_failure_at: None,
                         degraded_failure_count: 0,
                         degraded_reasons: Vec::new(),
+                        degraded_reason_states: BTreeMap::new(),
                     },
                 );
                 return Ok(());
@@ -1124,6 +1200,7 @@ pub(crate) async fn run_daemon_inner(
                         degraded_last_failure_at: None,
                         degraded_failure_count: 0,
                         degraded_reasons: Vec::new(),
+                        degraded_reason_states: BTreeMap::new(),
                     },
                 );
                 return Err(err);
@@ -1340,6 +1417,11 @@ async fn run_single_session(
                 match state.on_heartbeat_tick() {
                     HeartbeatAction::ZombieReconnect => {
                         warn!("missed Heartbeat ACK (op 11); zombie connection detected, reconnecting");
+                        let _ = record_daemon_degraded_reason(
+                            &cfg.state_dir,
+                            DEGRADED_REASON_GATEWAY_HEARTBEAT,
+                            crate::inbox::now_ms() / 1000,
+                        );
                         checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                         let _ = write.close().await;
                         return Ok(SessionExit::ReconnectImmediately);
@@ -1363,6 +1445,11 @@ async fn run_single_session(
                             Ok(p) => p,
                             Err(err) => {
                                 warn!(error = %err, "ignoring malformed gateway text frame");
+                                let _ = record_daemon_degraded_reason(
+                                    &cfg.state_dir,
+                                    DEGRADED_REASON_GATEWAY_DISPATCH,
+                                    crate::inbox::now_ms() / 1000,
+                                );
                                 continue;
                             }
                         };
@@ -1370,7 +1457,7 @@ async fn run_single_session(
                         match payload.op {
                             0 => {
                                 // Advance seq ONLY after dispatch & inbox append succeed (F3).
-                                match handle_dispatch(
+                                let dispatch_res = handle_dispatch(
                                     payload.t.as_deref(),
                                     payload.d,
                                     cfg,
@@ -1379,12 +1466,34 @@ async fn run_single_session(
                                     last_seen,
                                     post_gap_identify,
                                 )
-                                .await?
+                                .await;
+                                let outcome = match dispatch_res {
+                                    Ok(o) => o,
+                                    Err(err) => {
+                                        let _ = record_daemon_degraded_reason(
+                                            &cfg.state_dir,
+                                            DEGRADED_REASON_GATEWAY_DISPATCH,
+                                            crate::inbox::now_ms() / 1000,
+                                        );
+                                        return Err(err);
+                                    }
+                                };
+                                match outcome
                                 {
                                     DispatchOutcome::Continue {
                                         immediate_persist,
                                         established: dispatch_established,
+                                        user_event_succeeded,
                                     } => {
+                                        // Only a successfully handled user-event dispatch
+                                        // proves dispatch recovery; READY/RESUMED must NOT
+                                        // clear session-fatal `gateway_dispatch` continuity.
+                                        if user_event_succeeded {
+                                            let _ = clear_daemon_degraded_reason(
+                                                &cfg.state_dir,
+                                                DEGRADED_REASON_GATEWAY_DISPATCH,
+                                            );
+                                        }
                                         if dispatch_established {
                                             established = true;
                                         }
@@ -1399,6 +1508,11 @@ async fn run_single_session(
                                             .await;
                                     }
                                     DispatchOutcome::BackpressureReconnect => {
+                                        let _ = record_daemon_degraded_reason(
+                                            &cfg.state_dir,
+                                            DEGRADED_REASON_GATEWAY_DISPATCH,
+                                            crate::inbox::now_ms() / 1000,
+                                        );
                                         checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                                 last_seen.flush_if_dirty(&cfg.state_dir);
                                         let _ = tokio::time::timeout(
@@ -1452,6 +1566,10 @@ async fn run_single_session(
                             11 => {
                                 state.on_seq(payload.s);
                                 state.on_heartbeat_ack();
+                                let _ = clear_daemon_degraded_reason(
+                                    &cfg.state_dir,
+                                    DEGRADED_REASON_GATEWAY_HEARTBEAT,
+                                );
                                 debug!("received Heartbeat ACK (op 11)");
                             }
                             other => {
@@ -1505,10 +1623,12 @@ async fn handle_dispatch(
         return Ok(DispatchOutcome::Continue {
             immediate_persist: false,
             established: false,
+            user_event_succeeded: false,
         });
     };
     let mut immediate_persist = false;
     let mut established = false;
+    let mut user_event_succeeded = false;
     match name {
         "READY" => {
             if let Some(d) = data {
@@ -1546,6 +1666,7 @@ async fn handle_dispatch(
                         degraded_last_failure_at: None,
                         degraded_failure_count: 0,
                         degraded_reasons: Vec::new(),
+                        degraded_reason_states: BTreeMap::new(),
                     },
                 ) {
                     warn!(error = %err, "failed to write daemon_status.json on READY");
@@ -1591,6 +1712,7 @@ async fn handle_dispatch(
                     degraded_last_failure_at: None,
                     degraded_failure_count: 0,
                     degraded_reasons: Vec::new(),
+                    degraded_reason_states: BTreeMap::new(),
                 },
             ) {
                 warn!(error = %err, "failed to write daemon_status.json on RESUMED");
@@ -1603,6 +1725,7 @@ async fn handle_dispatch(
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordMessage>(d) {
                     Ok(msg) => {
+                        user_event_succeeded = true;
                         let track_channel = cfg
                             .filter
                             .channel_id
@@ -1656,6 +1779,7 @@ async fn handle_dispatch(
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordReactionAdd>(d) {
                     Ok(reaction) => {
+                        user_event_succeeded = true;
                         if cfg.filter.matches_reaction(&reaction) {
                             match inbox.append_reaction_bounded(&reaction)? {
                                 AppendOutcome::Appended(ev) => {
@@ -1689,6 +1813,7 @@ async fn handle_dispatch(
     Ok(DispatchOutcome::Continue {
         immediate_persist,
         established,
+        user_event_succeeded,
     })
 }
 
@@ -3025,6 +3150,7 @@ mod tests {
             degraded_last_failure_at: None,
             degraded_failure_count: 0,
             degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
         };
         write_daemon_status(dir.path(), &st).unwrap();
         let meta = fs::metadata(daemon_status_path(dir.path())).unwrap();
@@ -3158,6 +3284,7 @@ mod tests {
             degraded_last_failure_at: None,
             degraded_failure_count: 0,
             degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
         };
         write_daemon_status(dir.path(), &base).unwrap();
 
@@ -3199,5 +3326,422 @@ mod tests {
         assert_eq!(st4.degraded_last_failure_at, None);
         assert_eq!(st4.degraded_failure_count, 0);
         assert!(st4.degraded_reasons.is_empty());
+    }
+
+    #[test]
+    fn gateway_heartbeat_and_dispatch_reasons_clear_independently() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = DaemonStatus {
+            status: "ready".to_string(),
+            pid: 4242,
+            pid_start_time: Some(123456),
+            session_id: Some("sess-42".to_string()),
+            auth_mode: Some("identify".to_string()),
+            ready_at: Some("2026-12-17T16:00:00Z".to_string()),
+            updated_at: "2026-12-17T16:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+        write_daemon_status(dir.path(), &base).unwrap();
+
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_HEARTBEAT, 1000).unwrap();
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_DISPATCH, 1050).unwrap();
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_HEARTBEAT, 1400).unwrap();
+
+        let st = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st.degraded_reasons,
+            vec![
+                "gateway_dispatch".to_string(),
+                "gateway_heartbeat".to_string()
+            ]
+        );
+        assert_eq!(
+            st.degraded_reason_states
+                .get(DEGRADED_REASON_GATEWAY_HEARTBEAT),
+            Some(&DegradedReasonState {
+                since: 1000,
+                last_failure_at: 1400,
+                failure_count: 2,
+            })
+        );
+        assert_eq!(
+            st.degraded_reason_states
+                .get(DEGRADED_REASON_GATEWAY_DISPATCH),
+            Some(&DegradedReasonState {
+                since: 1050,
+                last_failure_at: 1050,
+                failure_count: 1,
+            })
+        );
+
+        // Clearing gateway_dispatch must not touch gateway_heartbeat state.
+        clear_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_DISPATCH).unwrap();
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st2.degraded_reasons, vec!["gateway_heartbeat".to_string()]);
+        assert_eq!(st2.degraded_since, Some(1000));
+        assert_eq!(st2.degraded_last_failure_at, Some(1400));
+        assert_eq!(st2.degraded_failure_count, 2);
+
+        // Clearing gateway_heartbeat clears everything.
+        clear_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_HEARTBEAT).unwrap();
+        let st3 = read_daemon_status(dir.path()).unwrap();
+        assert!(st3.degraded_reasons.is_empty());
+        assert!(st3.degraded_reason_states.is_empty());
+        assert_eq!(st3.degraded_since, None);
+        assert_eq!(st3.degraded_last_failure_at, None);
+        assert_eq!(st3.degraded_failure_count, 0);
+    }
+
+    #[test]
+    fn legacy_pr1_fields_migrate_before_recording_new_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let legacy = r#"{
+  "status": "ready",
+  "pid": 4242,
+  "pid_start_time": 123456,
+  "session_id": "sess-42",
+  "auth_mode": "identify",
+  "ready_at": "2026-12-17T16:00:00Z",
+  "updated_at": "2026-12-17T16:00:00Z",
+  "degraded_since": 1000,
+  "degraded_last_failure_at": 1200,
+  "degraded_failure_count": 2,
+  "degraded_reasons": ["vendor_auth"]
+}"#;
+        fs::write(daemon_status_path(dir.path()), legacy).unwrap();
+
+        // Record a different reason on top of legacy PR 1 file: vendor_auth must migrate cleanly.
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_GATEWAY_HEARTBEAT, 1300).unwrap();
+        let st = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st.degraded_reason_states.get(DEGRADED_REASON_VENDOR_AUTH),
+            Some(&DegradedReasonState {
+                since: 1000,
+                last_failure_at: 1200,
+                failure_count: 2,
+            })
+        );
+        assert_eq!(
+            st.degraded_reason_states
+                .get(DEGRADED_REASON_GATEWAY_HEARTBEAT),
+            Some(&DegradedReasonState {
+                since: 1300,
+                last_failure_at: 1300,
+                failure_count: 1,
+            })
+        );
+        assert_eq!(
+            st.degraded_reasons,
+            vec!["gateway_heartbeat".to_string(), "vendor_auth".to_string()]
+        );
+    }
+
+    #[test]
+    fn degraded_reason_state_defaults_missing_fields() {
+        let partial: DegradedReasonState = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            partial,
+            DegradedReasonState {
+                since: 0,
+                last_failure_at: 0,
+                failure_count: 0,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_heartbeat_zombie_reconnect_records_and_ack_clears() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let status_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<bool>();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: send HELLO (fast 100ms hb), READY, swallow op 1 heartbeats (no op 11 ACK)
+            // so daemon triggers ZombieReconnect and records gateway_heartbeat.
+            let (tcp1, _) = listener.accept().await.unwrap();
+            let mut ws1 = accept_async(tcp1).await.unwrap();
+            ws1.send(Message::Text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 100 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws1.next().await; // IDENTIFY
+            ws1.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "t": "READY",
+                    "s": 1,
+                    "d": { "session_id": "s1", "resume_gateway_url": null }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let saw_zombie = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if read_daemon_status(&status_dir).is_some_and(|st| {
+                        st.degraded_reason_states
+                            .contains_key(DEGRADED_REASON_GATEWAY_HEARTBEAT)
+                    }) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or(false);
+            assert!(
+                saw_zombie,
+                "expected gateway_heartbeat to be recorded on ZombieReconnect"
+            );
+            let _ = ws1.close(None).await;
+
+            // Connection 2: send HELLO, RESUMED, then op 11 ACK -> must clear gateway_heartbeat.
+            let (tcp2, _) = listener.accept().await.unwrap();
+            let mut ws2 = accept_async(tcp2).await.unwrap();
+            ws2.send(Message::Text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 100 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws2.next().await; // RESUME/IDENTIFY
+            ws2.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "t": "RESUMED",
+                    "s": 2,
+                    "d": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws2.send(Message::Text(json!({ "op": 11 }).to_string()))
+                .await
+                .unwrap();
+
+            let cleared = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if read_daemon_status(&status_dir).is_some_and(|st| {
+                        !st.degraded_reason_states
+                            .contains_key(DEGRADED_REASON_GATEWAY_HEARTBEAT)
+                    }) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or(false);
+            let _ = done_tx.send(cleared);
+            let _ = ws2.close(None).await;
+        });
+
+        let cfg = DaemonConfig {
+            gateway_url: format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: dir.path().to_path_buf(),
+            backoff: BackoffConfig {
+                min_backoff_ms: 20,
+                max_backoff_ms: 50,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: None,
+            discord_api_base: None,
+        };
+
+        let daemon = tokio::spawn(async move { run_daemon(cfg).await });
+        let cleared = tokio::time::timeout(Duration::from_secs(6), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cleared, "expected op 11 ACK to clear gateway_heartbeat");
+        daemon.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn ws_dispatch_malformed_records_ready_keeps_and_message_create_clears() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let status_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(bool, bool)>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                json!({ "op": 10, "d": { "heartbeat_interval": 30_000 } }).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await; // IDENTIFY
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "t": "READY",
+                    "s": 1,
+                    "d": { "session_id": "s1", "resume_gateway_url": null }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Wait until daemon writes ready status before sending malformed frame.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if read_daemon_status(&status_dir).is_some_and(|st| st.status == "ready") {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Send malformed gateway text frame -> must record gateway_dispatch.
+            ws.send(Message::Text("{not-json".to_string()))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if read_daemon_status(&status_dir).is_some_and(|st| {
+                        st.degraded_reason_states
+                            .contains_key(DEGRADED_REASON_GATEWAY_DISPATCH)
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Lifecycle READY/RESUMED must NOT clear gateway_dispatch.
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "t": "RESUMED",
+                    "s": 2,
+                    "d": {}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let still_degraded_after_resumed = read_daemon_status(&status_dir).is_some_and(|st| {
+                st.degraded_reason_states
+                    .contains_key(DEGRADED_REASON_GATEWAY_DISPATCH)
+            });
+
+            // Real parsed MESSAGE_CREATE user-event dispatch MUST clear gateway_dispatch.
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "t": "MESSAGE_CREATE",
+                    "s": 3,
+                    "d": {
+                        "id": "1001",
+                        "channel_id": "c1",
+                        "guild_id": "g1",
+                        "author": { "id": "u1", "username": "alice", "bot": false },
+                        "content": "hello",
+                        "timestamp": "2026-12-20T00:00:00Z",
+                        "mentions": [],
+                        "mention_roles": []
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let cleared_after_msg = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if read_daemon_status(&status_dir).is_some_and(|st| {
+                        !st.degraded_reason_states
+                            .contains_key(DEGRADED_REASON_GATEWAY_DISPATCH)
+                    }) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or(false);
+
+            let _ = done_tx.send((still_degraded_after_resumed, cleared_after_msg));
+            let _ = ws.close(None).await;
+        });
+
+        let cfg = DaemonConfig {
+            gateway_url: format!("ws://127.0.0.1:{}/?v=10&encoding=json", addr.port()),
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: dir.path().to_path_buf(),
+            backoff: BackoffConfig {
+                min_backoff_ms: 20,
+                max_backoff_ms: 50,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: None,
+            discord_api_base: None,
+        };
+
+        let daemon = tokio::spawn(async move { run_daemon(cfg).await });
+        let (still_degraded, cleared) = tokio::time::timeout(Duration::from_secs(6), done_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            still_degraded,
+            "RESUMED lifecycle dispatch must not clear gateway_dispatch"
+        );
+        assert!(
+            cleared,
+            "valid MESSAGE_CREATE dispatch must clear gateway_dispatch"
+        );
+        daemon.abort();
+        let _ = server.await;
     }
 }
