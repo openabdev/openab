@@ -895,6 +895,7 @@ mod tests {
                 degraded_last_failure_at: None,
                 degraded_failure_count: 0,
                 degraded_reasons: Vec::new(),
+                degraded_reason_states: std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -958,6 +959,116 @@ mod tests {
         assert_eq!(st3.degraded_since, None);
         assert_eq!(st3.degraded_last_failure_at, None);
         assert_eq!(st3.degraded_failure_count, 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_reply_routes_vendor_degraded_record_and_clear() {
+        use crate::client_config::record_client_config;
+        use crate::gateway::{read_daemon_status, write_daemon_status, DaemonStatus};
+        use crate::trusted::TRUSTED_SENDERS_FILE;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_daemon_status(
+            dir.path(),
+            &DaemonStatus {
+                status: "ready".to_string(),
+                pid: std::process::id(),
+                pid_start_time: crate::process::process_start_time(std::process::id()),
+                session_id: Some("sess-1".to_string()),
+                auth_mode: Some("identify".to_string()),
+                ready_at: Some("2026-12-20T00:00:00Z".to_string()),
+                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                degraded_since: None,
+                degraded_last_failure_at: None,
+                degraded_failure_count: 0,
+                degraded_reasons: Vec::new(),
+                degraded_reason_states: std::collections::BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+        let ev = InboxEvent {
+            offset: 1,
+            timestamp: "2026-12-20T00:00:00Z".to_string(),
+            kind: None,
+            guild_id: Some("g1".to_string()),
+            channel_id: "c1".to_string(),
+            author_id: "845835116920307722".to_string(),
+            author_username: Some("owner".to_string()),
+            message_id: "m1".to_string(),
+            content: "ping".to_string(),
+            reconciled: false,
+            emoji_name: None,
+            emoji_id: None,
+        };
+        std::fs::write(
+            inbox_path(dir.path()),
+            format!("{}\n", serde_json::to_string(&ev).unwrap()),
+        )
+        .unwrap();
+
+        let trusted_path = dir.path().join(TRUSTED_SENDERS_FILE);
+        std::fs::write(&trusted_path, r#"["845835116920307722"]"#).unwrap();
+        std::fs::set_permissions(&trusted_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key_path = dir.path().join("vendor.key");
+        std::fs::write(&key_path, "test-vendor-key\n").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let fail_mode = Arc::new(AtomicBool::new(true));
+        let fail_srv = Arc::clone(&fail_mode);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = if fail_srv.load(Ordering::SeqCst) {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nfake-bot-token-1"
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let source = TokenSource::Vendor {
+            url: format!("http://{addr}/token"),
+            key_source: Box::new(TokenSource::File(key_path)),
+            allow_insecure_url: true,
+        };
+        record_client_config(dir.path(), &source, None).unwrap();
+
+        // Through full run_reply path: 503 -> vendor_auth recorded in daemon_status.json.
+        assert!(run_reply(dir.path(), 1, "hello").await.is_err());
+        let st1 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st1.degraded_reasons, vec!["vendor_auth".to_string()]);
+        assert_eq!(
+            st1.degraded_reason_states
+                .get("vendor_auth")
+                .map(|s| s.failure_count),
+            Some(1)
+        );
+
+        // Through full run_reply path: vendor 200 clears vendor_auth immediately
+        // (even if the downstream Discord REST call fails in this offline unit test).
+        fail_mode.store(false, Ordering::SeqCst);
+        let _ = run_reply(dir.path(), 1, "hello").await;
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert!(st2.degraded_reasons.is_empty());
+        assert!(st2.degraded_reason_states.is_empty());
+        assert_eq!(st2.degraded_since, None);
 
         server.abort();
     }

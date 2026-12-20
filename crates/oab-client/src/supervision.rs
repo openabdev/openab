@@ -559,9 +559,10 @@ where
 /// Evaluate whether a healthy daemon has sustained, repeated degradation
 /// spanning at least `degraded_threshold_secs`.
 ///
-/// Requires continuity evidence (`degraded_failure_count >= 2` and
-/// `degraded_last_failure_at - degraded_since >= degraded_threshold_secs`) so a
-/// single transient failure followed by silence never escalates.
+/// Evaluates continuity **per reason** when `degraded_reason_states` is present
+/// so two unrelated single-failure spikes on different subsystems never combine
+/// to trigger an escalation. Falls back to top-level summary fields only for
+/// legacy PR 1 `daemon_status.json` files without `degraded_reason_states`.
 fn evaluate_degraded_status(
     state_dir: &Path,
     now_secs: u64,
@@ -570,6 +571,29 @@ fn evaluate_degraded_status(
     let Some(st) = read_daemon_status(state_dir) else {
         return (false, None, Vec::new());
     };
+    if !st.degraded_reason_states.is_empty() {
+        let mut earliest_since: Option<u64> = None;
+        let mut qualifying_reasons = Vec::new();
+        for (reason, rs) in &st.degraded_reason_states {
+            if rs.failure_count >= 2
+                && rs.since <= now_secs
+                && rs.last_failure_at >= rs.since
+                && rs.last_failure_at.saturating_sub(rs.since) >= degraded_threshold_secs
+            {
+                earliest_since = Some(match earliest_since {
+                    Some(prev) => prev.min(rs.since),
+                    None => rs.since,
+                });
+                qualifying_reasons.push(reason.clone());
+            }
+        }
+        return if let Some(since) = earliest_since {
+            (true, Some(since), qualifying_reasons)
+        } else {
+            (false, None, Vec::new())
+        };
+    }
+
     let (Some(since), Some(last_failure_at)) = (st.degraded_since, st.degraded_last_failure_at)
     else {
         return (false, None, Vec::new());
@@ -801,6 +825,7 @@ mod tests {
                 degraded_last_failure_at: None,
                 degraded_failure_count: 0,
                 degraded_reasons: Vec::new(),
+                degraded_reason_states: std::collections::BTreeMap::new(),
             },
         )
         .unwrap();
@@ -2129,5 +2154,101 @@ mod tests {
         assert_eq!(churn_res.exit_code, 4);
         assert!(!churn_res.supervision.degraded);
         assert_eq!(churn_res.supervision.reason, "daemon_churn_detected");
+    }
+
+    #[test]
+    fn degraded_per_reason_isolation_never_combines_unrelated_spikes() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        let t0 = 1_700_000_000u64;
+        write_ready_daemon(dir.path(), pid, start);
+        let _waiter = WaiterLock::acquire(dir.path()).unwrap();
+
+        // Reason A fails once at t0; Reason B fails once at t0 + 301.
+        // Neither reason has count >= 2 spanning 300s -> MUST NOT escalate!
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t0,
+        )
+        .unwrap();
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_DISPATCH,
+            t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 1,
+        )
+        .unwrap();
+
+        let no_esc = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while healthy"),
+        )
+        .unwrap();
+        assert_eq!(no_esc.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(no_esc.exit_code, 0);
+        assert_eq!(no_esc.supervision.reason, "daemon_ready");
+        assert!(!no_esc.supervision.degraded);
+        assert!(!no_esc.escalate);
+        assert!(!breaker_state_path(dir.path()).exists());
+
+        // Now Reason A fails again at t0 + 301 -> ONLY Reason A qualifies and escalates.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 1,
+        )
+        .unwrap();
+        let esc = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while degraded-ready"),
+        )
+        .unwrap();
+        assert_eq!(esc.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(esc.exit_code, 0);
+        assert_eq!(esc.supervision.reason, "daemon_degraded");
+        assert!(esc.supervision.degraded);
+        assert_eq!(esc.supervision.degraded_since, Some(t0));
+        assert_eq!(
+            esc.supervision.degraded_reasons,
+            vec!["gateway_heartbeat".to_string()]
+        );
+        assert!(esc.escalate);
+
+        // Clearing Reason B independently leaves Reason A degraded without re-escalating.
+        crate::gateway::clear_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_DISPATCH,
+        )
+        .unwrap();
+        let after_clear_b = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 20) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while degraded-ready"),
+        )
+        .unwrap();
+        assert!(after_clear_b.supervision.degraded);
+        assert_eq!(
+            after_clear_b.supervision.degraded_reasons,
+            vec!["gateway_heartbeat".to_string()]
+        );
+        assert!(!after_clear_b.escalate);
     }
 }
