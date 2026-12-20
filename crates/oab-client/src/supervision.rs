@@ -580,7 +580,8 @@ fn evaluate_degraded_status(
         let mut qualifying_reasons = Vec::new();
         let mut qualifying_map = BTreeMap::new();
         for (reason, rs) in &st.degraded_reason_states {
-            if rs.failure_count >= 2
+            if rs.since > 0
+                && rs.failure_count >= 2
                 && rs.since <= now_secs
                 && rs.last_failure_at >= rs.since
                 && rs.last_failure_at.saturating_sub(rs.since) >= degraded_threshold_secs
@@ -604,7 +605,8 @@ fn evaluate_degraded_status(
     else {
         return (false, None, Vec::new(), BTreeMap::new());
     };
-    if st.degraded_reasons.is_empty()
+    if since == 0
+        || st.degraded_reasons.is_empty()
         || st.degraded_failure_count < 2
         || since > now_secs
         || last_failure_at < since
@@ -2423,5 +2425,47 @@ mod tests {
         .unwrap();
         assert!(r5.supervision.degraded);
         assert!(r5.escalate, "new episode of B after recovery must escalate");
+    }
+
+    #[test]
+    fn degraded_since_zero_never_qualifies_or_escalates() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        let t0 = 1_700_000_000u64;
+        write_ready_daemon(dir.path(), pid, start);
+        let _waiter = WaiterLock::acquire(dir.path()).unwrap();
+
+        let mut st = read_daemon_status(dir.path()).unwrap();
+        st.degraded_reason_states.insert(
+            crate::gateway::DEGRADED_REASON_INBOX_WRITE.to_string(),
+            crate::gateway::DegradedReasonState {
+                since: 0,
+                last_failure_at: t0,
+                failure_count: 5,
+            },
+        );
+        st.degraded_since = Some(0);
+        st.degraded_last_failure_at = Some(t0);
+        st.degraded_failure_count = 5;
+        st.degraded_reasons = vec![crate::gateway::DEGRADED_REASON_INBOX_WRITE.to_string()];
+        write_daemon_status(dir.path(), &st).unwrap();
+
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert_eq!(res.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.supervision.degraded);
+        assert!(!res.escalate);
+        assert!(!breaker_state_path(dir.path()).exists());
     }
 }

@@ -252,8 +252,10 @@ pub fn daemon_status_path(state_dir: &Path) -> PathBuf {
 pub const DEGRADED_REASON_VENDOR_AUTH: &str = "vendor_auth";
 /// Subsystem name recorded in `daemon_status.json` when a Gateway heartbeat ACK (op 11) is missed.
 pub const DEGRADED_REASON_GATEWAY_HEARTBEAT: &str = "gateway_heartbeat";
-/// Subsystem name recorded in `daemon_status.json` on Gateway dispatch/frame failures or backpressure.
+/// Subsystem name recorded in `daemon_status.json` on Gateway dispatch/frame/parse failures.
 pub const DEGRADED_REASON_GATEWAY_DISPATCH: &str = "gateway_dispatch";
+/// Subsystem name recorded in `daemon_status.json` on inbox append/write/backpressure failures.
+pub const DEGRADED_REASON_INBOX_WRITE: &str = "inbox_write";
 /// Advisory flock file serializing read-modify-write updates to `daemon_status.json`.
 pub const DAEMON_STATUS_LOCK_FILE: &str = "daemon_status.lock";
 
@@ -1470,9 +1472,11 @@ async fn run_single_session(
                                 let outcome = match dispatch_res {
                                     Ok(o) => o,
                                     Err(err) => {
+                                        // The only fallible operations in `handle_dispatch` are
+                                        // inbox appends; attribute them to `inbox_write`.
                                         let _ = record_daemon_degraded_reason(
                                             &cfg.state_dir,
-                                            DEGRADED_REASON_GATEWAY_DISPATCH,
+                                            DEGRADED_REASON_INBOX_WRITE,
                                             crate::inbox::now_ms() / 1000,
                                         );
                                         return Err(err);
@@ -1508,11 +1512,8 @@ async fn run_single_session(
                                             .await;
                                     }
                                     DispatchOutcome::BackpressureReconnect => {
-                                        let _ = record_daemon_degraded_reason(
-                                            &cfg.state_dir,
-                                            DEGRADED_REASON_GATEWAY_DISPATCH,
-                                            crate::inbox::now_ms() / 1000,
-                                        );
+                                        // Backpressure originates from inbox capacity; `handle_dispatch`
+                                        // records `DEGRADED_REASON_INBOX_WRITE` (never `gateway_dispatch`).
                                         checkpoint.flush_if_dirty(&cfg.state_dir, state, inbox).await;
                                 last_seen.flush_if_dirty(&cfg.state_dir);
                                         let _ = tokio::time::timeout(
@@ -1743,6 +1744,10 @@ async fn handle_dispatch(
                         if cfg.filter.matches(&msg) {
                             match inbox.append_message_bounded(&msg)? {
                                 AppendOutcome::Appended(ev) => {
+                                    let _ = clear_daemon_degraded_reason(
+                                        &cfg.state_dir,
+                                        DEGRADED_REASON_INBOX_WRITE,
+                                    );
                                     last_seen.observe(&msg.channel_id, &msg.id);
                                     last_seen.flush_if_dirty(&cfg.state_dir);
                                     info!(offset = ev.offset, message_id = %ev.message_id, "appended mention to inbox");
@@ -1764,6 +1769,11 @@ async fn handle_dispatch(
                                         message_id = %msg.id,
                                         "inbox capacity reached; pausing consumption and reconnecting without advancing seq"
                                     );
+                                    let _ = record_daemon_degraded_reason(
+                                        &cfg.state_dir,
+                                        DEGRADED_REASON_INBOX_WRITE,
+                                        crate::inbox::now_ms() / 1000,
+                                    );
                                     return Ok(DispatchOutcome::BackpressureReconnect);
                                 }
                             }
@@ -1771,6 +1781,11 @@ async fn handle_dispatch(
                     }
                     Err(err) => {
                         debug!(error = %err, "skipping unparseable MESSAGE_CREATE");
+                        let _ = record_daemon_degraded_reason(
+                            &cfg.state_dir,
+                            DEGRADED_REASON_GATEWAY_DISPATCH,
+                            crate::inbox::now_ms() / 1000,
+                        );
                     }
                 }
             }
@@ -1779,10 +1794,14 @@ async fn handle_dispatch(
             if let Some(d) = data {
                 match serde_json::from_value::<DiscordReactionAdd>(d) {
                     Ok(reaction) => {
-                        user_event_succeeded = true;
                         if cfg.filter.matches_reaction(&reaction) {
                             match inbox.append_reaction_bounded(&reaction)? {
                                 AppendOutcome::Appended(ev) => {
+                                    user_event_succeeded = true;
+                                    let _ = clear_daemon_degraded_reason(
+                                        &cfg.state_dir,
+                                        DEGRADED_REASON_INBOX_WRITE,
+                                    );
                                     info!(
                                         offset = ev.offset,
                                         message_id = %ev.message_id,
@@ -1794,16 +1813,32 @@ async fn handle_dispatch(
                                         warn!(error = %err, "failed to send UDS notify");
                                     }
                                 }
-                                AppendOutcome::DroppedCap | AppendOutcome::Duplicate => {
-                                    // Backpressure already logged by InboxWriter; reactions do not deduplicate by message_id.
+                                AppendOutcome::DroppedCap => {
+                                    // Reaction dropped due to inbox cap: record `inbox_write` and
+                                    // do NOT mark `user_event_succeeded` so neither reason clears.
+                                    let _ = record_daemon_degraded_reason(
+                                        &cfg.state_dir,
+                                        DEGRADED_REASON_INBOX_WRITE,
+                                        crate::inbox::now_ms() / 1000,
+                                    );
+                                }
+                                AppendOutcome::Duplicate => {
+                                    // Reactions do not deduplicate by message_id.
+                                    user_event_succeeded = true;
                                 }
                             }
                         } else {
+                            user_event_succeeded = true;
                             debug!(user_id = %reaction.user_id, message_id = %reaction.message_id, "discarded reaction outside trust/scope gate");
                         }
                     }
                     Err(err) => {
                         debug!(error = %err, "skipping unparseable MESSAGE_REACTION_ADD");
+                        let _ = record_daemon_degraded_reason(
+                            &cfg.state_dir,
+                            DEGRADED_REASON_GATEWAY_DISPATCH,
+                            crate::inbox::now_ms() / 1000,
+                        );
                     }
                 }
             }
@@ -3743,5 +3778,300 @@ mod tests {
         );
         daemon.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn handle_dispatch_parse_failures_record_gateway_dispatch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_daemon_status(
+            dir.path(),
+            &DaemonStatus {
+                status: "ready".to_string(),
+                pid: std::process::id(),
+                pid_start_time: crate::process::process_start_time(std::process::id()),
+                session_id: Some("s1".to_string()),
+                auth_mode: Some("identify".to_string()),
+                ready_at: Some("2026-12-20T00:00:00Z".to_string()),
+                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                degraded_since: None,
+                degraded_last_failure_at: None,
+                degraded_failure_count: 0,
+                degraded_reasons: Vec::new(),
+                degraded_reason_states: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let cfg = DaemonConfig {
+            gateway_url: "ws://127.0.0.1:9/?v=10&encoding=json".to_string(),
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: dir.path().to_path_buf(),
+            backoff: BackoffConfig::default(),
+            allow_insecure_ws: true,
+            proxy_url: None,
+            discord_api_base: None,
+        };
+        let mut state = GatewayState::new(cfg.gateway_url.clone(), BackoffConfig::default());
+        let mut inbox = InboxWriter::open(dir.path()).unwrap();
+        let mut last_seen = LastSeenIds::default();
+
+        // Malformed MESSAGE_CREATE records gateway_dispatch (not inbox_write) and does not succeed.
+        let out_msg = handle_dispatch(
+            Some("MESSAGE_CREATE"),
+            Some(json!({ "not_a_message": true })),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            out_msg,
+            DispatchOutcome::Continue {
+                user_event_succeeded: false,
+                ..
+            }
+        ));
+        let st1 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st1.degraded_reason_states
+                .get(DEGRADED_REASON_GATEWAY_DISPATCH)
+                .map(|s| s.failure_count),
+            Some(1)
+        );
+        assert!(!st1
+            .degraded_reason_states
+            .contains_key(DEGRADED_REASON_INBOX_WRITE));
+
+        // Malformed MESSAGE_REACTION_ADD also records gateway_dispatch.
+        let out_react = handle_dispatch(
+            Some("MESSAGE_REACTION_ADD"),
+            Some(json!({ "not_a_reaction": true })),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            out_react,
+            DispatchOutcome::Continue {
+                user_event_succeeded: false,
+                ..
+            }
+        ));
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st2.degraded_reason_states
+                .get(DEGRADED_REASON_GATEWAY_DISPATCH)
+                .map(|s| s.failure_count),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn inbox_write_backpressure_and_reaction_cap_separation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        write_daemon_status(
+            dir.path(),
+            &DaemonStatus {
+                status: "ready".to_string(),
+                pid: std::process::id(),
+                pid_start_time: crate::process::process_start_time(std::process::id()),
+                session_id: Some("s1".to_string()),
+                auth_mode: Some("identify".to_string()),
+                ready_at: Some("2026-12-20T00:00:00Z".to_string()),
+                updated_at: "2026-12-20T00:00:00Z".to_string(),
+                degraded_since: None,
+                degraded_last_failure_at: None,
+                degraded_failure_count: 0,
+                degraded_reasons: Vec::new(),
+                degraded_reason_states: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let cfg = DaemonConfig {
+            gateway_url: "ws://127.0.0.1:9/?v=10&encoding=json".to_string(),
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec!["u1".to_string()],
+            },
+            state_dir: dir.path().to_path_buf(),
+            backoff: BackoffConfig::default(),
+            allow_insecure_ws: true,
+            proxy_url: None,
+            discord_api_base: None,
+        };
+        let mut state = GatewayState::new(cfg.gateway_url.clone(), BackoffConfig::default());
+        // Tiny capacity inbox (max_unread=1) so the 2nd mention and reaction hit DroppedCap.
+        let mut inbox = InboxWriter::open_with_limits(
+            dir.path(),
+            crate::inbox::InboxLimits {
+                max_inbox_events: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut last_seen = LastSeenIds::default();
+
+        // Fill the single unread slot.
+        let msg1 = json!({
+            "id": "1001",
+            "channel_id": "c1",
+            "guild_id": "g1",
+            "author": { "id": "u1", "username": "alice", "bot": false },
+            "content": "<@999> first",
+            "timestamp": "2026-12-20T00:00:00Z",
+            "mentions": [{ "id": "999", "username": "bot", "bot": true }],
+            "mention_roles": []
+        });
+        let _ = handle_dispatch(
+            Some("MESSAGE_CREATE"),
+            Some(msg1),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+
+        // Second mention hits DroppedCap -> records inbox_write (NOT gateway_dispatch).
+        let msg2 = json!({
+            "id": "1002",
+            "channel_id": "c1",
+            "guild_id": "g1",
+            "author": { "id": "u1", "username": "alice", "bot": false },
+            "content": "<@999> second",
+            "timestamp": "2026-12-20T00:00:01Z",
+            "mentions": [{ "id": "999", "username": "bot", "bot": true }],
+            "mention_roles": []
+        });
+        let out_cap = handle_dispatch(
+            Some("MESSAGE_CREATE"),
+            Some(msg2),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(out_cap, DispatchOutcome::BackpressureReconnect));
+        let st1 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st1.degraded_reason_states
+                .get(DEGRADED_REASON_INBOX_WRITE)
+                .map(|s| s.failure_count),
+            Some(1)
+        );
+        assert!(
+            !st1.degraded_reason_states
+                .contains_key(DEGRADED_REASON_GATEWAY_DISPATCH),
+            "inbox backpressure must not be attributed to gateway_dispatch"
+        );
+
+        // Reaction hitting DroppedCap records inbox_write and returns user_event_succeeded=false.
+        let reaction = json!({
+            "user_id": "u1",
+            "channel_id": "c1",
+            "message_id": "1001",
+            "guild_id": "g1",
+            "emoji": { "name": "👍", "id": null }
+        });
+        let out_react_cap = handle_dispatch(
+            Some("MESSAGE_REACTION_ADD"),
+            Some(reaction),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            out_react_cap,
+            DispatchOutcome::Continue {
+                user_event_succeeded: false,
+                ..
+            }
+        ));
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(
+            st2.degraded_reason_states
+                .get(DEGRADED_REASON_INBOX_WRITE)
+                .map(|s| s.failure_count),
+            Some(2)
+        );
+
+        // After acking to free capacity, a real inbox append clears inbox_write.
+        crate::inbox::ack_offset(dir.path(), 1).unwrap();
+        let msg3 = json!({
+            "id": "1003",
+            "channel_id": "c1",
+            "guild_id": "g1",
+            "author": { "id": "u1", "username": "alice", "bot": false },
+            "content": "<@999> recovered",
+            "timestamp": "2026-12-20T00:00:02Z",
+            "mentions": [{ "id": "999", "username": "bot", "bot": true }],
+            "mention_roles": []
+        });
+        let out_ok = handle_dispatch(
+            Some("MESSAGE_CREATE"),
+            Some(msg3),
+            &cfg,
+            &mut state,
+            &mut inbox,
+            &mut last_seen,
+            false,
+        )
+        .await
+        .ok()
+        .unwrap();
+        assert!(matches!(
+            out_ok,
+            DispatchOutcome::Continue {
+                user_event_succeeded: true,
+                ..
+            }
+        ));
+        let st3 = read_daemon_status(dir.path()).unwrap();
+        assert!(
+            !st3.degraded_reason_states
+                .contains_key(DEGRADED_REASON_INBOX_WRITE),
+            "successful inbox append must clear inbox_write"
+        );
     }
 }
