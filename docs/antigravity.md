@@ -1,6 +1,6 @@
 # Google Antigravity CLI (agy)
 
-OpenAB supports [Google Antigravity CLI](https://antigravity.google/) via Google's [native `agy acp` server](https://antigravity.google/docs/cli/acp). Native ACP accepts Discord image prompts, exposes models through `/models`, and can resume sessions created with native ACP.
+OpenAB supports [Google Antigravity CLI](https://antigravity.google/) via Google's [native `agy acp` server](https://antigravity.google/docs/cli/acp). Native ACP accepts Discord image prompts, exposes base models through `/models` and reasoning effort through `/effort` (`thought_level` when supported by the active model), and can resume sessions created with native ACP.
 
 > **Note:** The legacy `agy-acp` shim has been deprecated and removed now that `antigravity-cli` natively supports `agy acp`.
 
