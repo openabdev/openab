@@ -556,8 +556,12 @@ where
     )
 }
 
-/// Evaluate whether a healthy daemon has been continuously degraded at or above
-/// `degraded_threshold_secs`.
+/// Evaluate whether a healthy daemon has sustained, repeated degradation
+/// spanning at least `degraded_threshold_secs`.
+///
+/// Requires continuity evidence (`degraded_failure_count >= 2` and
+/// `degraded_last_failure_at - degraded_since >= degraded_threshold_secs`) so a
+/// single transient failure followed by silence never escalates.
 fn evaluate_degraded_status(
     state_dir: &Path,
     now_secs: u64,
@@ -566,13 +570,18 @@ fn evaluate_degraded_status(
     let Some(st) = read_daemon_status(state_dir) else {
         return (false, None, Vec::new());
     };
-    let Some(since) = st.degraded_since else {
+    let (Some(since), Some(last_failure_at)) = (st.degraded_since, st.degraded_last_failure_at)
+    else {
         return (false, None, Vec::new());
     };
-    if st.degraded_reasons.is_empty() || since > now_secs {
+    if st.degraded_reasons.is_empty()
+        || st.degraded_failure_count < 2
+        || since > now_secs
+        || last_failure_at < since
+    {
         return (false, None, Vec::new());
     }
-    if now_secs.saturating_sub(since) >= degraded_threshold_secs {
+    if last_failure_at.saturating_sub(since) >= degraded_threshold_secs {
         (true, Some(since), st.degraded_reasons)
     } else {
         (false, None, Vec::new())
@@ -637,12 +646,13 @@ where
             degraded = true;
             degraded_since = deg_since;
             degraded_reasons = deg_reasons;
-            if breaker.last_degraded_escalation_since != degraded_since {
+            // Only an authoritative tick (`!read_only`, holding `hook_check.lock`) may
+            // claim and emit `escalate: true` for a degraded episode, preventing
+            // double-escalation on concurrent or dry-run ticks.
+            if breaker.last_degraded_escalation_since != degraded_since && !read_only {
                 escalate = true;
-                if !read_only {
-                    breaker.last_degraded_escalation_since = degraded_since;
-                    write_breaker_state(state_dir, &breaker)?;
-                }
+                breaker.last_degraded_escalation_since = degraded_since;
+                write_breaker_state(state_dir, &breaker)?;
             }
             (SupervisionVerdict::Healthy, "daemon_degraded".to_string())
         } else {
@@ -788,6 +798,8 @@ mod tests {
                 ready_at: Some("2026-12-18T00:00:00Z".to_string()),
                 updated_at: "2026-12-18T00:00:00Z".to_string(),
                 degraded_since: None,
+                degraded_last_failure_at: None,
+                degraded_failure_count: 0,
                 degraded_reasons: Vec::new(),
             },
         )
@@ -1838,21 +1850,45 @@ mod tests {
         write_ready_daemon(dir.path(), pid, start);
         let _waiter = WaiterLock::acquire(dir.path()).unwrap();
 
-        // Mark vendor_auth failure starting at t0.
+        // Single transient vendor_auth failure at t0 followed by >= 300s of silence:
+        // must NOT escalate (no continuity evidence).
         crate::gateway::record_daemon_degraded_reason(
             dir.path(),
             crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
             t0,
         )
         .unwrap();
+        let single_spike = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 60) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while healthy"),
+        )
+        .unwrap();
+        assert_eq!(single_spike.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(single_spike.exit_code, 0);
+        assert_eq!(single_spike.supervision.reason, "daemon_ready");
+        assert!(!single_spike.supervision.degraded);
+        assert!(!single_spike.escalate);
+        assert!(!breaker_state_path(dir.path()).exists());
 
-        // Below threshold (< 300s): stays healthy / daemon_ready, degraded=false, zero breaker write.
+        // Second failure still below threshold (< 300s span): stays healthy / daemon_ready, zero write.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0 + DEFAULT_DEGRADED_THRESHOLD_SECS - 1,
+        )
+        .unwrap();
         let early = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
-            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS - 1) * 1000,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS + 10) * 1000,
             DEFAULT_TICK_CADENCE_SECS,
             DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| panic!("must not launch while healthy"),
@@ -1865,7 +1901,35 @@ mod tests {
         assert!(!early.escalate);
         assert!(!breaker_state_path(dir.path()).exists());
 
-        // At threshold (>= 300s): verdict healthy, exit 0, degraded=true, escalate=true once.
+        // Failure spanning >= threshold (t0 + 300s): concurrent read-only tick reports degraded
+        // but suppresses escalate=true and performs zero breaker write.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0 + DEFAULT_DEGRADED_THRESHOLD_SECS,
+        )
+        .unwrap();
+        {
+            let _held = TickLockGuard::try_acquire(dir.path()).unwrap().unwrap();
+            let concurrent = evaluate_combined_hook_with_launcher_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS) * 1000,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| panic!("must not launch while degraded-ready"),
+            )
+            .unwrap();
+            assert!(concurrent.concurrent_tick);
+            assert!(concurrent.supervision.degraded);
+            assert_eq!(concurrent.supervision.reason, "daemon_degraded");
+            assert!(!concurrent.escalate);
+            assert!(!breaker_state_path(dir.path()).exists());
+        }
+
+        // Authoritative tick at threshold (>= 300s span): verdict healthy, exit 0, degraded=true, escalate=true once.
         let crossed = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
@@ -1942,6 +2006,12 @@ mod tests {
             t1,
         )
         .unwrap();
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t1 + 60,
+        )
+        .unwrap();
         let new_episode = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
@@ -1988,5 +2058,76 @@ mod tests {
         assert_eq!(res.verdict, SupervisionVerdict::RepairFailed);
         assert!(!res.supervision.degraded);
         assert_ne!(res.supervision.reason, "daemon_degraded");
+
+        // Record a second failure spanning the threshold so stale status truly qualifies as degraded.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0 - 100,
+        )
+        .unwrap();
+
+        // BreakerOpen with stale degraded status -> BreakerOpen (exit 3), never masked.
+        write_breaker_state(
+            dir.path(),
+            &BreakerState {
+                attempts: vec![t0 - 30, t0 - 20, t0 - 10],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let breaker_res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            true,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(breaker_res.verdict, SupervisionVerdict::BreakerOpen);
+        assert_eq!(breaker_res.exit_code, 3);
+        assert!(!breaker_res.supervision.degraded);
+        assert_eq!(breaker_res.supervision.reason, "breaker_open");
+
+        // EscalatedChurn with stale degraded status -> EscalatedChurn (exit 4), never masked.
+        write_spawn_ring_log(
+            dir.path(),
+            &[
+                SpawnLogEntry {
+                    pid: 101,
+                    start_ts: t0 - 120,
+                    ..Default::default()
+                },
+                SpawnLogEntry {
+                    pid: 102,
+                    start_ts: t0 - 90,
+                    ..Default::default()
+                },
+                SpawnLogEntry {
+                    pid: 103,
+                    start_ts: t0 - 60,
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        let churn_res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            true,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(churn_res.verdict, SupervisionVerdict::EscalatedChurn);
+        assert_eq!(churn_res.exit_code, 4);
+        assert!(!churn_res.supervision.degraded);
+        assert_eq!(churn_res.supervision.reason, "daemon_churn_detected");
     }
 }
