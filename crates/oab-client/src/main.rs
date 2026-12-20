@@ -12,7 +12,9 @@ use oab_client::inbox::{
 use oab_client::lock::{
     probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
 };
-use oab_client::supervision::{evaluate_combined_hook_with_cadence, DEFAULT_TICK_CADENCE_SECS};
+use oab_client::supervision::{
+    evaluate_combined_hook_with_options, DEFAULT_DEGRADED_THRESHOLD_SECS, DEFAULT_TICK_CADENCE_SECS,
+};
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
 use serde_json::json;
@@ -351,6 +353,10 @@ struct HookCheckArgs {
     /// Tick cadence in seconds used to scale the relaunch circuit-breaker window.
     #[arg(long, default_value_t = DEFAULT_TICK_CADENCE_SECS)]
     tick_cadence_secs: u64,
+
+    /// Sustained degradation duration in seconds before reporting `daemon_degraded`.
+    #[arg(long, default_value_t = DEFAULT_DEGRADED_THRESHOLD_SECS)]
+    degraded_threshold_secs: u64,
 }
 
 #[derive(Args, Debug)]
@@ -533,12 +539,13 @@ async fn main() -> Result<()> {
             }
         }
         Commands::HookCheck(args) => {
-            let verdict = evaluate_combined_hook_with_cadence(
+            let verdict = evaluate_combined_hook_with_options(
                 &args.state_dir,
                 args.grace_secs,
                 args.dry_run,
                 args.repair_wait_ms,
                 args.tick_cadence_secs,
+                args.degraded_threshold_secs,
             )?;
             println!("{}", serde_json::to_string(&verdict)?);
             if verdict.exit_code != 0 {
