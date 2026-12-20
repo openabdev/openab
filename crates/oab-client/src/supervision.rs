@@ -8,7 +8,7 @@ use crate::lock::{daemon_lock_path, probe_lock_info, DAEMON_LOCK_FILE};
 use crate::process::{is_pid_alive_with_start_time, process_start_time};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::fd::AsRawFd;
@@ -122,10 +122,14 @@ pub struct BreakerState {
     pub last_start_timeout_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_start_timeout_pid_start_time: Option<u64>,
-    /// Episode key (`degraded_since`) for which a `daemon_degraded` escalation was already emitted.
-    /// Deliberately not pruned by `WINDOW_SECS` so a long outage escalates once per episode.
+    /// Legacy global episode key kept for backward-compatible deserialization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_degraded_escalation_since: Option<u64>,
+    /// Per-reason episode keys (`reason -> since`) for which `daemon_degraded` escalation
+    /// was already emitted. Deliberately not pruned by `WINDOW_SECS` so long outages escalate
+    /// once per reason episode without suppressing new reasons or re-firing on partial clears.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub degraded_escalations: BTreeMap<String, u64>,
 }
 
 impl BreakerState {
@@ -567,13 +571,14 @@ fn evaluate_degraded_status(
     state_dir: &Path,
     now_secs: u64,
     degraded_threshold_secs: u64,
-) -> (bool, Option<u64>, Vec<String>) {
+) -> (bool, Option<u64>, Vec<String>, BTreeMap<String, u64>) {
     let Some(st) = read_daemon_status(state_dir) else {
-        return (false, None, Vec::new());
+        return (false, None, Vec::new(), BTreeMap::new());
     };
     if !st.degraded_reason_states.is_empty() {
         let mut earliest_since: Option<u64> = None;
         let mut qualifying_reasons = Vec::new();
+        let mut qualifying_map = BTreeMap::new();
         for (reason, rs) in &st.degraded_reason_states {
             if rs.failure_count >= 2
                 && rs.since <= now_secs
@@ -585,30 +590,36 @@ fn evaluate_degraded_status(
                     None => rs.since,
                 });
                 qualifying_reasons.push(reason.clone());
+                qualifying_map.insert(reason.clone(), rs.since);
             }
         }
         return if let Some(since) = earliest_since {
-            (true, Some(since), qualifying_reasons)
+            (true, Some(since), qualifying_reasons, qualifying_map)
         } else {
-            (false, None, Vec::new())
+            (false, None, Vec::new(), BTreeMap::new())
         };
     }
 
     let (Some(since), Some(last_failure_at)) = (st.degraded_since, st.degraded_last_failure_at)
     else {
-        return (false, None, Vec::new());
+        return (false, None, Vec::new(), BTreeMap::new());
     };
     if st.degraded_reasons.is_empty()
         || st.degraded_failure_count < 2
         || since > now_secs
         || last_failure_at < since
     {
-        return (false, None, Vec::new());
+        return (false, None, Vec::new(), BTreeMap::new());
     }
     if last_failure_at.saturating_sub(since) >= degraded_threshold_secs {
-        (true, Some(since), st.degraded_reasons)
+        let qualifying_map = st
+            .degraded_reasons
+            .iter()
+            .map(|r| (r.clone(), since))
+            .collect();
+        (true, Some(since), st.degraded_reasons, qualifying_map)
     } else {
-        (false, None, Vec::new())
+        (false, None, Vec::new(), BTreeMap::new())
     }
 }
 
@@ -664,22 +675,37 @@ where
         // AC1: daemon ready + pid alive + start-time match (+ held lock) -> healthy, zero state writes.
         // Checked before churn so a genuinely healthy daemon is never masked.
         // Ready-but-degraded (#1743) is evaluated only here so it never masks unhealthy verdicts.
-        let (is_deg, deg_since, deg_reasons) =
+        let (is_deg, deg_since, deg_reasons, deg_map) =
             evaluate_degraded_status(state_dir, now_secs, degraded_threshold_secs);
         if is_deg {
             degraded = true;
             degraded_since = deg_since;
             degraded_reasons = deg_reasons;
+            // Per-reason episode dedupe: each qualifying reason escalates strictly once
+            // per continuous episode without suppressing newly qualifying reasons or
+            // re-firing when another overlapping reason clears.
             // Only an authoritative tick (`!read_only`, holding `hook_check.lock`) may
-            // claim and emit `escalate: true` for a degraded episode, preventing
-            // double-escalation on concurrent or dry-run ticks.
-            if breaker.last_degraded_escalation_since != degraded_since && !read_only {
-                escalate = true;
+            // claim and emit `escalate: true`.
+            let has_new = deg_map
+                .iter()
+                .any(|(reason, since)| breaker.degraded_escalations.get(reason) != Some(since));
+            let changed = breaker.degraded_escalations != deg_map;
+            if !read_only && changed {
+                if has_new {
+                    escalate = true;
+                }
+                breaker.degraded_escalations = deg_map;
                 breaker.last_degraded_escalation_since = degraded_since;
                 write_breaker_state(state_dir, &breaker)?;
             }
             (SupervisionVerdict::Healthy, "daemon_degraded".to_string())
         } else {
+            // Clear stale escalation markers once fully recovered (zero-write when already clean).
+            if !read_only && !breaker.degraded_escalations.is_empty() {
+                breaker.degraded_escalations.clear();
+                breaker.last_degraded_escalation_since = None;
+                write_breaker_state(state_dir, &breaker)?;
+            }
             (SupervisionVerdict::Healthy, "daemon_ready".to_string())
         }
     } else if startup_state == SpawnStartupState::Starting {
@@ -1979,6 +2005,7 @@ mod tests {
         let breaker_after_first = std::fs::read(breaker_state_path(dir.path())).unwrap();
         let b1 = read_breaker_state(dir.path());
         assert_eq!(b1.last_degraded_escalation_since, Some(t0));
+        assert_eq!(b1.degraded_escalations.get("vendor_auth"), Some(&t0));
 
         // Subsequent tick far later (even past WINDOW_SECS) in SAME episode: stays degraded=true,
         // escalate=false, zero extra breaker write.
@@ -2250,5 +2277,151 @@ mod tests {
             vec!["gateway_heartbeat".to_string()]
         );
         assert!(!after_clear_b.escalate);
+    }
+
+    #[test]
+    fn degraded_overlapping_reasons_and_partial_clear_dedupe() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        let t0 = 1_700_000_000u64;
+        write_ready_daemon(dir.path(), pid, start);
+        let _waiter = WaiterLock::acquire(dir.path()).unwrap();
+
+        // Reason A qualifies at [t0, t0+300] -> escalates once.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0,
+        )
+        .unwrap();
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0 + DEFAULT_DEGRADED_THRESHOLD_SECS,
+        )
+        .unwrap();
+        let r1 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert!(r1.supervision.degraded);
+        assert!(r1.escalate);
+        assert_eq!(r1.supervision.degraded_reasons, vec!["vendor_auth"]);
+
+        // Reason B later qualifies at [t0+100, t0+400] while A stays active -> MUST escalate for B.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t0 + 100,
+        )
+        .unwrap();
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t0 + 400,
+        )
+        .unwrap();
+        let r2 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 400) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert!(r2.supervision.degraded);
+        assert!(
+            r2.escalate,
+            "newly qualifying overlapping reason B must escalate"
+        );
+        assert_eq!(
+            r2.supervision.degraded_reasons,
+            vec!["gateway_heartbeat", "vendor_auth"]
+        );
+
+        // Partial clear: A clears while B stays active -> B MUST NOT re-escalate.
+        crate::gateway::clear_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+        )
+        .unwrap();
+        let r3 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 410) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert!(r3.supervision.degraded);
+        assert!(
+            !r3.escalate,
+            "partial clear of A must not re-escalate still-active reason B"
+        );
+        assert_eq!(r3.supervision.degraded_reasons, vec!["gateway_heartbeat"]);
+
+        // Full recovery clears escalation marker; later recurrence of B escalates once.
+        crate::gateway::clear_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+        )
+        .unwrap();
+        let r4 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 420) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert!(!r4.supervision.degraded);
+        assert!(!r4.escalate);
+        assert!(read_breaker_state(dir.path())
+            .degraded_escalations
+            .is_empty());
+
+        let t2 = t0 + 1000;
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t2,
+        )
+        .unwrap();
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_GATEWAY_HEARTBEAT,
+            t2 + 300,
+        )
+        .unwrap();
+        let r5 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t2 + 300) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch"),
+        )
+        .unwrap();
+        assert!(r5.supervision.degraded);
+        assert!(r5.escalate, "new episode of B after recovery must escalate");
     }
 }
