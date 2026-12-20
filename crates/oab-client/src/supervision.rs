@@ -24,6 +24,7 @@ pub const HOOK_CHECK_LOCK_FILE: &str = "hook_check.lock";
 
 pub const WINDOW_SECS: u64 = 600;
 pub const DEFAULT_TICK_CADENCE_SECS: u64 = 60;
+pub const DEFAULT_DEGRADED_THRESHOLD_SECS: u64 = 300;
 pub const MAX_RELAUNCHES_PER_WINDOW: usize = 3;
 
 /// Compute the effective breaker window so it always spans at least
@@ -121,6 +122,10 @@ pub struct BreakerState {
     pub last_start_timeout_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_start_timeout_pid_start_time: Option<u64>,
+    /// Episode key (`degraded_since`) for which a `daemon_degraded` escalation was already emitted.
+    /// Deliberately not pruned by `WINDOW_SECS` so a long outage escalates once per episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_degraded_escalation_since: Option<u64>,
 }
 
 impl BreakerState {
@@ -165,6 +170,12 @@ pub struct SupervisionDetail {
     pub breaker_open: bool,
     pub attempts_in_window: usize,
     pub churn_detected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_since: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
     pub reason: String,
 }
 
@@ -468,14 +479,33 @@ pub fn evaluate_combined_hook_with_cadence(
     repair_wait_ms: u64,
     tick_cadence_secs: u64,
 ) -> Result<CombinedHookVerdict> {
+    evaluate_combined_hook_with_options(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        tick_cadence_secs,
+        DEFAULT_DEGRADED_THRESHOLD_SECS,
+    )
+}
+
+pub fn evaluate_combined_hook_with_options(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    tick_cadence_secs: u64,
+    degraded_threshold_secs: u64,
+) -> Result<CombinedHookVerdict> {
     let current_ms = now_ms();
-    evaluate_combined_hook_with_launcher_and_cadence(
+    evaluate_combined_hook_with_launcher_and_options(
         state_dir,
         grace_secs,
         dry_run,
         repair_wait_ms,
         current_ms,
         tick_cadence_secs,
+        degraded_threshold_secs,
         spawn_daemon_detached,
     )
 }
@@ -514,6 +544,55 @@ pub fn evaluate_combined_hook_with_launcher_and_cadence<F>(
 where
     F: FnOnce(&Path) -> Result<()>,
 {
+    evaluate_combined_hook_with_launcher_and_options(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        current_ms,
+        tick_cadence_secs,
+        DEFAULT_DEGRADED_THRESHOLD_SECS,
+        launcher,
+    )
+}
+
+/// Evaluate whether a healthy daemon has been continuously degraded at or above
+/// `degraded_threshold_secs`.
+fn evaluate_degraded_status(
+    state_dir: &Path,
+    now_secs: u64,
+    degraded_threshold_secs: u64,
+) -> (bool, Option<u64>, Vec<String>) {
+    let Some(st) = read_daemon_status(state_dir) else {
+        return (false, None, Vec::new());
+    };
+    let Some(since) = st.degraded_since else {
+        return (false, None, Vec::new());
+    };
+    if st.degraded_reasons.is_empty() || since > now_secs {
+        return (false, None, Vec::new());
+    }
+    if now_secs.saturating_sub(since) >= degraded_threshold_secs {
+        (true, Some(since), st.degraded_reasons)
+    } else {
+        (false, None, Vec::new())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_combined_hook_with_launcher_and_options<F>(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    current_ms: u64,
+    tick_cadence_secs: u64,
+    degraded_threshold_secs: u64,
+    launcher: F,
+) -> Result<CombinedHookVerdict>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
     let now_secs = current_ms / 1000;
     let breaker_window_secs = effective_breaker_window_secs(WINDOW_SECS, tick_cadence_secs);
 
@@ -545,10 +624,30 @@ where
     let breaker_open = attempts_in_window >= MAX_RELAUNCHES_PER_WINDOW;
 
     let mut escalate = false;
+    let mut degraded = false;
+    let mut degraded_since: Option<u64> = None;
+    let mut degraded_reasons: Vec<String> = Vec::new();
     let (verdict, reason) = if daemon_healthy {
         // AC1: daemon ready + pid alive + start-time match (+ held lock) -> healthy, zero state writes.
         // Checked before churn so a genuinely healthy daemon is never masked.
-        (SupervisionVerdict::Healthy, "daemon_ready".to_string())
+        // Ready-but-degraded (#1743) is evaluated only here so it never masks unhealthy verdicts.
+        let (is_deg, deg_since, deg_reasons) =
+            evaluate_degraded_status(state_dir, now_secs, degraded_threshold_secs);
+        if is_deg {
+            degraded = true;
+            degraded_since = deg_since;
+            degraded_reasons = deg_reasons;
+            if breaker.last_degraded_escalation_since != degraded_since {
+                escalate = true;
+                if !read_only {
+                    breaker.last_degraded_escalation_since = degraded_since;
+                    write_breaker_state(state_dir, &breaker)?;
+                }
+            }
+            (SupervisionVerdict::Healthy, "daemon_degraded".to_string())
+        } else {
+            (SupervisionVerdict::Healthy, "daemon_ready".to_string())
+        }
     } else if startup_state == SpawnStartupState::Starting {
         // Bounded startup ownership: last spawned PID is still alive within STARTUP_GRACE_SECS.
         // Do NOT spawn a duplicate daemon and do NOT burn breaker budget.
@@ -655,6 +754,9 @@ where
             breaker_open: attempts_after >= MAX_RELAUNCHES_PER_WINDOW,
             attempts_in_window: attempts_after,
             churn_detected,
+            degraded,
+            degraded_since,
+            degraded_reasons,
             reason,
         },
         wake,
@@ -685,6 +787,8 @@ mod tests {
                 auth_mode: Some("identify".to_string()),
                 ready_at: Some("2026-12-18T00:00:00Z".to_string()),
                 updated_at: "2026-12-18T00:00:00Z".to_string(),
+                degraded_since: None,
+                degraded_reasons: Vec::new(),
             },
         )
         .unwrap();
@@ -1723,5 +1827,166 @@ mod tests {
         );
         assert_eq!(res5.verdict, SupervisionVerdict::RepairFailed);
         assert_eq!(res5.supervision.attempts_in_window, 3);
+    }
+
+    #[test]
+    fn degraded_verdict_threshold_episode_dedupe_and_recovery() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        let t0 = 1_700_000_000u64;
+        write_ready_daemon(dir.path(), pid, start);
+        let _waiter = WaiterLock::acquire(dir.path()).unwrap();
+
+        // Mark vendor_auth failure starting at t0.
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0,
+        )
+        .unwrap();
+
+        // Below threshold (< 300s): stays healthy / daemon_ready, degraded=false, zero breaker write.
+        let early = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS - 1) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while healthy"),
+        )
+        .unwrap();
+        assert_eq!(early.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(early.exit_code, 0);
+        assert_eq!(early.supervision.reason, "daemon_ready");
+        assert!(!early.supervision.degraded);
+        assert!(!early.escalate);
+        assert!(!breaker_state_path(dir.path()).exists());
+
+        // At threshold (>= 300s): verdict healthy, exit 0, degraded=true, escalate=true once.
+        let crossed = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + DEFAULT_DEGRADED_THRESHOLD_SECS) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while degraded-ready"),
+        )
+        .unwrap();
+        assert_eq!(crossed.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(crossed.exit_code, 0);
+        assert_eq!(crossed.supervision.reason, "daemon_degraded");
+        assert!(crossed.supervision.degraded);
+        assert_eq!(crossed.supervision.degraded_since, Some(t0));
+        assert_eq!(
+            crossed.supervision.degraded_reasons,
+            vec!["vendor_auth".to_string()]
+        );
+        assert!(crossed.escalate);
+        let breaker_after_first = std::fs::read(breaker_state_path(dir.path())).unwrap();
+        let b1 = read_breaker_state(dir.path());
+        assert_eq!(b1.last_degraded_escalation_since, Some(t0));
+
+        // Subsequent tick far later (even past WINDOW_SECS) in SAME episode: stays degraded=true,
+        // escalate=false, zero extra breaker write.
+        let later = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 45_000) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while degraded-ready"),
+        )
+        .unwrap();
+        assert_eq!(later.verdict, SupervisionVerdict::Healthy);
+        assert_eq!(later.exit_code, 0);
+        assert_eq!(later.supervision.reason, "daemon_degraded");
+        assert!(later.supervision.degraded);
+        assert!(!later.escalate);
+        assert_eq!(
+            std::fs::read(breaker_state_path(dir.path())).unwrap(),
+            breaker_after_first
+        );
+
+        // Recovery clears degraded state; new episode starting at t1 escalates again once.
+        crate::gateway::clear_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+        )
+        .unwrap();
+        let recovered = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 46_000) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch while healthy"),
+        )
+        .unwrap();
+        assert!(!recovered.supervision.degraded);
+        assert_eq!(recovered.supervision.reason, "daemon_ready");
+        assert!(!recovered.escalate);
+
+        let t1 = t0 + 50_000;
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t1,
+        )
+        .unwrap();
+        let new_episode = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t1 + 60) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            60, // custom threshold via CLI option
+            |_| panic!("must not launch while degraded-ready"),
+        )
+        .unwrap();
+        assert!(new_episode.supervision.degraded);
+        assert_eq!(new_episode.supervision.degraded_since, Some(t1));
+        assert!(new_episode.escalate);
+        assert_eq!(
+            read_breaker_state(dir.path()).last_degraded_escalation_since,
+            Some(t1)
+        );
+    }
+
+    #[test]
+    fn degraded_flag_never_masks_unhealthy_verdicts() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        // Dead PID with stale ready + degraded status -> repair_failed, degraded=false.
+        write_ready_daemon(dir.path(), 999_999, Some(1));
+        crate::gateway::record_daemon_degraded_reason(
+            dir.path(),
+            crate::gateway::DEGRADED_REASON_VENDOR_AUTH,
+            t0 - 1000,
+        )
+        .unwrap();
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            true,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(res.verdict, SupervisionVerdict::RepairFailed);
+        assert!(!res.supervision.degraded);
+        assert_ne!(res.supervision.reason, "daemon_degraded");
     }
 }

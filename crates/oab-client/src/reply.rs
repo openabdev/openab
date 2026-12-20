@@ -23,9 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::client_config::load_client_config;
+use crate::gateway::{
+    clear_daemon_degraded_reason, record_daemon_degraded_reason, DEGRADED_REASON_VENDOR_AUTH,
+};
 use crate::inbox::{inbox_path, now_ms, InboxEvent};
 use crate::proxy;
-use crate::token::{load_token_async, SecretToken};
+use crate::token::{load_token_async, SecretToken, TokenSource};
 use crate::trusted::{load_trusted_senders_strict, reply_allowed};
 
 pub const REPLY_AUDIT_FILE: &str = "reply_audit.jsonl";
@@ -149,7 +152,7 @@ pub async fn run_reply(state_dir: &Path, offset: u64, content: &str) -> Result<i
         }
     };
     let proxy_url = cfg.proxy_url.as_deref();
-    let token = match load_token_async(&source, proxy_url).await {
+    let token = match load_token_with_degraded_tracking(state_dir, &source, proxy_url).await {
         Ok(t) => t,
         Err(e) => {
             audit_best_effort(state_dir, &event, "token_fetch_failed", None, Some(&e));
@@ -200,13 +203,38 @@ pub async fn run_reply(state_dir: &Path, offset: u64, content: &str) -> Result<i
 /// but the channel still comes from the stored event, and the token from
 /// the configured source, exactly like `reply`. Discord shows the
 /// indicator for ~10s; callers re-fire while work continues.
+async fn load_token_with_degraded_tracking(
+    state_dir: &Path,
+    source: &TokenSource,
+    proxy_url: Option<&str>,
+) -> Result<SecretToken> {
+    match load_token_async(source, proxy_url).await {
+        Ok(tok) => {
+            if matches!(source, TokenSource::Vendor { .. }) {
+                let _ = clear_daemon_degraded_reason(state_dir, DEGRADED_REASON_VENDOR_AUTH);
+            }
+            Ok(tok)
+        }
+        Err(err) => {
+            if matches!(source, TokenSource::Vendor { .. }) {
+                let _ = record_daemon_degraded_reason(
+                    state_dir,
+                    DEGRADED_REASON_VENDOR_AUTH,
+                    now_ms() / 1000,
+                );
+            }
+            Err(err)
+        }
+    }
+}
+
 pub async fn run_typing(state_dir: &Path, offset: u64, sustain_secs: Option<u64>) -> Result<i32> {
     let event = find_event(state_dir, offset)?
         .with_context(|| format!("no inbox event at offset {offset}"))?;
     let cfg = load_client_config(state_dir)?;
     let source = cfg.token_source.to_source()?;
     let proxy_url = cfg.proxy_url.as_deref();
-    let token = load_token_async(&source, proxy_url).await?;
+    let token = load_token_with_degraded_tracking(state_dir, &source, proxy_url).await?;
     post_typing(&token, &event, proxy_url).await?;
     println!(
         "{}",

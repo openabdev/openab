@@ -248,6 +248,9 @@ pub fn daemon_status_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DAEMON_STATUS_FILE)
 }
 
+/// Subsystem name recorded in `daemon_status.json` when vendor token auth fails.
+pub const DEGRADED_REASON_VENDOR_AUTH: &str = "vendor_auth";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub status: String,
@@ -261,6 +264,12 @@ pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_at: Option<String>,
     pub updated_at: String,
+    /// Epoch seconds when the current continuous degraded episode began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_since: Option<u64>,
+    /// Named subsystem(s) currently causing degradation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_reasons: Vec<String>,
 }
 
 fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -292,6 +301,64 @@ fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
     ensure_state_dir(state_dir)?;
     write_json_0600_atomic(&daemon_status_path(state_dir), status)
+}
+
+/// Write `status` atomically while preserving prior `degraded_since` and
+/// `degraded_reasons` if the existing `daemon_status.json` belongs to the same
+/// daemon identity `(pid, pid_start_time)` and `status` carries none of its own.
+fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
+    let mut next = status.clone();
+    if next.degraded_since.is_none() && next.degraded_reasons.is_empty() {
+        if let Some(prev) = read_daemon_status(state_dir) {
+            if prev.pid == next.pid && prev.pid_start_time == next.pid_start_time {
+                next.degraded_since = prev.degraded_since;
+                next.degraded_reasons = prev.degraded_reasons;
+            }
+        }
+    }
+    write_daemon_status(state_dir, &next)
+}
+
+/// Record a named degraded subsystem reason in `daemon_status.json`.
+///
+/// - No-op if `daemon_status.json` does not exist (never fabricates a status file).
+/// - No-op (zero write) if `reason` is already recorded with an active `degraded_since`.
+/// - Preserves the original `degraded_since` across repeated failures.
+pub fn record_daemon_degraded_reason(state_dir: &Path, reason: &str, now_secs: u64) -> Result<()> {
+    let Some(mut st) = read_daemon_status(state_dir) else {
+        return Ok(());
+    };
+    let already_recorded = st.degraded_reasons.iter().any(|r| r == reason);
+    if already_recorded && st.degraded_since.is_some() {
+        return Ok(());
+    }
+    if st.degraded_since.is_none() {
+        st.degraded_since = Some(now_secs);
+    }
+    if !already_recorded {
+        st.degraded_reasons.push(reason.to_string());
+        st.degraded_reasons.sort();
+    }
+    write_daemon_status(state_dir, &st)
+}
+
+/// Clear a named degraded subsystem reason from `daemon_status.json`.
+///
+/// - No-op (zero write) if `daemon_status.json` is absent or does not contain `reason`.
+/// - Clears `degraded_since` when the last degraded reason is removed.
+pub fn clear_daemon_degraded_reason(state_dir: &Path, reason: &str) -> Result<()> {
+    let Some(mut st) = read_daemon_status(state_dir) else {
+        return Ok(());
+    };
+    let before = st.degraded_reasons.len();
+    st.degraded_reasons.retain(|r| r != reason);
+    if st.degraded_reasons.len() == before {
+        return Ok(());
+    }
+    if st.degraded_reasons.is_empty() {
+        st.degraded_since = None;
+    }
+    write_daemon_status(state_dir, &st)
 }
 
 pub fn read_daemon_status(state_dir: &Path) -> Option<DaemonStatus> {
@@ -920,6 +987,8 @@ pub(crate) async fn run_daemon_inner(
                         auth_mode: None,
                         ready_at: None,
                         updated_at: Utc::now().to_rfc3339(),
+                        degraded_since: None,
+                        degraded_reasons: Vec::new(),
                     },
                 );
                 return Ok(());
@@ -996,6 +1065,8 @@ pub(crate) async fn run_daemon_inner(
                         auth_mode: None,
                         ready_at: None,
                         updated_at: Utc::now().to_rfc3339(),
+                        degraded_since: None,
+                        degraded_reasons: Vec::new(),
                     },
                 );
                 return Err(err);
@@ -1404,7 +1475,7 @@ async fn handle_dispatch(
                     "gateway READY"
                 );
                 state.on_ready(session_id.clone(), resume_url);
-                if let Err(err) = write_daemon_status(
+                if let Err(err) = write_daemon_status_preserving_degraded(
                     &cfg.state_dir,
                     &DaemonStatus {
                         status: "ready".to_string(),
@@ -1414,6 +1485,8 @@ async fn handle_dispatch(
                         auth_mode: Some("identify".to_string()),
                         ready_at: Some(ready_at.to_rfc3339()),
                         updated_at: ready_at.to_rfc3339(),
+                        degraded_since: None,
+                        degraded_reasons: Vec::new(),
                     },
                 ) {
                     warn!(error = %err, "failed to write daemon_status.json on READY");
@@ -1445,7 +1518,7 @@ async fn handle_dispatch(
             );
             let resumed_at = Utc::now();
             state.on_resumed();
-            if let Err(err) = write_daemon_status(
+            if let Err(err) = write_daemon_status_preserving_degraded(
                 &cfg.state_dir,
                 &DaemonStatus {
                     status: "ready".to_string(),
@@ -1455,6 +1528,8 @@ async fn handle_dispatch(
                     auth_mode: Some("resume".to_string()),
                     ready_at: Some(resumed_at.to_rfc3339()),
                     updated_at: resumed_at.to_rfc3339(),
+                    degraded_since: None,
+                    degraded_reasons: Vec::new(),
                 },
             ) {
                 warn!(error = %err, "failed to write daemon_status.json on RESUMED");
@@ -2885,6 +2960,8 @@ mod tests {
             auth_mode: Some("identify".to_string()),
             ready_at: Some("2026-12-17T16:00:00Z".to_string()),
             updated_at: "2026-12-17T16:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_reasons: Vec::new(),
         };
         write_daemon_status(dir.path(), &st).unwrap();
         let meta = fs::metadata(daemon_status_path(dir.path())).unwrap();
@@ -2981,5 +3058,71 @@ mod tests {
             read_daemon_status(dir.path()).map(|s| s.status).as_deref(),
             Some("stopped")
         );
+    }
+
+    #[test]
+    fn daemon_status_backward_compat_without_degraded_fields() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let legacy = r#"{
+  "status": "ready",
+  "pid": 4242,
+  "pid_start_time": 123456,
+  "session_id": "sess-42",
+  "auth_mode": "identify",
+  "ready_at": "2026-12-17T16:00:00Z",
+  "updated_at": "2026-12-17T16:00:00Z"
+}"#;
+        fs::write(daemon_status_path(dir.path()), legacy).unwrap();
+        let loaded = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(loaded.degraded_since, None);
+        assert!(loaded.degraded_reasons.is_empty());
+    }
+
+    #[test]
+    fn vendor_auth_degraded_lifecycle_preserves_since_and_clears_on_recovery() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = DaemonStatus {
+            status: "ready".to_string(),
+            pid: 4242,
+            pid_start_time: Some(123456),
+            session_id: Some("sess-42".to_string()),
+            auth_mode: Some("identify".to_string()),
+            ready_at: Some("2026-12-17T16:00:00Z".to_string()),
+            updated_at: "2026-12-17T16:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_reasons: Vec::new(),
+        };
+        write_daemon_status(dir.path(), &base).unwrap();
+
+        // First failure sets degraded_since and vendor_auth.
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_VENDOR_AUTH, 1000).unwrap();
+        let st1 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st1.degraded_since, Some(1000));
+        assert_eq!(st1.degraded_reasons, vec!["vendor_auth".to_string()]);
+
+        // Repeated failure preserves original degraded_since.
+        record_daemon_degraded_reason(dir.path(), DEGRADED_REASON_VENDOR_AUTH, 1250).unwrap();
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st2.degraded_since, Some(1000));
+        assert_eq!(st2.degraded_reasons, vec!["vendor_auth".to_string()]);
+
+        // Refreshing READY/RESUMED status for same daemon identity preserves degraded fields.
+        write_daemon_status_preserving_degraded(
+            dir.path(),
+            &DaemonStatus {
+                updated_at: "2026-12-17T16:05:00Z".to_string(),
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let st3 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st3.degraded_since, Some(1000));
+        assert_eq!(st3.degraded_reasons, vec!["vendor_auth".to_string()]);
+
+        // Recovery clears both reasons and degraded_since.
+        clear_daemon_degraded_reason(dir.path(), DEGRADED_REASON_VENDOR_AUTH).unwrap();
+        let st4 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st4.degraded_since, None);
+        assert!(st4.degraded_reasons.is_empty());
     }
 }
