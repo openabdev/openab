@@ -420,6 +420,34 @@ pub fn resolve_proxy(
     Ok(Some(ProxyConfig::parse(&raw)?))
 }
 
+/// Typed error returned when an HTTP CONNECT proxy explicitly rejects the
+/// tunnel request with `407 Proxy Authentication Required`.
+///
+/// Unlike transient transport failures or a silent CONNECT close/EOF, a 407
+/// indicates the proxy credential held in this process's environment (or
+/// `--proxy-url`) is stale or rejected. Long-lived processes cannot refresh
+/// inherited environment variables in-process, so callers should surface this
+/// as a non-retriable proxy-auth condition and exit for fresh-environment
+/// respawn while preserving `gateway_session.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyAuthError {
+    pub proxy_endpoint: String,
+    pub target: String,
+    pub status: u16,
+}
+
+impl std::fmt::Display for ProxyAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "proxy CONNECT failed: proxy at {} refused tunnel to {} (HTTP {} Proxy Authentication Required)",
+            self.proxy_endpoint, self.target, self.status
+        )
+    }
+}
+
+impl std::error::Error for ProxyAuthError {}
+
 /// Default bound for each stage of tunnel establishment (TCP connect,
 /// CONNECT write, CONNECT response). The caller additionally bounds the
 /// whole establishment (tunnel + TLS + WebSocket handshake) end-to-end.
@@ -511,6 +539,14 @@ async fn connect_tunnel_with_timeout(
             match status {
                 100..=199 => continue,
                 200..=299 => return anyhow::Ok(()),
+                407 => {
+                    return Err(ProxyAuthError {
+                        proxy_endpoint: proxy.endpoint(),
+                        target: target.clone(),
+                        status,
+                    }
+                    .into());
+                }
                 _ => bail!(
                     "proxy CONNECT failed: proxy at {} refused tunnel to {target} (HTTP {status})",
                     proxy.endpoint()
@@ -912,5 +948,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("proxy CONNECT failed"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_classifies_407_as_typed_proxy_auth_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = ProxyConfig::parse(&format!("http://stale:cred@{proxy_addr}")).unwrap();
+        let err = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap_err();
+        let auth_err = err
+            .downcast_ref::<ProxyAuthError>()
+            .expect("HTTP 407 must return typed ProxyAuthError");
+        assert_eq!(auth_err.status, 407);
+        assert_eq!(auth_err.proxy_endpoint, proxy.endpoint());
+        assert_eq!(auth_err.target, "gateway.discord.gg:443");
+        let msg = format!("{err}");
+        assert!(msg.contains("407"), "{msg}");
+        assert!(msg.contains("Proxy Authentication Required"), "{msg}");
+        assert!(!msg.contains("cred"), "must never leak proxy credential: {msg}");
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_silent_eof_is_not_proxy_auth_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            // Close without sending HTTP response headers (silent recycle/EOF).
+            drop(sock);
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<ProxyAuthError>().is_none(),
+            "silent CONNECT EOF must not be classified as ProxyAuthError: {err}"
+        );
+        assert!(
+            format!("{err}").contains("proxy closed the connection"),
+            "{err}"
+        );
     }
 }

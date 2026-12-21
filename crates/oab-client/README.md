@@ -305,6 +305,37 @@ in such an environment the proxy operator is inside the trust base for
 token-bearing traffic. No proxy configured = direct connection,
 unchanged.
 
+### Proxy credential rotation and recovery contract (`HTTP 407`)
+
+In environments where the egress proxy credential rotates (supplied via
+`HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy`), a long-lived
+`oab-client daemon` retains its spawn-time environment and cannot refresh
+inherited proxy credentials in-process. When the proxy explicitly rejects a
+CONNECT request with `HTTP 407 Proxy Authentication Required`:
+
+- The daemon classifies `407` as a typed, non-retriable `ProxyAuthError` and
+  exits immediately instead of retrying in-process indefinitely.
+- `gateway_session.json` is **preserved** (unlike Discord terminal close codes)
+  so the next fresh-environment daemon can `RESUME` cleanly.
+- `daemon_status.json` is updated to `status: "stopped"` (clearing `"ready"`)
+  and records `"proxy_auth"` in `degraded_reasons` / `degraded_reason_states`
+  (cleared on the next `READY` or `RESUMED`).
+- `oab-client hook-check` detects and surfaces `"proxy_auth"` in
+  `supervision.degraded_reasons` while `supervision.daemon_healthy` is `false`.
+- A single silent CONNECT close/EOF (no HTTP status headers) is **not** treated
+  as a terminal `407` and continues to use normal reconnect backoff.
+
+**Recovery contract under hook-only supervision:**
+
+1. **Fresh-environment respawn is required** to recover from stale proxy
+   credentials.
+2. **Child-only restart and self re-exec are insufficient** because they
+   inherit or preserve the frozen spawn-time proxy environment.
+3. **If the hook tick itself carries a stale proxy environment**, respawning
+   from that tick fails identically with `407` and must **escalate visibly**
+   (bounded by the circuit breaker / churn detector, surfacing `"proxy_auth"`
+   in `supervision.degraded_reasons`) rather than looping silently.
+
 ## Commands
 
 | Command | Purpose |

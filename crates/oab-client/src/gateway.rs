@@ -256,6 +256,8 @@ pub const DEGRADED_REASON_GATEWAY_HEARTBEAT: &str = "gateway_heartbeat";
 pub const DEGRADED_REASON_GATEWAY_DISPATCH: &str = "gateway_dispatch";
 /// Subsystem name recorded in `daemon_status.json` on inbox append/write/backpressure failures.
 pub const DEGRADED_REASON_INBOX_WRITE: &str = "inbox_write";
+/// Subsystem name recorded in `daemon_status.json` when an egress proxy rejects CONNECT with HTTP 407.
+pub const DEGRADED_REASON_PROXY_AUTH: &str = "proxy_auth";
 /// Advisory flock file serializing read-modify-write updates to `daemon_status.json`.
 pub const DAEMON_STATUS_LOCK_FILE: &str = "daemon_status.lock";
 
@@ -1178,6 +1180,43 @@ pub(crate) async fn run_daemon_inner(
                 );
                 Some(Duration::from_millis(wait_ms))
             }
+            Err(err) if err.downcast_ref::<crate::proxy::ProxyAuthError>().is_some() => {
+                error!(
+                    error = %err,
+                    "egress proxy rejected CONNECT with HTTP 407; preserving persisted gateway session and exiting for fresh-environment respawn"
+                );
+                // Preserve gateway_session.json so a fresh-environment respawn can RESUME.
+                state.awaiting_heartbeat_ack = false;
+                state.mark_disconnected();
+                checkpoint
+                    .flush_if_dirty(&cfg.state_dir, &state, &inbox)
+                    .await;
+                last_seen.flush_if_dirty(&cfg.state_dir);
+                let _ = write_daemon_status_preserving_degraded(
+                    &cfg.state_dir,
+                    &DaemonStatus {
+                        status: "stopped".to_string(),
+                        pid: std::process::id(),
+                        pid_start_time: crate::process::process_start_time(std::process::id()),
+                        session_id: state.session_id.clone(),
+                        auth_mode: None,
+                        ready_at: None,
+                        updated_at: Utc::now().to_rfc3339(),
+                        degraded_since: None,
+                        degraded_last_failure_at: None,
+                        degraded_failure_count: 0,
+                        degraded_reasons: Vec::new(),
+                        degraded_reason_states: BTreeMap::new(),
+                    },
+                );
+                let now_secs = Utc::now().timestamp().max(0) as u64;
+                let _ = record_daemon_degraded_reason(
+                    &cfg.state_dir,
+                    DEGRADED_REASON_PROXY_AUTH,
+                    now_secs,
+                );
+                return Err(err);
+            }
             Err(err) if err.is::<TerminalGatewayClose>() => {
                 error!(
                     error = %err,
@@ -1672,6 +1711,7 @@ async fn handle_dispatch(
                 ) {
                     warn!(error = %err, "failed to write daemon_status.json on READY");
                 }
+                let _ = clear_daemon_degraded_reason(&cfg.state_dir, DEGRADED_REASON_PROXY_AUTH);
                 if post_gap_identify || !last_seen.is_empty() {
                     reconcile_missed_mentions(
                         cfg,
@@ -1718,6 +1758,7 @@ async fn handle_dispatch(
             ) {
                 warn!(error = %err, "failed to write daemon_status.json on RESUMED");
             }
+            let _ = clear_daemon_degraded_reason(&cfg.state_dir, DEGRADED_REASON_PROXY_AUTH);
             immediate_persist = true;
             established = true;
         }
@@ -4073,5 +4114,300 @@ mod tests {
                 .contains_key(DEGRADED_REASON_INBOX_WRITE),
             "successful inbox append must clear inbox_write"
         );
+    }
+
+    #[tokio::test]
+    async fn daemon_exits_on_proxy_407_preserves_session_records_degraded_and_hook_surfaces_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::accept_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+
+        // Mock upstream WS gateway server (behind our mock HTTP CONNECT proxy).
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_url = format!("ws://127.0.0.1:{}/?v=10&encoding=json", gw_addr.port());
+        let status_dir = state_dir.clone();
+        let gw_url_for_server = gw_url.clone();
+        let gw_task = tokio::spawn(async move {
+            let (tcp, _) = gw_listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap(); // IDENTIFY
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {
+                        "session_id": "sess-rotate-1",
+                        "resume_gateway_url": gw_url_for_server,
+                        "user": {"id": "999", "username": "bot", "bot": true}
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            // Wait until daemon writes READY status and persists gateway_session.json.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                let ready = read_daemon_status(&status_dir)
+                    .is_some_and(|st| st.status == "ready");
+                let saved = load_gateway_session(&status_dir)
+                    .is_some_and(|s| s.session_id == "sess-rotate-1");
+                if ready && saved {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Drop connection to force reconnect through the rotated proxy credential.
+            drop(ws);
+        });
+
+        // Mock HTTP CONNECT proxy: attempt 1 -> 200 tunnel, attempt 2 -> 407.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut req_buf = Vec::new();
+                let mut b = [0u8; 1];
+                while !req_buf.ends_with(b"\r\n\r\n") {
+                    if client_sock.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    req_buf.push(b[0]);
+                }
+                if n == 1 {
+                    let mut upstream = TcpStream::connect(gw_addr).await.unwrap();
+                    client_sock
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+                } else {
+                    client_sock
+                        .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                        .await
+                        .unwrap();
+                    drop(client_sock);
+                    break;
+                }
+            }
+        });
+
+        let cfg = DaemonConfig {
+            gateway_url: gw_url,
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: state_dir.clone(),
+            backoff: BackoffConfig {
+                min_backoff_ms: 20,
+                max_backoff_ms: 50,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: Some(format!("http://stale:cred@{proxy_addr}")),
+            discord_api_base: None,
+        };
+        let (_shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let err = tokio::time::timeout(Duration::from_secs(5), run_daemon_inner(cfg, shutdown))
+            .await
+            .expect("daemon must exit promptly on CONNECT 407 instead of retrying forever")
+            .expect_err("CONNECT 407 must return an error");
+
+        assert!(
+            err.downcast_ref::<crate::proxy::ProxyAuthError>().is_some(),
+            "expected typed ProxyAuthError, got: {err:#}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "daemon must not retry after receiving HTTP 407"
+        );
+
+        let saved = load_gateway_session(&state_dir)
+            .expect("gateway_session.json must be preserved on CONNECT 407 for RESUME");
+        assert_eq!(saved.session_id, "sess-rotate-1");
+
+        let st = read_daemon_status(&state_dir).expect("daemon_status.json must exist");
+        assert_eq!(st.status, "stopped", "ready status must be cleared on 407");
+        assert!(
+            st.degraded_reasons.contains(&DEGRADED_REASON_PROXY_AUTH.to_string()),
+            "expected proxy_auth in degraded_reasons, got {:?}",
+            st.degraded_reasons
+        );
+        assert!(
+            st.degraded_reason_states
+                .get(DEGRADED_REASON_PROXY_AUTH)
+                .is_some_and(|rs| rs.failure_count >= 1),
+            "expected proxy_auth entry in degraded_reason_states"
+        );
+
+        let hook_verdict = crate::supervision::evaluate_combined_hook_with_launcher_and_options(
+            &state_dir,
+            120,
+            true,
+            0,
+            (Utc::now().timestamp().max(0) as u64) * 1000,
+            60,
+            300,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!hook_verdict.supervision.daemon_healthy);
+        assert!(hook_verdict.supervision.degraded);
+        assert_eq!(
+            hook_verdict.supervision.degraded_reasons,
+            vec![DEGRADED_REASON_PROXY_AUTH.to_string()]
+        );
+
+        let _ = gw_task.await;
+        let _ = proxy_task.await;
+    }
+
+    #[tokio::test]
+    async fn daemon_does_not_exit_on_single_silent_connect_eof() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::accept_async;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_path_buf();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_url = format!("ws://127.0.0.1:{}/?v=10&encoding=json", gw_addr.port());
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let gw_url_for_server = gw_url.clone();
+        let gw_task = tokio::spawn(async move {
+            let (tcp, _) = gw_listener.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 60000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await.unwrap().unwrap(); // IDENTIFY
+            ws.send(Message::Text(
+                json!({
+                    "op": 0,
+                    "s": 1,
+                    "t": "READY",
+                    "d": {
+                        "session_id": "sess-after-eof",
+                        "resume_gateway_url": gw_url_for_server,
+                        "user": {"id": "999", "username": "bot", "bot": true}
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            let _ = ready_tx.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        // Mock HTTP CONNECT proxy: attempt 1 -> silent EOF, attempt 2 -> 200 tunnel.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut req_buf = Vec::new();
+                let mut b = [0u8; 1];
+                while !req_buf.ends_with(b"\r\n\r\n") {
+                    if client_sock.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    req_buf.push(b[0]);
+                }
+                if n == 1 {
+                    // Single silent CONNECT close/EOF (no HTTP headers).
+                    drop(client_sock);
+                } else {
+                    let mut upstream = TcpStream::connect(gw_addr).await.unwrap();
+                    client_sock
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client_sock, &mut upstream).await;
+                    break;
+                }
+            }
+        });
+
+        let cfg = DaemonConfig {
+            gateway_url: gw_url,
+            token: SecretToken::new("test-bot-token".to_string()).unwrap(),
+            filter: MentionFilter {
+                bot_id: "999".to_string(),
+                guild_id: Some("g1".to_string()),
+                channel_id: Some("c1".to_string()),
+                role_id: None,
+                allow_dm: false,
+                allow_all_scopes: false,
+                allow_all_authors: true,
+                allowed_authors: vec![],
+                trusted_bots: vec![],
+                trusted_senders: vec![],
+            },
+            state_dir: state_dir.clone(),
+            backoff: BackoffConfig {
+                min_backoff_ms: 20,
+                max_backoff_ms: 50,
+                invalid_session_jitter_min_ms: 10,
+                invalid_session_jitter_max_ms: 20,
+            },
+            allow_insecure_ws: true,
+            proxy_url: Some(format!("http://{proxy_addr}")),
+            discord_api_base: None,
+        };
+        let (shutdown_tx, shutdown) = DaemonShutdown::from_channel();
+        let daemon_task = tokio::spawn(run_daemon_inner(cfg, shutdown));
+
+        tokio::time::timeout(Duration::from_secs(5), ready_rx)
+            .await
+            .expect("daemon must retry after single silent CONNECT EOF and reach READY")
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        let _ = shutdown_tx.send(Some("SIGTERM"));
+        daemon_task.await.unwrap().expect("clean shutdown after READY");
+
+        let _ = gw_task.await;
+        let _ = proxy_task.await;
     }
 }
