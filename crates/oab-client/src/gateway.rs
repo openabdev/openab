@@ -451,13 +451,24 @@ fn write_daemon_status_with_degraded_reason(
         && next.degraded_reasons.is_empty()
         && next.degraded_reason_states.is_empty()
     {
-        if let Some(prev) = read_daemon_status(state_dir) {
+        if let Some(mut prev) = read_daemon_status(state_dir) {
             if prev.pid == next.pid && prev.pid_start_time == next.pid_start_time {
                 next.degraded_since = prev.degraded_since;
                 next.degraded_last_failure_at = prev.degraded_last_failure_at;
                 next.degraded_failure_count = prev.degraded_failure_count;
                 next.degraded_reasons = prev.degraded_reasons;
                 next.degraded_reason_states = prev.degraded_reason_states;
+            } else if reason == DEGRADED_REASON_PROXY_AUTH {
+                // Preserve an uncleared `proxy_auth` episode across PID restarts
+                // (e.g. stale hook-tick environment relaunching into 407 again).
+                migrate_legacy_degraded_fields(&mut prev);
+                if let Some(prev_pa) = prev
+                    .degraded_reason_states
+                    .remove(DEGRADED_REASON_PROXY_AUTH)
+                {
+                    next.degraded_reason_states
+                        .insert(DEGRADED_REASON_PROXY_AUTH.to_string(), prev_pa);
+                }
             }
         }
     }
@@ -475,6 +486,16 @@ fn write_daemon_status_with_degraded_reason(
         });
     recompute_degraded_summary(&mut next);
     write_daemon_status(state_dir, &next)
+}
+
+#[cfg(test)]
+pub(crate) fn record_daemon_status_with_degraded_reason_for_test(
+    state_dir: &Path,
+    status: &DaemonStatus,
+    reason: &str,
+    now_secs: u64,
+) -> Result<()> {
+    write_daemon_status_with_degraded_reason(state_dir, status, reason, now_secs)
 }
 
 /// Record a named degraded subsystem failure in `daemon_status.json`.
@@ -4450,5 +4471,68 @@ mod tests {
 
         let _ = gw_task.await;
         let _ = proxy_task.await;
+    }
+
+    #[test]
+    fn proxy_auth_preserves_since_across_pid_restarts_and_clears_on_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + 90;
+        let t2 = t1 + 120;
+
+        let pid1 = DaemonStatus {
+            status: "stopped".to_string(),
+            pid: 1001,
+            pid_start_time: Some(10),
+            session_id: Some("sess-pid1".to_string()),
+            auth_mode: None,
+            ready_at: None,
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+        write_daemon_status_with_degraded_reason(dir.path(), &pid1, DEGRADED_REASON_PROXY_AUTH, t0)
+            .unwrap();
+
+        let pid2 = DaemonStatus {
+            pid: 2002,
+            pid_start_time: Some(20),
+            session_id: Some("sess-pid1".to_string()),
+            ..pid1.clone()
+        };
+        write_daemon_status_with_degraded_reason(dir.path(), &pid2, DEGRADED_REASON_PROXY_AUTH, t1)
+            .unwrap();
+
+        let st = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st.pid, 2002);
+        let pa = st
+            .degraded_reason_states
+            .get(DEGRADED_REASON_PROXY_AUTH)
+            .expect("proxy_auth state must exist");
+        assert_eq!(pa.since, t0, "since must be preserved across PID restart");
+        assert_eq!(pa.last_failure_at, t1);
+        assert_eq!(pa.failure_count, 2);
+        assert_eq!(st.degraded_since, Some(t0));
+
+        // After READY/RESUMED clears proxy_auth, a later 407 starts a fresh episode.
+        clear_daemon_degraded_reason(dir.path(), DEGRADED_REASON_PROXY_AUTH).unwrap();
+        let pid3 = DaemonStatus {
+            pid: 3003,
+            pid_start_time: Some(30),
+            session_id: Some("sess-pid3".to_string()),
+            ..pid1
+        };
+        write_daemon_status_with_degraded_reason(dir.path(), &pid3, DEGRADED_REASON_PROXY_AUTH, t2)
+            .unwrap();
+        let st_after = read_daemon_status(dir.path()).unwrap();
+        let pa_after = st_after
+            .degraded_reason_states
+            .get(DEGRADED_REASON_PROXY_AUTH)
+            .unwrap();
+        assert_eq!(pa_after.since, t2);
+        assert_eq!(pa_after.failure_count, 1);
     }
 }

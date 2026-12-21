@@ -562,26 +562,35 @@ where
 
 /// Check whether `daemon_status.json` records a non-retriable `proxy_auth`
 /// degraded state (e.g. after the daemon exited on HTTP CONNECT 407).
-fn read_proxy_auth_degraded(state_dir: &Path) -> (bool, Option<u64>) {
+///
+/// Returns `(is_proxy_auth, proxy_auth_since, all_reasons)` where `all_reasons`
+/// is a deduplicated, sorted union of all degraded reasons present in
+/// `daemon_status.json` alongside `proxy_auth`.
+fn read_proxy_auth_degraded(state_dir: &Path) -> (bool, Option<u64>, Vec<String>) {
     let Some(st) = read_daemon_status(state_dir) else {
-        return (false, None);
+        return (false, None, Vec::new());
     };
-    if let Some(rs) = st.degraded_reason_states.get(DEGRADED_REASON_PROXY_AUTH) {
-        let since = if rs.since > 0 {
+    let proxy_auth_state = st.degraded_reason_states.get(DEGRADED_REASON_PROXY_AUTH);
+    let has_proxy_auth_legacy = st
+        .degraded_reasons
+        .iter()
+        .any(|r| r == DEGRADED_REASON_PROXY_AUTH);
+    if proxy_auth_state.is_none() && !has_proxy_auth_legacy {
+        return (false, None, Vec::new());
+    }
+    let since = if let Some(rs) = proxy_auth_state {
+        if rs.since > 0 {
             Some(rs.since)
         } else {
             st.degraded_since
-        };
-        return (true, since);
-    }
-    if st
-        .degraded_reasons
-        .iter()
-        .any(|r| r == DEGRADED_REASON_PROXY_AUTH)
-    {
-        return (true, st.degraded_since);
-    }
-    (false, None)
+        }
+    } else {
+        st.degraded_since
+    };
+    let mut reasons: BTreeSet<String> = st.degraded_reason_states.keys().cloned().collect();
+    reasons.extend(st.degraded_reasons);
+    reasons.insert(DEGRADED_REASON_PROXY_AUTH.to_string());
+    (true, since, reasons.into_iter().collect())
 }
 
 /// Evaluate whether a healthy daemon has sustained, repeated degradation
@@ -830,12 +839,19 @@ where
     let exit_code = verdict.exit_code();
 
     let final_daemon_healthy = daemon_healthy || verdict == SupervisionVerdict::Repaired;
-    if !final_daemon_healthy && !degraded {
-        let (is_proxy_auth, pa_since) = read_proxy_auth_degraded(state_dir);
+    if !final_daemon_healthy {
+        let (is_proxy_auth, pa_since, st_reasons) = read_proxy_auth_degraded(state_dir);
         if is_proxy_auth {
             degraded = true;
-            degraded_since = pa_since;
-            degraded_reasons = vec![DEGRADED_REASON_PROXY_AUTH.to_string()];
+            degraded_since = match (degraded_since, pa_since) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, b) => b,
+            };
+            let mut union: BTreeSet<String> = degraded_reasons.into_iter().collect();
+            union.extend(st_reasons);
+            union.insert(DEGRADED_REASON_PROXY_AUTH.to_string());
+            degraded_reasons = union.into_iter().collect();
         }
     }
     Ok(CombinedHookVerdict {
@@ -2499,5 +2515,191 @@ mod tests {
         assert!(!res.supervision.degraded);
         assert!(!res.escalate);
         assert!(!breaker_state_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn proxy_auth_degraded_unions_coexisting_reasons() {
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        let mut states = BTreeMap::new();
+        states.insert(
+            DEGRADED_REASON_PROXY_AUTH.to_string(),
+            crate::gateway::DegradedReasonState {
+                since: t0,
+                last_failure_at: t0 + 10,
+                failure_count: 2,
+            },
+        );
+        states.insert(
+            crate::gateway::DEGRADED_REASON_INBOX_WRITE.to_string(),
+            crate::gateway::DegradedReasonState {
+                since: t0 + 5,
+                last_failure_at: t0 + 20,
+                failure_count: 3,
+            },
+        );
+        let st = crate::gateway::DaemonStatus {
+            status: "stopped".to_string(),
+            pid: 42_424,
+            pid_start_time: Some(111),
+            session_id: Some("sess-union".to_string()),
+            auth_mode: None,
+            ready_at: None,
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            degraded_since: Some(t0),
+            degraded_last_failure_at: Some(t0 + 20),
+            degraded_failure_count: 5,
+            degraded_reasons: vec![
+                crate::gateway::DEGRADED_REASON_VENDOR_AUTH.to_string(),
+                DEGRADED_REASON_PROXY_AUTH.to_string(),
+                crate::gateway::DEGRADED_REASON_INBOX_WRITE.to_string(),
+            ],
+            degraded_reason_states: states,
+        };
+        write_daemon_status(dir.path(), &st).unwrap();
+
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            true,
+            0,
+            (t0 + 30) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("dry-run must not launch"),
+        )
+        .unwrap();
+        assert!(!res.supervision.daemon_healthy);
+        assert!(res.supervision.degraded);
+        assert_eq!(res.supervision.degraded_since, Some(t0));
+        assert_eq!(
+            res.supervision.degraded_reasons,
+            vec![
+                crate::gateway::DEGRADED_REASON_INBOX_WRITE.to_string(),
+                DEGRADED_REASON_PROXY_AUTH.to_string(),
+                crate::gateway::DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn proxy_auth_live_hook_check_relaunch_and_breaker_escalation() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Arc;
+
+        let dir = TempDir::new().unwrap();
+        let t0 = 1_700_000_000u64;
+        // Simulate initial daemon exit on CONNECT 407 from PID 1000.
+        let initial_status = crate::gateway::DaemonStatus {
+            status: "stopped".to_string(),
+            pid: 1000,
+            pid_start_time: Some(100),
+            session_id: Some("sess-live-407".to_string()),
+            auth_mode: None,
+            ready_at: None,
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+        crate::gateway::record_daemon_status_with_degraded_reason_for_test(
+            dir.path(),
+            &initial_status,
+            DEGRADED_REASON_PROXY_AUTH,
+            t0,
+        )
+        .unwrap();
+
+        let next_pid = Arc::new(AtomicU32::new(2000));
+        let mut last_verdict = None;
+        for i in 0..MAX_RELAUNCHES_PER_WINDOW {
+            let tick_secs = t0 + 60 * (i as u64 + 1);
+            let dir_for_launch = dir.path().to_path_buf();
+            let pid_seq = Arc::clone(&next_pid);
+            let res = evaluate_combined_hook_with_launcher_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                tick_secs * 1000,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                move |_| {
+                    // Simulate stale-env respawn exiting immediately on 407 with a new PID.
+                    let pid = pid_seq.fetch_add(1, Ordering::SeqCst);
+                    let st = crate::gateway::DaemonStatus {
+                        status: "stopped".to_string(),
+                        pid,
+                        pid_start_time: Some(pid as u64),
+                        session_id: Some("sess-live-407".to_string()),
+                        auth_mode: None,
+                        ready_at: None,
+                        updated_at: "2026-12-21T00:01:00Z".to_string(),
+                        degraded_since: None,
+                        degraded_last_failure_at: None,
+                        degraded_failure_count: 0,
+                        degraded_reasons: Vec::new(),
+                        degraded_reason_states: BTreeMap::new(),
+                    };
+                    crate::gateway::record_daemon_status_with_degraded_reason_for_test(
+                        &dir_for_launch,
+                        &st,
+                        DEGRADED_REASON_PROXY_AUTH,
+                        tick_secs,
+                    )?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!res.supervision.daemon_healthy);
+            assert!(res.supervision.degraded);
+            assert_eq!(res.supervision.degraded_since, Some(t0));
+            assert_eq!(
+                res.supervision.degraded_reasons,
+                vec![DEGRADED_REASON_PROXY_AUTH.to_string()]
+            );
+            last_verdict = Some(res);
+        }
+
+        // Next live tick must trip breaker_open while keeping proxy_auth degraded & original since.
+        let escalated = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            (t0 + 60 * (MAX_RELAUNCHES_PER_WINDOW as u64 + 1)) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("breaker_open must not launch another stale daemon"),
+        )
+        .unwrap();
+        assert_eq!(escalated.verdict, SupervisionVerdict::BreakerOpen);
+        assert!(escalated.escalate);
+        assert!(!escalated.supervision.daemon_healthy);
+        assert!(escalated.supervision.breaker_open);
+        assert!(escalated.supervision.degraded);
+        assert_eq!(escalated.supervision.degraded_since, Some(t0));
+        assert_eq!(
+            escalated.supervision.degraded_reasons,
+            vec![DEGRADED_REASON_PROXY_AUTH.to_string()]
+        );
+        assert_eq!(
+            last_verdict.unwrap().verdict,
+            SupervisionVerdict::RepairFailed
+        );
+
+        let st = read_daemon_status(dir.path()).unwrap();
+        let pa = st
+            .degraded_reason_states
+            .get(DEGRADED_REASON_PROXY_AUTH)
+            .expect("proxy_auth state must remain recorded");
+        assert_eq!(pa.since, t0, "original since must persist across PIDs");
+        assert_eq!(
+            pa.failure_count,
+            MAX_RELAUNCHES_PER_WINDOW as u64 + 1,
+            "each consecutive 407 exit must increment failure_count"
+        );
     }
 }
