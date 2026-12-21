@@ -566,6 +566,13 @@ where
 /// Returns `(is_proxy_auth, proxy_auth_since, all_reasons)` where `all_reasons`
 /// is a deduplicated, sorted union of all degraded reasons present in
 /// `daemon_status.json` alongside `proxy_auth`.
+///
+/// Two-path semantics: unlike `evaluate_degraded_status` (the healthy path,
+/// which gates reasons on `failure_count >= 2` and the duration threshold),
+/// this unhealthy `proxy_auth` overlay intentionally includes every uncleared
+/// reason in `degraded_reason_states` and legacy `degraded_reasons` (including
+/// single-failure / unqualified reasons) so operators see the full degraded
+/// picture during a `proxy_auth` exit.
 fn read_proxy_auth_degraded(state_dir: &Path) -> (bool, Option<u64>, Vec<String>) {
     let Some(st) = read_daemon_status(state_dir) else {
         return (false, None, Vec::new());
@@ -2583,7 +2590,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_auth_live_hook_check_relaunch_and_breaker_escalation() {
+    fn proxy_auth_simulated_relaunch_hook_check_and_breaker_escalation() {
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::Arc;
 

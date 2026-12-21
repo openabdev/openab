@@ -436,9 +436,9 @@ fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStat
     write_daemon_status(state_dir, &next)
 }
 
-/// Atomically write `status` while preserving prior degraded episode fields
-/// for the same daemon identity `(pid, pid_start_time)` and recording `reason`
-/// under a single `daemon_status.lock` hold.
+/// Atomically write `status` while preserving all uncleared degraded episode
+/// fields (including across PID changes, until explicitly cleared on recovery)
+/// and recording `reason` under a single `daemon_status.lock` hold.
 fn write_daemon_status_with_degraded_reason(
     state_dir: &Path,
     status: &DaemonStatus,
@@ -452,24 +452,17 @@ fn write_daemon_status_with_degraded_reason(
         && next.degraded_reason_states.is_empty()
     {
         if let Some(mut prev) = read_daemon_status(state_dir) {
-            if prev.pid == next.pid && prev.pid_start_time == next.pid_start_time {
-                next.degraded_since = prev.degraded_since;
-                next.degraded_last_failure_at = prev.degraded_last_failure_at;
-                next.degraded_failure_count = prev.degraded_failure_count;
-                next.degraded_reasons = prev.degraded_reasons;
-                next.degraded_reason_states = prev.degraded_reason_states;
-            } else if reason == DEGRADED_REASON_PROXY_AUTH {
-                // Preserve an uncleared `proxy_auth` episode across PID restarts
-                // (e.g. stale hook-tick environment relaunching into 407 again).
-                migrate_legacy_degraded_fields(&mut prev);
-                if let Some(prev_pa) = prev
-                    .degraded_reason_states
-                    .remove(DEGRADED_REASON_PROXY_AUTH)
-                {
-                    next.degraded_reason_states
-                        .insert(DEGRADED_REASON_PROXY_AUTH.to_string(), prev_pa);
-                }
-            }
+            // Preserve all uncleared degraded reasons across both same-PID and
+            // cross-PID writes until explicitly cleared by recovery (READY,
+            // RESUMED, SIGTERM, or terminal close). Migrating legacy fields
+            // ensures older status files without `degraded_reason_states` are
+            // carried forward intact too.
+            migrate_legacy_degraded_fields(&mut prev);
+            next.degraded_since = prev.degraded_since;
+            next.degraded_last_failure_at = prev.degraded_last_failure_at;
+            next.degraded_failure_count = prev.degraded_failure_count;
+            next.degraded_reasons = prev.degraded_reasons;
+            next.degraded_reason_states = prev.degraded_reason_states;
         }
     }
     migrate_legacy_degraded_fields(&mut next);
@@ -4534,5 +4527,149 @@ mod tests {
             .unwrap();
         assert_eq!(pa_after.since, t2);
         assert_eq!(pa_after.failure_count, 1);
+    }
+
+    #[test]
+    fn proxy_auth_cross_pid_preserves_coexisting_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + 60;
+        let t2 = t1 + 60;
+
+        // Seed PID 1000 with proxy_auth, inbox_write, and vendor_auth.
+        let mut initial_states = BTreeMap::new();
+        initial_states.insert(
+            DEGRADED_REASON_PROXY_AUTH.to_string(),
+            DegradedReasonState {
+                since: t0,
+                last_failure_at: t0,
+                failure_count: 1,
+            },
+        );
+        initial_states.insert(
+            DEGRADED_REASON_INBOX_WRITE.to_string(),
+            DegradedReasonState {
+                since: t0 + 5,
+                last_failure_at: t0 + 10,
+                failure_count: 2,
+            },
+        );
+        initial_states.insert(
+            DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            DegradedReasonState {
+                since: t0 + 7,
+                last_failure_at: t0 + 12,
+                failure_count: 1,
+            },
+        );
+        let pid1 = DaemonStatus {
+            status: "stopped".to_string(),
+            pid: 1000,
+            pid_start_time: Some(100),
+            session_id: Some("sess-cross-pid".to_string()),
+            auth_mode: None,
+            ready_at: None,
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+            degraded_since: Some(t0),
+            degraded_last_failure_at: Some(t0 + 12),
+            degraded_failure_count: 4,
+            degraded_reasons: vec![
+                DEGRADED_REASON_INBOX_WRITE.to_string(),
+                DEGRADED_REASON_PROXY_AUTH.to_string(),
+                DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            ],
+            degraded_reason_states: initial_states,
+        };
+        write_daemon_status(dir.path(), &pid1).unwrap();
+
+        let empty_status = |pid: u32, start: u64| DaemonStatus {
+            status: "stopped".to_string(),
+            pid,
+            pid_start_time: Some(start),
+            session_id: Some("sess-cross-pid".to_string()),
+            auth_mode: None,
+            ready_at: None,
+            updated_at: "2026-12-21T00:01:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+
+        // Variant 1: PID 2000 writes proxy_auth -> coexisting inbox_write & vendor_auth must survive.
+        write_daemon_status_with_degraded_reason(
+            dir.path(),
+            &empty_status(2000, 200),
+            DEGRADED_REASON_PROXY_AUTH,
+            t1,
+        )
+        .unwrap();
+        let st1 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st1.pid, 2000);
+        assert_eq!(
+            st1.degraded_reasons,
+            vec![
+                DEGRADED_REASON_INBOX_WRITE.to_string(),
+                DEGRADED_REASON_PROXY_AUTH.to_string(),
+                DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            ]
+        );
+        let pa1 = st1
+            .degraded_reason_states
+            .get(DEGRADED_REASON_PROXY_AUTH)
+            .unwrap();
+        assert_eq!(pa1.since, t0);
+        assert_eq!(pa1.last_failure_at, t1);
+        assert_eq!(pa1.failure_count, 2);
+        let iw1 = st1
+            .degraded_reason_states
+            .get(DEGRADED_REASON_INBOX_WRITE)
+            .unwrap();
+        assert_eq!(iw1.since, t0 + 5);
+        assert_eq!(iw1.failure_count, 2);
+        assert!(
+            st1.degraded_reason_states
+                .contains_key(DEGRADED_REASON_VENDOR_AUTH),
+            "legacy vendor_auth must survive cross-PID proxy_auth write"
+        );
+
+        // Variant 2: PID 3000 writes a non-proxy_auth reason (inbox_write) ->
+        // existing proxy_auth and vendor_auth must survive alongside updated inbox_write.
+        write_daemon_status_with_degraded_reason(
+            dir.path(),
+            &empty_status(3000, 300),
+            DEGRADED_REASON_INBOX_WRITE,
+            t2,
+        )
+        .unwrap();
+        let st2 = read_daemon_status(dir.path()).unwrap();
+        assert_eq!(st2.pid, 3000);
+        assert_eq!(
+            st2.degraded_reasons,
+            vec![
+                DEGRADED_REASON_INBOX_WRITE.to_string(),
+                DEGRADED_REASON_PROXY_AUTH.to_string(),
+                DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            ]
+        );
+        let pa2 = st2
+            .degraded_reason_states
+            .get(DEGRADED_REASON_PROXY_AUTH)
+            .unwrap();
+        assert_eq!(pa2.since, t0);
+        assert_eq!(pa2.failure_count, 2);
+        let iw2 = st2
+            .degraded_reason_states
+            .get(DEGRADED_REASON_INBOX_WRITE)
+            .unwrap();
+        assert_eq!(iw2.since, t0 + 5);
+        assert_eq!(iw2.last_failure_at, t2);
+        assert_eq!(iw2.failure_count, 3);
+        assert!(
+            st2.degraded_reason_states
+                .contains_key(DEGRADED_REASON_VENDOR_AUTH),
+            "vendor_auth must survive cross-PID non-proxy_auth write"
+        );
     }
 }
