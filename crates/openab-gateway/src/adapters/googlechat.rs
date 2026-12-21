@@ -264,6 +264,7 @@ impl GoogleChatJwtVerifier {
         validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[GOOGLE_CHAT_ISSUER]);
         validation.validate_exp = true;
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
         let token_data = decode::<serde_json::Value>(token, &decoding_key, &validation)
             .map_err(|e| format!("JWT validation failed: {e}"))?;
@@ -4117,5 +4118,111 @@ mod tests {
         assert_eq!(envelope.user.unwrap().name, "users/123");
         assert!(envelope.space.is_some());
         assert_eq!(envelope.space.unwrap().name, "spaces/AAAA");
+    }
+
+    // --- GoogleChatJwtVerifier required spec claims ---
+
+    const TEST_JWT_KID: &str = "test-kid";
+    const TEST_JWT_AUDIENCE: &str = "https://example.com/googlechat";
+    const TEST_JWT_RSA_N: &str = "tM9TtgaXgB2-26pkWJze9WdqGYGxVwRylFO3NU-qToSCPk7yuUQI6_mNqqnE7NJBXcYuhWGiR4ndGA69B4uBJ3hBiIKaPYYIzCVXxGTL3QAZ73ErcdSzi5HMbCubmQrOXhD8TulgtSmqKu9hLIQPIdewyMe7xkhgJwgtSQkY_ZvxG3F-NqJ6y3LjQOFUMP63IzoG3ILoK58bs6TwtxM08U654dKBTvcF0vd-bhWsMvM36OCAzGa72y9fM7woanBrHkhabQWhZt07lQkG8fOS8RFaW6RZtlYsLhOzbqhS3CrXt0Fv2KNjGAJGxJ3faDm5ALDTHcOCFFNL3_snvbQ_KQ";
+    const TEST_JWT_RSA_E: &str = "AQAB";
+
+    async fn verifier_with_test_jwks() -> GoogleChatJwtVerifier {
+        let verifier = GoogleChatJwtVerifier::new(TEST_JWT_AUDIENCE.into());
+        let key = JwkKey {
+            kid: Some(TEST_JWT_KID.into()),
+            n: TEST_JWT_RSA_N.into(),
+            e: TEST_JWT_RSA_E.into(),
+            kty: "RSA".into(),
+        };
+        *verifier.jwks_cache.write().await = Some((vec![key], Instant::now()));
+        verifier
+    }
+
+    fn sign_test_googlechat_jwt(claims: serde_json::Value) -> String {
+        let pem = include_bytes!("../../testdata/lineworks_test_key.pem");
+        let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap();
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some(TEST_JWT_KID.into());
+        let token = jsonwebtoken::encode(&header, &claims, &encoding_key).unwrap();
+        format!("Bearer {token}")
+    }
+
+    fn test_future_exp() -> i64 {
+        chrono::Utc::now().timestamp() + 3600
+    }
+
+    #[tokio::test]
+    async fn jwt_accepts_valid_token_with_required_claims() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "iss": GOOGLE_CHAT_ISSUER,
+            "aud": TEST_JWT_AUDIENCE,
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_iss() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "aud": TEST_JWT_AUDIENCE,
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_aud() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "iss": GOOGLE_CHAT_ISSUER,
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_iss_and_aud() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_wrong_iss() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "iss": "https://wrong.example.com",
+            "aud": TEST_JWT_AUDIENCE,
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_wrong_aud() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "iss": GOOGLE_CHAT_ISSUER,
+            "aud": "https://wrong.example.com/googlechat",
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
     }
 }
