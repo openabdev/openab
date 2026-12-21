@@ -148,8 +148,3 @@ whether the contract is safe or sufficient.
 A maintainer may apply the `review-contract-exempt` label to generated,
 emergency, or otherwise exceptional PRs. The reason should be documented in the
 PR. Exemption is an auditable maintainer decision, not an author opt-out.
-
-Automated dependency-update PRs authored by `dependabot[bot]`
-(`pull_request.user.login == "dependabot[bot]"`) are also automatically
-exempted from the Review Contract body check so Dependabot PRs do not fail
-validation before maintainer triage.
