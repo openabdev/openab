@@ -1,7 +1,7 @@
 //! Daemon-supervision tick for `oab-client hook-check` (#1725 / #1726).
 
 use crate::client_config::{assemble_daemon_args, load_client_config};
-use crate::gateway::read_daemon_status;
+use crate::gateway::{read_daemon_status, DEGRADED_REASON_PROXY_AUTH};
 use crate::hook::{evaluate_hook_at, HookDecision};
 use crate::inbox::{ensure_state_dir, now_ms};
 use crate::lock::{daemon_lock_path, probe_lock_info, DAEMON_LOCK_FILE};
@@ -560,6 +560,30 @@ where
     )
 }
 
+/// Check whether `daemon_status.json` records a non-retriable `proxy_auth`
+/// degraded state (e.g. after the daemon exited on HTTP CONNECT 407).
+fn read_proxy_auth_degraded(state_dir: &Path) -> (bool, Option<u64>) {
+    let Some(st) = read_daemon_status(state_dir) else {
+        return (false, None);
+    };
+    if let Some(rs) = st.degraded_reason_states.get(DEGRADED_REASON_PROXY_AUTH) {
+        let since = if rs.since > 0 {
+            Some(rs.since)
+        } else {
+            st.degraded_since
+        };
+        return (true, since);
+    }
+    if st
+        .degraded_reasons
+        .iter()
+        .any(|r| r == DEGRADED_REASON_PROXY_AUTH)
+    {
+        return (true, st.degraded_since);
+    }
+    (false, None)
+}
+
 /// Evaluate whether a healthy daemon has sustained, repeated degradation
 /// spanning at least `degraded_threshold_secs`.
 ///
@@ -806,6 +830,14 @@ where
     let exit_code = verdict.exit_code();
 
     let final_daemon_healthy = daemon_healthy || verdict == SupervisionVerdict::Repaired;
+    if !final_daemon_healthy && !degraded {
+        let (is_proxy_auth, pa_since) = read_proxy_auth_degraded(state_dir);
+        if is_proxy_auth {
+            degraded = true;
+            degraded_since = pa_since;
+            degraded_reasons = vec![DEGRADED_REASON_PROXY_AUTH.to_string()];
+        }
+    }
     Ok(CombinedHookVerdict {
         verdict,
         exit_code,
