@@ -143,6 +143,10 @@ jobs:
   release:
     needs: [resolve, bundle]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -153,6 +157,14 @@ jobs:
 
       - name: List artifacts
         run: ls -lh artifacts/
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/utils-x86_64.tar.gz
+            artifacts/utils-aarch64.tar.gz
+          create-storage-record: false
 
       - name: Upload to GitHub Release
         env:

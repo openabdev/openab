@@ -168,6 +168,7 @@ jobs:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
       - name: Export digest
         if: inputs.dry_run != true
@@ -195,6 +196,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download digests
         uses: actions/download-artifact@v4
@@ -227,6 +230,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create manifest list
+        id: merge
         env:
           VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
           AGENT: ${{ matrix.agent }}
@@ -243,6 +247,21 @@ jobs:
             -t "${IMAGE}:beta-${AGENT}" \
             -t "${IMAGE}:${SHORT_SHA}-${AGENT}" \
             ${DIGESTS}
+
+          INDEX_DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:${VERSION}-${AGENT}")
+          if [[ ! "$INDEX_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unexpected index digest for ${IMAGE}:${VERSION}-${AGENT}: '${INDEX_DIGEST}'"
+            exit 1
+          fi
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest multi-arch index provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Summary
         env:
@@ -265,6 +284,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
         with:
@@ -293,6 +314,7 @@ jobs:
           echo "prerelease_version=${PRERELEASE_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Verify and promote to stable tags
+        id: promote
         env:
           PRERELEASE_VERSION: ${{ steps.find-prerelease.outputs.prerelease_version }}
           CHART_VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
@@ -312,6 +334,21 @@ jobs:
             -t "${IMAGE}:${MAJOR_MINOR}-${AGENT}" \
             -t "${IMAGE}:stable-${AGENT}" \
             "${IMAGE}:${PRERELEASE_VERSION}-${AGENT}"
+
+          INDEX_DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:${CHART_VERSION}-${AGENT}")
+          if [[ ! "$INDEX_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unexpected index digest for ${IMAGE}:${CHART_VERSION}-${AGENT}: '${INDEX_DIGEST}'"
+            exit 1
+          fi
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest promoted multi-arch index provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.promote.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Summary
         env:

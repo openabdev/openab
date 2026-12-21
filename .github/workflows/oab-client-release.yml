@@ -251,6 +251,7 @@ jobs:
           subject-path: |
             release-assets/oab-client-*.tar.gz
             release-assets/SHA256SUMS
+          create-storage-record: false
 
       - name: Publish GitHub Release
         env:

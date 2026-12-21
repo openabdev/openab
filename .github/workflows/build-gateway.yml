@@ -75,6 +75,7 @@ jobs:
           subject-name: ${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
       - name: Export digest
         if: inputs.dry_run != true
@@ -99,6 +100,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
     steps:
       - name: Resolve tag
         id: tag
@@ -126,6 +129,7 @@ jobs:
           merge-multiple: true
 
       - name: Create multi-arch manifest
+        id: merge
         env:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
@@ -135,6 +139,20 @@ jobs:
             -t "${IMAGE_NAME}:v${VERSION}" \
             -t "${IMAGE_NAME}:latest" \
             $(printf "${IMAGE_NAME}@sha256:%s " *)
+          INDEX_DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_NAME}:${VERSION}")
+          if [[ ! "$INDEX_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unexpected index digest for ${IMAGE_NAME}:${VERSION}: '${INDEX_DIGEST}'"
+            exit 1
+          fi
+          echo "digest=${INDEX_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest multi-arch index provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
 
   release:
     needs: [build, merge]
