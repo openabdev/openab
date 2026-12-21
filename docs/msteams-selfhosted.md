@@ -215,7 +215,7 @@ services:
       - 8080:8080
 
   openab:
-    image: ghcr.io/openabdev/openab:latest
+    image: ghcr.io/openabdev/openab:stable-kiro
     container_name: openab
     volumes:
       - ./config.toml:/etc/openab/config.toml

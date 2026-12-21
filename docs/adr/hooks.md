@@ -21,7 +21,7 @@ When an OpenAB pod starts, the agent CLI needs more than just the binary — it 
 Operators build their own image layering content on top of the base openab image:
 
 ```dockerfile
-FROM ghcr.io/openabdev/openab:latest
+FROM ghcr.io/openabdev/openab:stable-kiro
 COPY AGENTS.md /home/node/AGENTS.md
 COPY bin/ /home/node/bin/
 COPY .kiro/ /home/node/.kiro/

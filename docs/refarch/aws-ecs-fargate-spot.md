@@ -155,7 +155,7 @@ metadata:
   name: openab-mybot
   cluster: openab
 spec:
-  image: ghcr.io/openabdev/openab:latest
+  image: ghcr.io/openabdev/openab:stable-kiro
   cpu: "256"
   memory: "512"
   arch: ARM64
@@ -304,7 +304,7 @@ Register a task definition with three containers:
 | Container | Image | Role | Essential |
 |-----------|-------|------|-----------|
 | `s3-restore` | `amazon/aws-cli` | Pull auth from S3 + `chown 1000:1000` | No (init) |
-| `openab` | `ghcr.io/openabdev/openab:latest` | Main bot process | Yes |
+| `openab` | `ghcr.io/openabdev/openab:stable-kiro` | Main bot process | Yes |
 | `s3-sync` | `amazon/aws-cli` | Push auth to S3 every 5 min | No (sidecar) |
 
 Key settings:
