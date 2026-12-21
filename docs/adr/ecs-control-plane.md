@@ -164,7 +164,7 @@ spec:
     cpu: 512
     memory: 1024
     taskDefinition:
-      image: ghcr.io/openabdev/openab:latest
+      image: ghcr.io/openabdev/openab:stable-kiro
     networking:
       subnets: [subnet-abc, subnet-def]
       securityGroups: [sg-oab]

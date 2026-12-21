@@ -368,7 +368,7 @@ agents:
   "containerDefinitions": [
     {
       "name": "openab",
-      "image": "ghcr.io/openabdev/openab:latest",
+      "image": "ghcr.io/openabdev/openab:stable-kiro",
       "environment": [
         { "name": "STATE_BUCKET", "value": "my-openab-state" },
         { "name": "OPENAB_AGENT_NAME", "value": "bot1" }
