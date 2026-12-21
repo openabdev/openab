@@ -27,11 +27,10 @@ use oauth2::{
     TokenResponse, TokenUrl,
 };
 use rmcp::model::{
-    ClientInfo, CreateElicitationRequestParams, CreateElicitationResult,
-    CreateMessageRequestParams, CreateMessageResult, ElicitationAction, ElicitationCapability,
-    ErrorData, FormElicitationCapability, ListRootsResult, LoggingLevel,
-    LoggingMessageNotificationParam, Root, RootsCapabilities, SamplingCapability,
-    SetLevelRequestParams,
+    ClientInfo, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams, ElicitResult,
+    ElicitationAction, ElicitationCapability, ErrorData, FormElicitationCapability,
+    ListRootsResult, LoggingLevel, LoggingMessageNotificationParam, Root, RootsCapabilities,
+    SamplingCapability, SetLevelRequestParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -143,7 +142,7 @@ impl ClientHandler for OpenabClientHandler {
         // `notifications/roots/list_changed` (spec rows 363-384). Everything
         // else stays at the SDK default, byte-identical to the prior posture.
         let mut info = ClientInfo::default();
-        info.capabilities.roots = Some(RootsCapabilities { list_changed: None });
+        info.capabilities.roots = Some(RootsCapabilities::default());
         // Advertise `sampling` only when an LLM provider is configured — the
         // capability is a promise we can actually serve `create_message`. No
         // `tools` sub-capability: text-only baseline (`sampling.tools` is a
@@ -158,12 +157,10 @@ impl ClientHandler for OpenabClientHandler {
         // schema to the host UI and do not validate the reply ourselves (spec
         // §1, row 439).
         if self.host_bridge.is_some() {
-            info.capabilities.elicitation = Some(ElicitationCapability {
-                form: Some(FormElicitationCapability {
-                    schema_validation: Some(false),
-                }),
-                url: None,
-            });
+            info.capabilities.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new().with_schema_validation(false)),
+            );
         }
         info
     }
@@ -181,10 +178,9 @@ impl ClientHandler for OpenabClientHandler {
     #[allow(clippy::manual_async_fn)]
     fn create_elicitation(
         &self,
-        request: CreateElicitationRequestParams,
+        request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
-    ) -> impl std::future::Future<Output = Result<CreateElicitationResult, ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<ElicitResult, ErrorData>> + Send + '_ {
         async move {
             // Headless / pre-bridge: `get_info` advertised no `elicitation`
             // capability at all, so any inbound `elicitation/create` is a
@@ -200,14 +196,20 @@ impl ClientHandler for OpenabClientHandler {
             // mode we did not declare → -32602 (spec rows 416/439); a compliant
             // server never sends it (row 417).
             let (message, requested_schema) = match request {
-                CreateElicitationRequestParams::FormElicitationParams {
+                ElicitRequestParams::FormElicitationParams {
                     message,
                     requested_schema,
                     ..
                 } => (message, requested_schema),
-                CreateElicitationRequestParams::UrlElicitationParams { .. } => {
+                ElicitRequestParams::UrlElicitationParams { .. } => {
                     return Err(ErrorData::invalid_params(
                         "url elicitation mode not declared",
+                        None,
+                    ));
+                }
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "unsupported elicitation mode",
                         None,
                     ));
                 }
@@ -224,7 +226,7 @@ impl ClientHandler for OpenabClientHandler {
                 // (channel closed / host can't answer / method unknown). Degrade
                 // to decline so the server's operation continues (row 477)
                 // instead of failing the whole tool call.
-                Err(_) => Ok(CreateElicitationResult::new(ElicitationAction::Decline)),
+                Err(_) => Ok(ElicitResult::new(ElicitationAction::Decline)),
             }
         }
     }
@@ -275,7 +277,7 @@ impl ClientHandler for OpenabClientHandler {
         let server = context
             .peer
             .peer_info()
-            .map(|i| i.server_info.name.clone())
+            .and_then(|i| i.server_info.as_ref().map(|s| s.name.clone()))
             .unwrap_or_else(|| "<unknown>".to_string());
         let logger = params.logger.clone().unwrap_or_default();
 
@@ -1015,8 +1017,9 @@ impl McpRuntimeManager {
         let authorize_url = {
             let mut mgr = client.auth_manager.lock().await;
             let metadata = mgr
-                .discover_metadata()
+                .resolve_metadata()
                 .await
+                .map(|r| r.metadata)
                 .map_err(|e| anyhow!("mcp server {name:?} oauth discovery failed: {e}"))?;
             // A4 (PKCE S256 hard-check): rmcp only *warns* when the AS advertises
             // PKCE methods without S256. Reject outright so we never proceed with
@@ -1765,16 +1768,16 @@ impl Drop for InFlightGuard {
 }
 
 /// Map a host reply to our `session/request_input` elicitation request into a
-/// `CreateElicitationResult`. The host returns `{ action, content }`; a missing
+/// `ElicitResult`. The host returns `{ action, content }`; a missing
 /// or unrecognized `action` defaults to `accept` when `content` is present (so a
 /// bare content object is treated as an acceptance). `decline` / `cancel` carry
 /// no content per the elicitation result shape.
-fn elicitation_result_from_reply(reply: &serde_json::Value) -> CreateElicitationResult {
+fn elicitation_result_from_reply(reply: &serde_json::Value) -> ElicitResult {
     match reply.get("action").and_then(|a| a.as_str()) {
-        Some("decline") => CreateElicitationResult::new(ElicitationAction::Decline),
-        Some("cancel") => CreateElicitationResult::new(ElicitationAction::Cancel),
+        Some("decline") => ElicitResult::new(ElicitationAction::Decline),
+        Some("cancel") => ElicitResult::new(ElicitationAction::Cancel),
         _ => {
-            let mut result = CreateElicitationResult::new(ElicitationAction::Accept);
+            let mut result = ElicitResult::new(ElicitationAction::Accept);
             if let Some(content) = reply.get("content") {
                 result = result.with_content(content.clone());
             }
@@ -2343,7 +2346,6 @@ mod tests {
             caps.elicitation.is_none(),
             "no host bridge (Default handler) → must not advertise elicitation"
         );
-        assert!(caps.tasks.is_none(), "must not advertise tasks");
     }
 
     #[test]

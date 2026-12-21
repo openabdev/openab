@@ -10,7 +10,6 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use rmcp::model::{
     CallToolRequest, ClientRequest, ListToolsRequest, PaginatedRequestParams, ServerResult,
-    TaskSupport,
 };
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::StreamableHttpError;
@@ -199,30 +198,13 @@ async fn call_tool(
     ensure_tools_capability(&peer, server)
         .with_context(|| format!("call_tool {tool:?} on {server:?}"))?;
     // Look up the tool definition once (served from the per-server tools cache,
-    // row 503, when warm — normally no extra `tools/list` round-trip) and use it
-    // for both pre-flight guards below. Both reject before any wire traffic, so
-    // neither must touch the circuit breaker.
+    // row 503, when warm — normally no extra `tools/list` round-trip) for the
+    // input-schema pre-flight guard below. Rejects before any wire traffic so
+    // it never touches the circuit breaker.
+    // Note: rmcp 3.x removed `Tool::execution` / `TaskSupport` (SEP-2663 moved
+    // task execution to `CallToolResponse::Task`).
     let tools = fetch_tools(manager, server).await?;
     let tool_def = tools.iter().find(|t| t.name.as_ref() == tool);
-    // Guard 1 — taskSupport == "required": the MCP spec mandates such tools be
-    // driven through the `tasks` augmentation flow, which openab-agent does not
-    // implement. Reject so the LLM gets a clear reason instead of a server-side
-    // protocol error (rows 492/289).
-    if tool_def.map(|t| t.task_support()) == Some(TaskSupport::Required) {
-        tracing::info!(
-            target: "mcp.audit",
-            server,
-            tool,
-            args_sha256 = %args_sha256,
-            duration_ms = started.elapsed().as_millis() as u64,
-            outcome = "refused",
-            is_error = true,
-            "mcp call_tool exit"
-        );
-        return Err(anyhow!(
-            "tool {tool:?} on {server:?} declares taskSupport=\"required\"; openab-agent does not implement the MCP tasks augmentation flow, so this tool cannot be invoked"
-        ));
-    }
     // Guard 2 — validate arguments against the tool's declared `inputSchema`
     // using the schema's own JSON Schema dialect (MCP rows 19-20). A dialect the
     // validator cannot compile, or arguments that violate a compilable schema,
@@ -494,30 +476,10 @@ fn tool_summary(t: &rmcp::model::Tool) -> Value {
             map.insert("annotations".into(), Value::Object(a));
         }
     }
-    let support = t.task_support();
-    let ts = serde_json::to_value(support).unwrap_or(Value::String("forbidden".into()));
-    map.insert("task_support".into(), ts);
-    // Only genuine hard-blocks — ones the `call` path actually refuses — set
-    // `available:false`. A tool's `$schema` dialect is NOT reflected here: any
-    // dialect the validator can compile (draft-07, 2020-12, …) is honoured at
-    // the `call` path via `validate_args`, and a dialect it cannot compile is
-    // reported only when the tool is actually invoked. Surfacing dialect detail
-    // in the LLM-facing summary previously made models decline callable tools
-    // (exa/fs draft-07, 2026-06-05), so it stays out of this view.
-    let mut blocking: Vec<String> = Vec::new();
-    if support == TaskSupport::Required {
-        // We do not implement the MCP `tasks` augmentation flow, so a tool that
-        // *requires* it cannot be invoked (rows 289/617). The `call` path
-        // enforces the same refusal.
-        blocking.push("requires task augmentation (not implemented)".into());
-    }
-    if !blocking.is_empty() {
-        map.insert("available".into(), Value::Bool(false));
-        map.insert(
-            "unavailable_reason".into(),
-            Value::String(blocking.join("; ")),
-        );
-    }
+    // rmcp 3.x removed `Tool::execution` / `TaskSupport` (SEP-2663 moved task
+    // execution to `CallToolResponse::Task`). Keep `"task_support": "forbidden"`
+    // in the summary JSON for backward compatibility.
+    map.insert("task_support".into(), Value::String("forbidden".into()));
     Value::Object(map)
 }
 
@@ -735,23 +697,13 @@ mod tests {
     }
 
     #[test]
-    fn tool_summary_marks_required_task_support_unavailable() {
-        use rmcp::model::{Tool, ToolExecution};
+    fn tool_summary_defaults_task_support_forbidden() {
+        use rmcp::model::Tool;
         use std::sync::Arc;
         let schema = Arc::new(serde_json::Map::new());
 
-        let required = Tool::new("planner", "long task", schema.clone())
-            .with_execution(ToolExecution::new().with_task_support(TaskSupport::Required));
-        let v = tool_summary(&required);
-        assert_eq!(v["task_support"], Value::String("required".into()));
-        assert_eq!(v["available"], Value::Bool(false));
-        assert_eq!(
-            v["unavailable_reason"],
-            Value::String("requires task augmentation (not implemented)".into())
-        );
-
-        // No execution metadata => defaults to forbidden and stays available
-        // (no diagnostic fields added).
+        // rmcp 3.x removed `Tool::execution` / `TaskSupport`; summary keeps
+        // `"task_support": "forbidden"` and omits diagnostic fields.
         let plain = Tool::new("echo", "echoes", schema);
         let v2 = tool_summary(&plain);
         assert_eq!(v2["task_support"], Value::String("forbidden".into()));

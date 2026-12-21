@@ -37,8 +37,8 @@ use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B6
 use base64::Engine as _;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::CredentialStore as _;
@@ -675,7 +675,7 @@ impl ServerHandler for GmailNative {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let empty = Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
         let outcome = match request.name.as_ref() {
@@ -695,10 +695,14 @@ impl ServerHandler for GmailNative {
             }
         };
         Ok(match outcome {
-            Ok(v) => CallToolResult::success(vec![Content::text(
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
-            )]),
-            Err(e) => CallToolResult::error(vec![Content::text(redact_secrets(&format!("{e:#}")))]),
+            )])
+            .into(),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(redact_secrets(&format!("{e:#}")))])
+                    .into()
+            }
         })
     }
 }
