@@ -32,7 +32,7 @@ tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.22", optional = true }
 tokio-rustls = { version = "0.25", optional = true }
 webpki-roots = { version = "0.26", optional = true }
-cron = "0.16.0"
+cron = "0.17.0"
 chrono = { version = "0.4.44", features = ["serde"] }
 chrono-tz = "0.10.4"
 emojis = "0.8"
