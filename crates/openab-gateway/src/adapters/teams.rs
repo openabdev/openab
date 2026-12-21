@@ -304,6 +304,7 @@ impl TeamsAdapter {
         validation.validate_aud = true;
         validation.validate_exp = true;
         validation.validate_nbf = false;
+        validation.set_required_spec_claims(&["exp", "iss", "aud"]);
 
         let token_data = decode::<serde_json::Value>(token, &decoding_key, &validation)?;
 
@@ -808,6 +809,118 @@ mod tests {
         let activity = make_activity_with_tenant(Some("t1"));
         let result = adapter.validate_jwt("Bearer not.a.valid.jwt", &activity).await;
         assert!(result.is_err());
+    }
+
+    // --- validate_jwt required spec claims ---
+
+    const TEST_RSA_KID: &str = "test-kid";
+    const TEST_RSA_N: &str = "tM9TtgaXgB2-26pkWJze9WdqGYGxVwRylFO3NU-qToSCPk7yuUQI6_mNqqnE7NJBXcYuhWGiR4ndGA69B4uBJ3hBiIKaPYYIzCVXxGTL3QAZ73ErcdSzi5HMbCubmQrOXhD8TulgtSmqKu9hLIQPIdewyMe7xkhgJwgtSQkY_ZvxG3F-NqJ6y3LjQOFUMP63IzoG3ILoK58bs6TwtxM08U654dKBTvcF0vd-bhWsMvM36OCAzGa72y9fM7woanBrHkhabQWhZt07lQkG8fOS8RFaW6RZtlYsLhOzbqhS3CrXt0Fv2KNjGAJGxJ3faDm5ALDTHcOCFFNL3_snvbQ_KQ";
+    const TEST_RSA_E: &str = "AQAB";
+
+    async fn adapter_with_test_jwks() -> TeamsAdapter {
+        let adapter = TeamsAdapter::new(make_config(vec![]));
+        let key = JwkKey {
+            kid: Some(TEST_RSA_KID.into()),
+            n: TEST_RSA_N.into(),
+            e: TEST_RSA_E.into(),
+            kty: "RSA".into(),
+            endorsements: vec!["msteams".into()],
+        };
+        *adapter.jwks_cache.write().await = Some((vec![key], std::time::Instant::now()));
+        adapter
+    }
+
+    fn sign_test_teams_jwt(claims: serde_json::Value) -> String {
+        let pem = include_bytes!("../../testdata/lineworks_test_key.pem");
+        let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(pem).unwrap();
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some(TEST_RSA_KID.into());
+        let token = jsonwebtoken::encode(&header, &claims, &encoding_key).unwrap();
+        format!("Bearer {token}")
+    }
+
+    fn future_exp() -> i64 {
+        chrono::Utc::now().timestamp() + 3600
+    }
+
+    #[tokio::test]
+    async fn jwt_accepts_valid_token_with_required_claims() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "test-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_iss() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "aud": "test-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_aud() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_missing_iss_and_aud() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_wrong_iss() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://wrong.example.com",
+            "aud": "test-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_wrong_aud() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "wrong-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
     }
 
     // --- Activity deserialization ---
