@@ -436,6 +436,47 @@ fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStat
     write_daemon_status(state_dir, &next)
 }
 
+/// Atomically write `status` while preserving prior degraded episode fields
+/// for the same daemon identity `(pid, pid_start_time)` and recording `reason`
+/// under a single `daemon_status.lock` hold.
+fn write_daemon_status_with_degraded_reason(
+    state_dir: &Path,
+    status: &DaemonStatus,
+    reason: &str,
+    now_secs: u64,
+) -> Result<()> {
+    let _lock = DaemonStatusLockGuard::acquire(state_dir)?;
+    let mut next = status.clone();
+    if next.degraded_since.is_none()
+        && next.degraded_reasons.is_empty()
+        && next.degraded_reason_states.is_empty()
+    {
+        if let Some(prev) = read_daemon_status(state_dir) {
+            if prev.pid == next.pid && prev.pid_start_time == next.pid_start_time {
+                next.degraded_since = prev.degraded_since;
+                next.degraded_last_failure_at = prev.degraded_last_failure_at;
+                next.degraded_failure_count = prev.degraded_failure_count;
+                next.degraded_reasons = prev.degraded_reasons;
+                next.degraded_reason_states = prev.degraded_reason_states;
+            }
+        }
+    }
+    migrate_legacy_degraded_fields(&mut next);
+    next.degraded_reason_states
+        .entry(reason.to_string())
+        .and_modify(|s| {
+            s.last_failure_at = s.last_failure_at.max(now_secs);
+            s.failure_count = s.failure_count.saturating_add(1);
+        })
+        .or_insert(DegradedReasonState {
+            since: now_secs,
+            last_failure_at: now_secs,
+            failure_count: 1,
+        });
+    recompute_degraded_summary(&mut next);
+    write_daemon_status(state_dir, &next)
+}
+
 /// Record a named degraded subsystem failure in `daemon_status.json`.
 ///
 /// - No-op if `daemon_status.json` does not exist (never fabricates a status file).
@@ -1192,7 +1233,8 @@ pub(crate) async fn run_daemon_inner(
                     .flush_if_dirty(&cfg.state_dir, &state, &inbox)
                     .await;
                 last_seen.flush_if_dirty(&cfg.state_dir);
-                let _ = write_daemon_status_preserving_degraded(
+                let now_secs = Utc::now().timestamp().max(0) as u64;
+                let _ = write_daemon_status_with_degraded_reason(
                     &cfg.state_dir,
                     &DaemonStatus {
                         status: "stopped".to_string(),
@@ -1208,10 +1250,6 @@ pub(crate) async fn run_daemon_inner(
                         degraded_reasons: Vec::new(),
                         degraded_reason_states: BTreeMap::new(),
                     },
-                );
-                let now_secs = Utc::now().timestamp().max(0) as u64;
-                let _ = record_daemon_degraded_reason(
-                    &cfg.state_dir,
                     DEGRADED_REASON_PROXY_AUTH,
                     now_secs,
                 );

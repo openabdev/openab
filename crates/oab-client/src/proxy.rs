@@ -531,11 +531,19 @@ async fn connect_tunnel_with_timeout(
             }
             let header_text = String::from_utf8_lossy(&header);
             let status_line = header_text.lines().next().unwrap_or("").to_string();
-            let status: u16 = status_line
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let status: u16 = {
+                let mut parts = status_line.split_whitespace();
+                let version = parts.next().unwrap_or("");
+                let status_tok = parts.next().unwrap_or("");
+                if version.starts_with("HTTP/")
+                    && status_tok.len() == 3
+                    && status_tok.bytes().all(|b| b.is_ascii_digit())
+                {
+                    status_tok.parse().unwrap_or(0)
+                } else {
+                    0
+                }
+            };
             match status {
                 100..=199 => continue,
                 200..=299 => return anyhow::Ok(()),
@@ -1000,6 +1008,50 @@ mod tests {
         assert!(
             format!("{err}").contains("proxy closed the connection"),
             "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_rejects_malformed_0407_status_without_proxy_auth_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"HTTP/1.1 0407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<ProxyAuthError>().is_none(),
+            "malformed HTTP/1.1 0407 must not be classified as ProxyAuthError: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_rejects_bogus_version_407_without_proxy_auth_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await.unwrap();
+            sock.write_all(b"BOGUS 407 Proxy Authentication Required\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let proxy = ProxyConfig::parse(&format!("http://{proxy_addr}")).unwrap();
+        let err = connect_tunnel(&proxy, "gateway.discord.gg", 443)
+            .await
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<ProxyAuthError>().is_none(),
+            "malformed BOGUS 407 must not be classified as ProxyAuthError: {err}"
         );
     }
 }
