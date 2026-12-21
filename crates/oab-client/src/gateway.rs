@@ -4198,8 +4198,7 @@ mod tests {
             // Wait until daemon writes READY status and persists gateway_session.json.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             while tokio::time::Instant::now() < deadline {
-                let ready = read_daemon_status(&status_dir)
-                    .is_some_and(|st| st.status == "ready");
+                let ready = read_daemon_status(&status_dir).is_some_and(|st| st.status == "ready");
                 let saved = load_gateway_session(&status_dir)
                     .is_some_and(|s| s.session_id == "sess-rotate-1");
                 if ready && saved {
@@ -4297,7 +4296,8 @@ mod tests {
         let st = read_daemon_status(&state_dir).expect("daemon_status.json must exist");
         assert_eq!(st.status, "stopped", "ready status must be cleared on 407");
         assert!(
-            st.degraded_reasons.contains(&DEGRADED_REASON_PROXY_AUTH.to_string()),
+            st.degraded_reasons
+                .contains(&DEGRADED_REASON_PROXY_AUTH.to_string()),
             "expected proxy_auth in degraded_reasons, got {:?}",
             st.degraded_reasons
         );
@@ -4443,7 +4443,10 @@ mod tests {
             .unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         let _ = shutdown_tx.send(Some("SIGTERM"));
-        daemon_task.await.unwrap().expect("clean shutdown after READY");
+        daemon_task
+            .await
+            .unwrap()
+            .expect("clean shutdown after READY");
 
         let _ = gw_task.await;
         let _ = proxy_task.await;

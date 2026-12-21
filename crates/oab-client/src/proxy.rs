@@ -983,7 +983,10 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("407"), "{msg}");
         assert!(msg.contains("Proxy Authentication Required"), "{msg}");
-        assert!(!msg.contains("cred"), "must never leak proxy credential: {msg}");
+        assert!(
+            !msg.contains("cred"),
+            "must never leak proxy credential: {msg}"
+        );
     }
 
     #[tokio::test]
