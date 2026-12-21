@@ -164,6 +164,7 @@ spec:
     cpu: 512
     memory: 1024
     taskDefinition:
+      # Agent images are variant-specific (see docs/image-tags.md); non-kiro backends override below.
       image: ghcr.io/openabdev/openab:stable-kiro
     networking:
       subnets: [subnet-abc, subnet-def]
@@ -179,22 +180,29 @@ spec:
       config: { agent: { backend: kiro } }
     - name: codex-01
       config: { agent: { backend: codex } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-codex }
       cpu: 1024
       memory: 2048               # override defaults
     - name: codex-02
       config: { agent: { backend: codex } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-codex }
       cpu: 1024
       memory: 2048
     - name: gemini-01
       config: { agent: { backend: gemini } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-gemini }
     - name: gemini-02
       config: { agent: { backend: gemini } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-gemini }
     - name: gemini-03
       config: { agent: { backend: gemini } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-gemini }
     - name: gemini-04
       config: { agent: { backend: gemini } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-gemini }
     - name: gemini-05
       config: { agent: { backend: gemini } }
+      taskDefinition: { image: ghcr.io/openabdev/openab:stable-gemini }
 ```
 
 ### Discord Bot Provisioning Flow
