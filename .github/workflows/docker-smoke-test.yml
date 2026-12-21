@@ -16,6 +16,9 @@ on:
       - '.github/workflows/nightly-build.yml'
       - '.github/workflows/docker-smoke-test.yml'
 
+permissions:
+  contents: read
+
 concurrency:
   group: smoke-test-${{ github.event.pull_request.number }}
   cancel-in-progress: true
@@ -44,7 +47,7 @@ jobs:
           - { dockerfile: openshell/Dockerfile, suffix: "-native-sandbox", agent: "openab-agent", agent_args: "", build_args: "" }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Build image
         run: docker build ${{ matrix.variant.build_args }} -t openab-test${{ matrix.variant.suffix }} -f ${{ matrix.variant.dockerfile }} .
@@ -238,7 +241,7 @@ jobs:
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Validate package and legacy pin parity
         shell: bash

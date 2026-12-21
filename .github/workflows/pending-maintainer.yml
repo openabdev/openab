@@ -9,6 +9,9 @@ on:
     types: [submitted]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-pending:
     # Fork guard: pull_request_review on a fork PR gets a read-only GITHUB_TOKEN,
@@ -27,7 +30,7 @@ jobs:
       issues: write
       checks: read
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const MAINTAINER = 'pending-maintainer';

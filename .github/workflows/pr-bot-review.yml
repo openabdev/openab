@@ -19,16 +19,17 @@ concurrency:
   group: pr-review-poller-${{ github.event_name == 'issue_comment' && github.event.issue.number || 'poll' }}
   cancel-in-progress: true
 
-permissions:
-  statuses: write
-  issues: write
-  # write needed for the 👀 ack reaction on /review comments — reactions on
-  # PR comments are pull-request scope (403 with read-only)
-  pull-requests: write
+permissions: {}
 
 jobs:
   poll-and-review:
     runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+      issues: write
+      # write needed for the 👀 ack reaction on /review comments — reactions on
+      # PR comments are pull-request scope (403 with read-only)
+      pull-requests: write
     timeout-minutes: 5
     # On pull_request events from forks, GITHUB_TOKEN is read-only, so writing
     # the commit status 403s and the run fails. Skip the event-driven path for
