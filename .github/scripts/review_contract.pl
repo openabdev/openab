@@ -17,6 +17,7 @@ our @SECTION_HEADINGS = (
 );
 our @REQUIRED_HEADINGS = ($CONTRACT_TITLE, @SECTION_HEADINGS);
 our $EXEMPT_LABEL = 'review-contract-exempt';
+our $EXEMPT_BOT = 'dependabot[bot]';
 
 sub _trim {
     my ($value) = @_;
@@ -138,10 +139,19 @@ sub load_event {
     my $pr = ref $payload->{pull_request} eq 'HASH' ? $payload->{pull_request} : {};
     my $body = defined $pr->{body} ? $pr->{body} : '';
     my $labels = ref $pr->{labels} eq 'ARRAY' ? $pr->{labels} : [];
-    my $exempt = grep {
+    my $label_exempt = grep {
         ref $_ eq 'HASH' && defined $_->{name} && $_->{name} eq $EXEMPT_LABEL
     } @$labels;
-    return ($body, $exempt ? 1 : 0);
+    my $author = ref $pr->{user} eq 'HASH' && defined $pr->{user}{login}
+        ? $pr->{user}{login}
+        : '';
+    my $exempt_reason = '';
+    if ($label_exempt) {
+        $exempt_reason = "label: $EXEMPT_LABEL";
+    } elsif ($author eq $EXEMPT_BOT) {
+        $exempt_reason = "bot author: $EXEMPT_BOT";
+    }
+    return ($body, $exempt_reason ? 1 : 0, $exempt_reason);
 }
 
 sub main {
@@ -155,9 +165,9 @@ sub main {
     die "Usage: $0 (--event FILE | --body-file FILE|-)\n"
         if (defined $event) == (defined $body_file);
 
-    my ($body, $exempt);
+    my ($body, $exempt, $exempt_reason);
     if (defined $event) {
-        ($body, $exempt) = load_event($event);
+        ($body, $exempt, $exempt_reason) = load_event($event);
     } elsif ($body_file eq '-') {
         local $/;
         $body = <STDIN>;
@@ -168,7 +178,7 @@ sub main {
     }
 
     if ($exempt) {
-        print "Review Contract validation exempted by label: $EXEMPT_LABEL\n";
+        print "Review Contract validation exempted by $exempt_reason\n";
         return 0;
     }
 

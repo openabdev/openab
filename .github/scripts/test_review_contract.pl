@@ -162,4 +162,40 @@ my ($event_body, $exempt) = ReviewContract::load_event($event_path);
 is($event_body, '', 'loads an empty event body');
 ok($exempt, 'recognizes the maintainer exemption label');
 
+my ($bot_event_handle, $bot_event_path) = tempfile();
+print {$bot_event_handle} encode_json({
+    pull_request => {
+        body => 'Bump foo from 1.0.0 to 1.0.1',
+        user => {login => 'dependabot[bot]'},
+        labels => [],
+    },
+});
+close $bot_event_handle;
+my ($bot_body, $bot_exempt, $bot_reason) = ReviewContract::load_event($bot_event_path);
+is($bot_body, 'Bump foo from 1.0.0 to 1.0.1', 'loads dependabot event body');
+ok($bot_exempt, 'exempts dependabot[bot] pull requests');
+is($bot_reason, 'bot author: dependabot[bot]', 'reports dependabot exemption reason');
+is(
+    system($^X, "$Bin/review_contract.pl", '--event', $bot_event_path),
+    0,
+    'CLI succeeds for dependabot[bot] PR without a Review Contract',
+);
+
+my ($human_event_handle, $human_event_path) = tempfile();
+print {$human_event_handle} encode_json({
+    pull_request => {
+        body => 'No contract here',
+        user => {login => 'some-contributor'},
+        labels => [],
+    },
+});
+close $human_event_handle;
+my (undef, $human_exempt) = ReviewContract::load_event($human_event_path);
+ok(!$human_exempt, 'does not exempt regular contributor pull requests');
+isnt(
+    system($^X, "$Bin/review_contract.pl", '--event', $human_event_path),
+    0,
+    'CLI fails for regular contributor PR without a Review Contract',
+);
+
 done_testing();
