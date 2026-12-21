@@ -656,6 +656,18 @@ struct WecomMessage {
     file_name: String,
 }
 
+fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        ch.to_string()
+    } else if let Ok(name) = e.xml10_content() {
+        quick_xml::escape::resolve_predefined_entity(&name)
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn parse_envelope_xml(xml: &str) -> Result<CallbackEnvelope> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
@@ -664,13 +676,16 @@ fn parse_envelope_xml(xml: &str) -> Result<CallbackEnvelope> {
     let mut to_user_name = String::new();
     let mut encrypt = String::new();
     let mut current_tag = String::new();
+    let mut saw_cdata = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                saw_cdata = false;
             }
             Ok(Event::CData(e)) => {
+                saw_cdata = true;
                 let text = String::from_utf8_lossy(&e).to_string();
                 match current_tag.as_str() {
                     "ToUserName" => to_user_name = text,
@@ -678,16 +693,25 @@ fn parse_envelope_xml(xml: &str) -> Result<CallbackEnvelope> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
+            Ok(Event::Text(e)) if !saw_cdata => {
+                let text = e.xml10_content().unwrap_or_default();
                 match current_tag.as_str() {
-                    "ToUserName" if to_user_name.is_empty() => to_user_name = text,
-                    "Encrypt" if encrypt.is_empty() => encrypt = text,
+                    "ToUserName" => to_user_name.push_str(&text),
+                    "Encrypt" => encrypt.push_str(&text),
+                    _ => {}
+                }
+            }
+            Ok(Event::GeneralRef(e)) if !saw_cdata => {
+                let text = resolve_general_ref(&e);
+                match current_tag.as_str() {
+                    "ToUserName" => to_user_name.push_str(&text),
+                    "Encrypt" => encrypt.push_str(&text),
                     _ => {}
                 }
             }
             Ok(Event::End(_)) => {
                 current_tag.clear();
+                saw_cdata = false;
             }
             Ok(Event::Eof) => break,
             Err(e) => anyhow::bail!("xml parse error: {e}"),
@@ -717,13 +741,16 @@ fn parse_message_xml(xml: &str) -> Result<WecomMessage> {
     let mut media_id = String::new();
     let mut file_name = String::new();
     let mut current_tag = String::new();
+    let mut saw_cdata = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                saw_cdata = false;
             }
             Ok(Event::CData(e)) => {
+                saw_cdata = true;
                 let text = String::from_utf8_lossy(&e).to_string();
                 match current_tag.as_str() {
                     "FromUserName" => from_user = text,
@@ -736,21 +763,35 @@ fn parse_message_xml(xml: &str) -> Result<WecomMessage> {
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
+            Ok(Event::Text(e)) if !saw_cdata => {
+                let text = e.xml10_content().unwrap_or_default();
                 match current_tag.as_str() {
-                    "FromUserName" if from_user.is_empty() => from_user = text,
-                    "MsgType" if msg_type.is_empty() => msg_type = text,
-                    "Content" if content.is_empty() => content = text,
-                    "MsgId" if msg_id.is_empty() => msg_id = text,
-                    "PicUrl" if pic_url.is_empty() => pic_url = text,
-                    "MediaId" if media_id.is_empty() => media_id = text,
-                    "FileName" if file_name.is_empty() => file_name = text,
+                    "FromUserName" => from_user.push_str(&text),
+                    "MsgType" => msg_type.push_str(&text),
+                    "Content" => content.push_str(&text),
+                    "MsgId" => msg_id.push_str(&text),
+                    "PicUrl" => pic_url.push_str(&text),
+                    "MediaId" => media_id.push_str(&text),
+                    "FileName" => file_name.push_str(&text),
+                    _ => {}
+                }
+            }
+            Ok(Event::GeneralRef(e)) if !saw_cdata => {
+                let text = resolve_general_ref(&e);
+                match current_tag.as_str() {
+                    "FromUserName" => from_user.push_str(&text),
+                    "MsgType" => msg_type.push_str(&text),
+                    "Content" => content.push_str(&text),
+                    "MsgId" => msg_id.push_str(&text),
+                    "PicUrl" => pic_url.push_str(&text),
+                    "MediaId" => media_id.push_str(&text),
+                    "FileName" => file_name.push_str(&text),
                     _ => {}
                 }
             }
             Ok(Event::End(_)) => {
                 current_tag.clear();
+                saw_cdata = false;
             }
             Ok(Event::Eof) => break,
             Err(e) => anyhow::bail!("xml parse error: {e}"),

@@ -20,13 +20,13 @@ chrono = { version = "0.4", features = ["serde"] }
 hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10.3", features = ["aws_lc_rs"] }
 aes = "0.8"
 cbc = "0.1"
 prost = "0.13"
 subtle = "2"
 sha1 = "0.10"
-quick-xml = "0.37"
+quick-xml = "0.41"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 parking_lot = "0.12"
 urlencoding = "2"
