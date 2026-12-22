@@ -47,7 +47,7 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 
 # [gateway]
 # url = "ws://openab-gateway:8080/ws"  # WebSocket URL of the custom gateway
-# platform = "line"                     # "telegram" (default) | "line" | "googlechat"
+# platform = "line"                     # "telegram" (default) | "line"
 # token = "${GATEWAY_TOKEN}"            # shared token for WebSocket auth (optional but recommended)
 # bot_username = "my_bot"               # for @mention gating in groups
 # allow_all_channels = true             # true = allow all channels; false = only allowed_channels
@@ -100,12 +100,11 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_all_users = false               # L3 identity trust; default deny-all. env fallback: LINEWORKS_ALLOW_ALL_USERS
 # allowed_users = ["userId-uuid"]       # userIds admitted when allow_all_users=false. env fallback: LINEWORKS_ALLOWED_USERS
 
-# --- WeCom / Google Chat (first-class trust sections) ---
+# --- WeCom (first-class trust section) ---
 # Same shape as [line]: L3 identity trust per platform, replacing the uniform
 # GATEWAY_ALLOW_ALL_USERS / GATEWAY_ALLOWED_USERS env for that platform
 # (deprecated: warns at startup; becomes an error in Phase 2). Platform
-# credentials stay on their gateway env vars (WECOM_CORP_ID/WECOM_SECRET,
-# GOOGLE_CHAT_*).
+# credentials stay on their gateway env vars (WECOM_CORP_ID/WECOM_SECRET).
 # DEPRECATED (#1797): The WeCom adapter is deprecated and will be removed in 0.11.0.
 # It continues to work unchanged through the final 0.10.x patch release.
 # [wecom]
@@ -120,21 +119,6 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_all_users = false               # env fallback: WECOM_ALLOW_ALL_USERS
 # allowed_users = ["zhangsan", "lisi"]  # WeCom UserIDs (tenant-assigned, freeform strings)
 #                                       # env fallback: WECOM_ALLOWED_USERS (comma-separated)
-# DEPRECATED (#1797): The Google Chat adapter is deprecated and will be removed in 0.11.0.
-# It continues to work unchanged through the final 0.10.x patch release.
-# [googlechat]
-# enabled = true                        # env fallback: GOOGLE_CHAT_ENABLED
-# sa_key_json = "${GOOGLE_CHAT_SA_KEY_JSON}"   # inline SA key; wins over sa_key_file
-# sa_key_file = "/etc/openab/sa.json"   # env fallback: GOOGLE_CHAT_SA_KEY_FILE
-# access_token = "${GOOGLE_CHAT_ACCESS_TOKEN}" # static token alternative
-# use_adc = true                        # keyless ADC via GCE metadata + IAM Credentials; runtime SA impersonates a DISTINCT target (self-impersonation is prohibited). env: GOOGLE_CHAT_USE_ADC
-# adc_target_service_account = "chat-bot@project.iam.gserviceaccount.com" # required with use_adc; env: GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT
-# Auth precedence: successfully loaded SA key > ADC > static access_token.
-# audience = "projects/<n>/..."         # enables webhook JWT verification (L1)
-# webhook_path = "/webhook/googlechat"  # env fallback: GOOGLE_CHAT_WEBHOOK_PATH
-# allow_all_users = false               # env fallback: GOOGLE_CHAT_ALLOW_ALL_USERS
-# allowed_users = ["users/123456789"]   # Chat user resource names (users/<id>)
-#                                       # env fallback: GOOGLE_CHAT_ALLOWED_USERS (comma-separated)
 
 # --- Feishu/Lark (first-class section; config-first with FEISHU_* env fallback) ---
 # app_id + app_secret are mandatory (after env fallback); incomplete = adapter disabled.

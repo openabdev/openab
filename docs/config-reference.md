@@ -113,12 +113,12 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 
 ## `[gateway]`
 
-Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Google Chat. Connects to the gateway via WebSocket.
+Custom Gateway adapter for platforms like Telegram, LINE, and Feishu/Lark. Connects to the gateway via WebSocket.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `url` | string | *required* | WebSocket URL of the gateway (e.g. `ws://openab-gateway:8080/ws`). |
-| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`, `"googlechat"`). |
+| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`). |
 | `token` | string | — | Shared token for WebSocket authentication (optional but recommended). |
 | `bot_username` | string | — | Bot username for @mention gating in groups. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
@@ -139,7 +139,7 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 
 First-class LINE section — credentials, connection, and L3 identity trust (config-first parity, #1376). Replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for LINE trust — relying on those for LINE is deprecated and warns at startup.
 
-> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` / `[googlechat]` below — the same applies here).
+> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` below — the same applies here).
 
 Each field resolves: config value → `LINE_*` env var → default (deny-all).
 
@@ -217,35 +217,6 @@ Full first-class WeCom section (config-first parity, #1378) — credentials, con
 
 ---
 
-## `[googlechat]`
-
-> **⚠️ Deprecated:** The Google Chat adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
-
-Full first-class Google Chat section (config-first parity, #1379) — credentials, connection, and L3 identity trust. Each field resolves: config → `GOOGLE_CHAT_*` env → default.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `enabled` | bool | `false` | Enable the adapter. Env: `GOOGLE_CHAT_ENABLED`. |
-| `sa_key_json` | string | — | Inline service-account key JSON (wins over `sa_key_file`). Env: `GOOGLE_CHAT_SA_KEY_JSON`. |
-| `sa_key_file` | string | — | Path to a service-account key file. Env: `GOOGLE_CHAT_SA_KEY_FILE`. |
-| `access_token` | string | — | Static access token alternative. Env: `GOOGLE_CHAT_ACCESS_TOKEN`. |
-| `use_adc` | bool | `false` | Enable keyless ADC: the attached runtime SA impersonates a distinct Chat-app target via IAM Credentials. Requires `roles/iam.serviceAccountTokenCreator` on the target + `iamcredentials.googleapis.com`. Self-impersonation is prohibited. Env: `GOOGLE_CHAT_USE_ADC`. |
-| `adc_target_service_account` | string | — | Dedicated Chat-app SA email to impersonate. Required with `use_adc=true`; MUST differ from the runtime SA. Env: `GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT`. |
-| `audience` | string | — | JWT audience — enables webhook JWT verification (L1). Env: `GOOGLE_CHAT_AUDIENCE`. |
-| `webhook_path` | string | `/webhook/googlechat` | Env: `GOOGLE_CHAT_WEBHOOK_PATH`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `GOOGLE_CHAT_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | User resource names (`users/<id>`). Env: `GOOGLE_CHAT_ALLOWED_USERS`. |
-
-Outbound auth precedence is: a successfully loaded service-account key, then
-ADC, then the configured static `access_token`. ADC mint failures may fall back
-to that static token and log a possible identity switch.
-
-For GKE Workload Identity, set Helm value
-`agents.<name>.gateway.serviceAccountName` to an existing annotated Kubernetes
-ServiceAccount for the runtime GSA. An empty value omits `serviceAccountName`
-and preserves the Kubernetes default identity; it does not inherit per-agent or
-chart-global ServiceAccount values. The chart does not create or annotate the
-ServiceAccount.
 
 ---
 
@@ -970,9 +941,7 @@ Each platform is auto-enabled when its env vars are present:
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
 | LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
 | Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
-| Google Chat | `GOOGLE_CHAT_ENABLED=true` | `GOOGLE_CHAT_SA_KEY_JSON`, `GOOGLE_CHAT_SA_KEY_FILE`, `GOOGLE_CHAT_ACCESS_TOKEN`, `GOOGLE_CHAT_AUDIENCE`, `GOOGLE_CHAT_WEBHOOK_PATH` |
 | WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >
-> ⚠️ **Google Chat JWT**: When `GOOGLE_CHAT_AUDIENCE` is unset, webhook requests are **not** verified via JWT. Set this to your Google Chat app's project number or service account email in production to enable request authentication. If `GOOGLE_CHAT_SA_KEY_FILE` is set but the file cannot be read, the adapter starts without token authentication (warn logged).

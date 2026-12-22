@@ -3,8 +3,7 @@
 //! Webhook-only platform: LINE WORKS POSTs one event object per request to the
 //! registered callback URL, signed with the Bot Secret. Outbound messages go
 //! through the REST API (`https://www.worksapis.com/v1.0`) authenticated with
-//! an OAuth 2.0 service-account JWT flow (same jwt-bearer grant as Google
-//! Chat, see `googlechat::GoogleChatTokenCache`).
+//! an OAuth 2.0 service-account JWT flow (jwt-bearer grant).
 //!
 //! Platform limits that shape this adapter: no message edit/delete (so no
 //! streaming), no reactions, no threads, plain-text only, 10,000-char text

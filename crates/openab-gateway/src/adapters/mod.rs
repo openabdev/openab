@@ -6,8 +6,6 @@ pub mod line;
 pub mod feishu;
 #[cfg(feature = "feishu")]
 pub mod feishu_card;
-#[cfg(feature = "googlechat")]
-pub mod googlechat;
 #[cfg(feature = "wecom")]
 pub mod wecom;
 #[cfg(feature = "acp")]

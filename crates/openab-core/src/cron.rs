@@ -238,13 +238,12 @@ pub fn should_fire(schedule: &Schedule, tz: Tz) -> bool {
 }
 
 /// Known platforms that have adapter support.
-const VALID_PLATFORMS: &[&str] = &["discord", "slack", "telegram", "googlechat", "lineworks"];
+const VALID_PLATFORMS: &[&str] = &["discord", "slack", "telegram", "lineworks"];
 
-/// Cron platforms that must NOT get a synthetic thread: Google Chat cron
-/// messages stay top-level by design, and LINE WORKS has no thread/topic API
-/// (its reply dispatch ignores topic creation), so a synthetic thread would
-/// silently deliver to the flat channel instead.
-const CRON_THREADLESS_PLATFORMS: &[&str] = &["googlechat", "lineworks"];
+/// Cron platforms that must NOT get a synthetic thread: LINE WORKS has no
+/// thread/topic API (its reply dispatch ignores topic creation), so a synthetic
+/// thread would silently deliver to the flat channel instead.
+const CRON_THREADLESS_PLATFORMS: &[&str] = &["lineworks"];
 
 fn should_create_cron_thread(job: &CronJobConfig) -> bool {
     job.thread_id.is_none() && !CRON_THREADLESS_PLATFORMS.contains(&job.platform.as_str())
@@ -1968,17 +1967,6 @@ message = "second"
     }
 
     #[test]
-    fn googlechat_cron_stays_top_level_without_explicit_thread() {
-        let mut job = test_cron_job();
-        job.platform = "googlechat".into();
-
-        assert!(!should_create_cron_thread(&job));
-
-        job.thread_id = Some("spaces/TEST/threads/THREAD".into());
-        assert!(!should_create_cron_thread(&job));
-    }
-
-    #[test]
     fn lineworks_cron_never_requests_synthetic_thread() {
         // LINE WORKS has no thread API — a synthetic cron thread would be
         // silently ignored by reply dispatch (flat-channel delivery).
@@ -1999,31 +1987,18 @@ message = "second"
     }
 
     #[test]
-    fn googlechat_top_level_sender_has_no_thread_id() {
-        let channel = ChannelRef {
-            platform: "googlechat".into(),
-            channel_id: "spaces/TEST".into(),
-            thread_id: None,
-            parent_id: None,
-            origin_event_id: None,
-        };
-
-        assert_eq!(cron_sender_thread_id(&channel), None);
-    }
-
-    #[test]
     fn cron_sender_preserves_explicit_thread_id() {
         let channel = ChannelRef {
-            platform: "googlechat".into(),
-            channel_id: "spaces/TEST".into(),
-            thread_id: Some("spaces/TEST/threads/THREAD".into()),
+            platform: "lineworks".into(),
+            channel_id: "channel-1".into(),
+            thread_id: Some("thread-1".into()),
             parent_id: None,
             origin_event_id: None,
         };
 
         assert_eq!(
             cron_sender_thread_id(&channel).as_deref(),
-            Some("spaces/TEST/threads/THREAD")
+            Some("thread-1")
         );
     }
 
@@ -2060,17 +2035,6 @@ message = "second"
             disable_on_success_working_dir: None,
         }];
         assert!(validate_cronjobs(&jobs, &["discord"]).is_ok());
-    }
-
-    #[test]
-    fn validate_cronjobs_googlechat_passes_when_configured() {
-        let mut job = test_cron_job();
-        job.platform = "googlechat".into();
-        job.channel = "spaces/TEST".into();
-        job.disable_on_success = None;
-        job.disable_on_success_match = None;
-
-        assert!(validate_cronjobs(&[job], &["googlechat"]).is_ok());
     }
 
     #[test]

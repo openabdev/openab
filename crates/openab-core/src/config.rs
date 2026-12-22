@@ -241,7 +241,6 @@ pub struct Config {
     pub line: Option<LineConfig>,
     pub lineworks: Option<LineWorksConfig>,
     pub wecom: Option<WecomConfig>,
-    pub googlechat: Option<GoogleChatConfig>,
     pub feishu: Option<FeishuConfig>,
     pub agentcore: Option<AgentCoreConfig>,
     /// OAB MCP Facade (`[mcp]` — OAB MCP Adapter ADR §6.2/§6.3). Presence is
@@ -674,7 +673,7 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub trusted_bot_ids: Vec<String>,
     /// Enable streaming (typewriter) mode — requires gateway platform to support message editing.
-    /// Defaults to `false`, so gateway platforms (Telegram / LINE / Google Chat) are **send-once
+    /// Defaults to `false`, so gateway platforms (Telegram / LINE) are **send-once
     /// by default**. By default send-once delivers **only the final answer block** — the text after
     /// the last tool call — dropping inter-tool narration (the shared default send-once trimming in
     /// `AdapterRouter::stream_prompt_blocks`, controlled by the platform-agnostic
@@ -1190,125 +1189,6 @@ impl WecomConfig {
     }
 }
 
-/// First-class `[googlechat]` section — credentials, connection, and L3
-/// identity trust for the Google Chat adapter. Config-first invariant
-/// (#1375): each field resolves `[googlechat].field` (with `${}` expansion)
-/// → `GOOGLE_CHAT_*` env var → default. Graduates from the shared
-/// [`PlatformTrustConfig`] (#1379).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct GoogleChatConfig {
-    /// Enable the adapter. Env fallback: `GOOGLE_CHAT_ENABLED`
-    /// (`true`/`1`; default false).
-    pub enabled: Option<bool>,
-    /// Service-account key JSON (inline). Env fallback:
-    /// `GOOGLE_CHAT_SA_KEY_JSON`. Takes precedence over `sa_key_file`.
-    pub sa_key_json: Option<String>,
-    /// Path to a service-account key file. Env fallback:
-    /// `GOOGLE_CHAT_SA_KEY_FILE`.
-    pub sa_key_file: Option<String>,
-    /// Static access token (alternative to the service account). Env
-    /// fallback: `GOOGLE_CHAT_ACCESS_TOKEN`.
-    pub access_token: Option<String>,
-    /// JWT audience — enables webhook JWT verification (L1). Env fallback:
-    /// `GOOGLE_CHAT_AUDIENCE`.
-    pub audience: Option<String>,
-    /// Webhook mount path. Env fallback: `GOOGLE_CHAT_WEBHOOK_PATH`
-    /// (default `/webhook/googlechat`).
-    pub webhook_path: Option<String>,
-    /// Explicit flag: true = allow all users, false = check `allowed_users`.
-    /// When not set, defaults to `false` (deny-all, per identity-trust-none
-    /// ADR). Env fallback: `GOOGLE_CHAT_ALLOW_ALL_USERS` (empty = unset).
-    pub allow_all_users: Option<bool>,
-    /// Chat user resource names (`users/<id>`) allowed to interact. Only
-    /// checked when `allow_all_users` resolves to `false`. Env fallback:
-    /// `GOOGLE_CHAT_ALLOWED_USERS` (comma-separated).
-    pub allowed_users: Option<Vec<String>>,
-    /// Use keyless ADC (GCE metadata server + IAM Credentials
-    /// `generateAccessToken`) to mint the `chat.bot` token for a distinct target
-    /// service account. Env fallback: `GOOGLE_CHAT_USE_ADC` (`true`/`1`; default
-    /// false). Ignored when a configured SA key loads successfully.
-    pub use_adc: Option<bool>,
-    /// Dedicated Google Chat service account impersonated by the attached
-    /// runtime service account. Required when `use_adc=true`; MUST differ from
-    /// the runtime identity because Google prohibits access-token
-    /// self-impersonation. Env: `GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT`.
-    pub adc_target_service_account: Option<String>,
-}
-
-/// Fully resolved Google Chat settings (config → env → default applied).
-#[derive(Debug, Clone)]
-pub struct ResolvedGoogleChat {
-    pub enabled: bool,
-    pub sa_key_json: Option<String>,
-    pub sa_key_file: Option<String>,
-    pub access_token: Option<String>,
-    pub use_adc: bool,
-    pub adc_target_service_account: Option<String>,
-    pub audience: Option<String>,
-    pub webhook_path: String,
-    pub allow_all_users: bool,
-    pub allowed_users: Vec<String>,
-}
-
-impl GoogleChatConfig {
-    /// Resolve every field: config value (if set) → `GOOGLE_CHAT_*` env →
-    /// default. String fields filter empty or whitespace-only `${}` expansion.
-    pub fn resolve(&self) -> ResolvedGoogleChat {
-        let opt_str = |cfg: &Option<String>, env: &str| -> Option<String> {
-            cfg.as_ref()
-                .filter(|s| !s.trim().is_empty())
-                .cloned()
-                .or_else(|| std::env::var(env).ok().filter(|s| !s.trim().is_empty()))
-        };
-        ResolvedGoogleChat {
-            enabled: self.enabled.unwrap_or_else(|| {
-                std::env::var("GOOGLE_CHAT_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false)
-            }),
-            sa_key_json: opt_str(&self.sa_key_json, "GOOGLE_CHAT_SA_KEY_JSON"),
-            sa_key_file: opt_str(&self.sa_key_file, "GOOGLE_CHAT_SA_KEY_FILE"),
-            access_token: opt_str(&self.access_token, "GOOGLE_CHAT_ACCESS_TOKEN"),
-            use_adc: self
-                .use_adc
-                .unwrap_or_else(|| env_flag_true_one("GOOGLE_CHAT_USE_ADC")),
-            adc_target_service_account: opt_str(
-                &self.adc_target_service_account,
-                "GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT",
-            ),
-            audience: opt_str(&self.audience, "GOOGLE_CHAT_AUDIENCE"),
-            webhook_path: opt_str(&self.webhook_path, "GOOGLE_CHAT_WEBHOOK_PATH")
-                .unwrap_or_else(|| "/webhook/googlechat".into()),
-            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
-                std::env::var("GOOGLE_CHAT_ALLOW_ALL_USERS")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(false)
-            }),
-            allowed_users: match &self.allowed_users {
-                Some(list) => list.clone(),
-                None => std::env::var("GOOGLE_CHAT_ALLOWED_USERS")
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            },
-        }
-    }
-
-    /// Trust-fields view for the shared registry override path, preserving
-    /// the semantics the section had as a [`PlatformTrustConfig`].
-    pub fn trust_config(&self) -> PlatformTrustConfig {
-        PlatformTrustConfig {
-            allow_all_users: self.allow_all_users,
-            allowed_users: self.allowed_users.clone(),
-        }
-    }
-}
-
 /// First-class `[feishu]` section — credentials, connection, behavior, and
 /// L3 identity trust for the Feishu/Lark adapter. Config-first invariant
 /// (#1375, #1377): each field resolves `[feishu].field` (with `${}`
@@ -1529,7 +1409,7 @@ pub struct ResolvedPlatformTrust {
 impl PlatformTrustConfig {
     /// Resolve both fields against `{prefix}_ALLOW_ALL_USERS` /
     /// `{prefix}_ALLOWED_USERS` env fallbacks (e.g. prefix `"WECOM"`,
-    /// `"GOOGLE_CHAT"`).
+    /// etc.).
     pub fn resolve_with_env(&self, prefix: &str) -> ResolvedPlatformTrust {
         let allowed_users: Vec<String> = match &self.allowed_users {
             Some(list) => list.clone(),
@@ -3005,95 +2885,6 @@ allowed_users = ["U1234567890abcdef0123456789abcdef"]
         std::env::remove_var("WECOM_DEBOUNCE_SECS");
     }
 
-    /// All `GOOGLE_CHAT_*` env scenarios in ONE test (env is process-global).
-    #[test]
-    fn googlechat_resolve_all_scenarios() {
-        for k in [
-            "GOOGLE_CHAT_ENABLED",
-            "GOOGLE_CHAT_SA_KEY_JSON",
-            "GOOGLE_CHAT_SA_KEY_FILE",
-            "GOOGLE_CHAT_ACCESS_TOKEN",
-            "GOOGLE_CHAT_USE_ADC",
-            "GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT",
-            "GOOGLE_CHAT_AUDIENCE",
-            "GOOGLE_CHAT_WEBHOOK_PATH",
-        ] {
-            std::env::remove_var(k);
-        }
-        // --- defaults ---
-        let r = GoogleChatConfig::default().resolve();
-        assert!(!r.enabled);
-        assert!(!r.use_adc);
-        assert!(r.audience.is_none());
-        assert_eq!(r.webhook_path, "/webhook/googlechat");
-
-        // --- whitespace-only secrets/targets are absent at the config boundary ---
-        std::env::set_var("GOOGLE_CHAT_ACCESS_TOKEN", " \t ");
-        std::env::set_var("GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT", " \t ");
-        let r = GoogleChatConfig::default().resolve();
-        assert!(r.access_token.is_none());
-        assert!(r.adc_target_service_account.is_none());
-        std::env::remove_var("GOOGLE_CHAT_ACCESS_TOKEN");
-        std::env::remove_var("GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT");
-
-        // --- identity-selecting bool env accepts common case/whitespace forms ---
-        std::env::set_var("GOOGLE_CHAT_USE_ADC", " True ");
-        assert!(GoogleChatConfig::default().resolve().use_adc);
-        std::env::remove_var("GOOGLE_CHAT_USE_ADC");
-
-        // --- use_adc: config value resolves without touching env ---
-        let r = GoogleChatConfig {
-            use_adc: Some(true),
-            adc_target_service_account: Some(
-                "chat-bot@project.iam.gserviceaccount.com".into(),
-            ),
-            ..Default::default()
-        }
-        .resolve();
-        assert!(r.use_adc);
-        assert_eq!(
-            r.adc_target_service_account.as_deref(),
-            Some("chat-bot@project.iam.gserviceaccount.com")
-        );
-
-        // --- config wins over env ---
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "true");
-        std::env::set_var("GOOGLE_CHAT_AUDIENCE", "env-aud");
-        let cfg = GoogleChatConfig {
-            enabled: Some(false),
-            audience: Some("cfg-aud".into()),
-            ..Default::default()
-        };
-        let r = cfg.resolve();
-        assert!(!r.enabled); // config false wins over env true
-        assert_eq!(r.audience.as_deref(), Some("cfg-aud"));
-
-        // --- whitespace-only ${} expansion falls through to env ---
-        let cfg = GoogleChatConfig {
-            audience: Some(" \t ".into()),
-            ..Default::default()
-        };
-        let r = cfg.resolve();
-        assert!(r.enabled); // env fallback
-        assert_eq!(r.audience.as_deref(), Some("env-aud"));
-
-        // --- trust_config() preserves trust semantics ---
-        let cfg = GoogleChatConfig {
-            allow_all_users: Some(true),
-            allowed_users: Some(vec!["users/123".into()]),
-            ..Default::default()
-        };
-        let t = cfg.trust_config();
-        assert_eq!(t.allow_all_users, Some(true));
-        assert_eq!(
-            t.allowed_users.as_deref(),
-            Some(&["users/123".to_string()][..])
-        );
-
-        std::env::remove_var("GOOGLE_CHAT_ENABLED");
-        std::env::remove_var("GOOGLE_CHAT_AUDIENCE");
-    }
-
     /// All `FEISHU_*` env scenarios in ONE test (env is process-global).
     #[test]
     fn feishu_resolve_pairs_scenarios() {
@@ -3217,11 +3008,6 @@ corp_id = "corp1"
 token = "tok"
 allowed_users = ["zhangsan", "lisi"]
 
-[googlechat]
-audience = "projects/p/..."
-allowed_users = ["users/123456789"]
-
-
 [lineworks]
 bot_id = "123"
 allowed_users = ["uuid-a", "uuid-b"]
@@ -3235,12 +3021,6 @@ allowed_users = ["uuid-a", "uuid-b"]
             Some(&["zhangsan".to_string(), "lisi".to_string()][..])
         );
         assert_eq!(wecom.allow_all_users, None);
-        let gc = cfg.googlechat.expect("googlechat section");
-        assert_eq!(gc.audience.as_deref(), Some("projects/p/..."));
-        assert_eq!(
-            gc.allowed_users.as_deref(),
-            Some(&["users/123456789".to_string()][..])
-        );
         let lw = cfg.lineworks.expect("lineworks section");
         assert_eq!(lw.bot_id.as_deref(), Some("123"));
         assert_eq!(lw.allow_all_users, None);
@@ -3260,7 +3040,6 @@ allowed_users = ["uuid-a", "uuid-b"]
         // Absent sections → None (trust falls back to legacy GATEWAY_* seed).
         let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
         assert!(cfg.wecom.is_none());
-        assert!(cfg.googlechat.is_none());
         assert!(cfg.lineworks.is_none());
     }
 
@@ -3268,7 +3047,6 @@ allowed_users = ["uuid-a", "uuid-b"]
     /// cargo runs tests in parallel (same pattern as
     /// `line_resolve_all_scenarios`). The WECOM prefix stands in for all
     /// `PlatformTrustConfig` users; the prefix is a plain format argument, so
-    /// GOOGLE_CHAT behaves identically by construction.
     #[test]
     fn platform_trust_resolve_all_scenarios() {
         // --- Scenario 1: defaults — deny-all per identity-trust-none ADR ---

@@ -26,7 +26,6 @@ use std::path::Path;
 /// - `[telegram]` → `TelegramConfig` (#1297)
 /// - `[line]`     → `LineConfig` (#1381)
 /// - `[wecom]`    → `WecomConfig` (#1382)
-/// - `[googlechat]` → `GoogleChatConfig` (#1383)
 /// - `[feishu]`   → `FeishuConfig` (#1385)
 /// - `[lineworks]` → `LineWorksConfig`
 ///
@@ -86,17 +85,6 @@ const COVERED: &[&str] = &[
     "WECOM_DEBOUNCE_SECS",
     "WECOM_ALLOW_ALL_USERS",
     "WECOM_ALLOWED_USERS",
-    // googlechat
-    "GOOGLE_CHAT_ENABLED",
-    "GOOGLE_CHAT_SA_KEY_JSON",
-    "GOOGLE_CHAT_SA_KEY_FILE",
-    "GOOGLE_CHAT_ACCESS_TOKEN",
-    "GOOGLE_CHAT_USE_ADC",
-    "GOOGLE_CHAT_ADC_TARGET_SERVICE_ACCOUNT",
-    "GOOGLE_CHAT_AUDIENCE",
-    "GOOGLE_CHAT_WEBHOOK_PATH",
-    "GOOGLE_CHAT_ALLOW_ALL_USERS",
-    "GOOGLE_CHAT_ALLOWED_USERS",
     // lineworks
     "LINEWORKS_BOT_ID",
     "LINEWORKS_BOT_SECRET",
@@ -120,7 +108,6 @@ const PLATFORM_PREFIXES: &[&str] = &[
     "LINEWORKS_",
     "FEISHU_",
     "WECOM_",
-    "GOOGLE_CHAT_",
 ];
 
 /// Extract platform-prefixed env-var string literals from Rust source text.

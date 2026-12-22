@@ -23,7 +23,6 @@ User sends media (photo/voice/file)
 | **Discord** | ✅ | ✅ (STT) | ✅ | metadata only | skipped |
 | **Telegram** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **Feishu** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
-| **Google Chat** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | Drive files skipped |
 | **WeCom** | ✅ | — | ✅ (whitelist) | skipped | skipped |
 | **LINE** | ✅ (LINE-hosted only) | ✅ (STT, 1:1 only, LINE-hosted only) | — | — | — |
 | **LINE WORKS** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
@@ -105,6 +104,5 @@ No additional configuration required. The filesystem store is always active when
 - [Local OpenAI-Compatible Vision Models](local-vision-models.md) — Local vision model setup for Pi and OpenCode
 - [Telegram](telegram.md) — Telegram-specific behavior and limitations
 - [Feishu](feishu.md) — Feishu image/file/audio handling
-- [Google Chat](google-chat.md) — Google Chat attachment support
 - [STT (Speech-to-Text)](stt.md) — Audio transcription configuration
 - [Sending Files (Outbound)](sendfiles.md) — Agent → user file delivery (separate mechanism)
