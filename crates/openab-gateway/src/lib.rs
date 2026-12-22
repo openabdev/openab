@@ -1471,6 +1471,10 @@ mod deprecation_warning_tests {
     struct EventRecorder(Arc<Mutex<Vec<CapturedEvent>>>);
 
     impl Subscriber for EventRecorder {
+        fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
         fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
             true
         }
@@ -1498,8 +1502,17 @@ mod deprecation_warning_tests {
         fn exit(&self, _span: &Id) {}
     }
 
+    struct InterestCacheGuard;
+
+    impl Drop for InterestCacheGuard {
+        fn drop(&mut self) {
+            tracing::callsite::rebuild_interest_cache();
+        }
+    }
+
     fn capture_deprecation_warnings(state: &AppState) -> Vec<CapturedEvent> {
         let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _interest_guard = InterestCacheGuard;
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = EventRecorder(events.clone());
         let _sub_guard = tracing::subscriber::set_default(subscriber);
@@ -1507,6 +1520,14 @@ mod deprecation_warning_tests {
         state.warn_deprecated_adapters();
         let captured = events.lock().unwrap().clone();
         captured
+    }
+
+    fn expected_deprecation_warning(adapter: &str) -> String {
+        format!(
+            "{adapter} adapter is deprecated and will be removed in 0.11.0. \
+             It continues to work unchanged through the final 0.10.x patch release. \
+             See https://github.com/openabdev/openab/issues/1797."
+        )
     }
 
     fn assert_exact_deprecation_warnings(events: &[CapturedEvent], expected_adapters: &[&str]) {
@@ -1518,7 +1539,12 @@ mod deprecation_warning_tests {
             events.len()
         );
         for adapter in expected_adapters {
-            let expected_msg = AppState::deprecated_adapter_warning(adapter);
+            let expected_msg = expected_deprecation_warning(adapter);
+            assert_eq!(
+                AppState::deprecated_adapter_warning(adapter),
+                expected_msg,
+                "deprecated_adapter_warning diverged from #1797 spec string for {adapter}"
+            );
             let matches: Vec<&CapturedEvent> = events
                 .iter()
                 .filter(|e| e.adapter.as_deref() == Some(*adapter))
@@ -1655,12 +1681,13 @@ mod deprecation_warning_tests {
     }
 
     #[test]
-    fn warning_message_contains_adapter_deprecated_and_0_11_0() {
+    fn warning_message_matches_1797_spec() {
         for adapter in ["teams", "googlechat", "wecom", "feishu"] {
-            let msg = AppState::deprecated_adapter_warning(adapter);
-            assert!(msg.contains(adapter), "missing adapter name in: {msg}");
-            assert!(msg.contains("deprecated"), "missing 'deprecated' in: {msg}");
-            assert!(msg.contains("0.11.0"), "missing '0.11.0' in: {msg}");
+            assert_eq!(
+                AppState::deprecated_adapter_warning(adapter),
+                expected_deprecation_warning(adapter),
+                "deprecated_adapter_warning diverged from #1797 spec string for {adapter}"
+            );
         }
     }
 
