@@ -16,7 +16,8 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 ## Release Flow (Tag-Driven)
 
 > **核心原則：測過什麼就發什麼 (what you tested is what you ship)**
-> stable release 不重新 build，直接 promote pre-release 驗證過的 image。
+> stable release 優先 promote pre-release 驗證過的 image，不重新 build。
+> 只有找不到對應的 pre-release tag 時，才 fallback 直接從 stable tag 的 commit build。
 
 ##### Step 1 — 建立 Release PR
 
@@ -73,12 +74,15 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
   │ → tag-on-merge.yml 打 tag v0.7.0                                 │
   │                                                                  │
   │ → build-operator.yml 觸發 (is_prerelease=false)                 │
-  │ → promote-stable:                                                │
+  │ → 優先 promote-stable:                                           │
   │   1. 找到最新的 pre-release tag (v0.7.0-beta.2)                    │
   │   2. 驗證 pre-release image 存在                                  │
   │   3. 每個 agent re-tag 0.7.0-beta.2-<agent> →                   │
   │      0.7.0-<agent>, 0.7-<agent>, stable-<agent>                 │
   │   ⚠️ 不 rebuild，跟 pre-release 是同一個 artifact                 │
+  │ → 找不到 pre-release tag 時 fallback 直接 build：                 │
+  │   1. 從 stable tag 的 commit build 每個 agent image               │
+  │   2. 建立 0.7.0-<agent>, 0.7-<agent>, stable-<agent>             │
   │ → release-chart: helm chart → OCI registry                       │
   └─────────────────────────────────────────────────────────────────┘
 ```
@@ -110,6 +114,7 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 # ── Stable release ────────────────────────────────────
 # 跑 Release PR workflow，手動填 version: 0.7.0
 # → merge → 自動打 tag → promote beta image (不 rebuild)
+# 若沒有對應的 pre-release tag，build-operator 會 fallback 直接 build stable image
 
 # ── 手動重跑（build 失敗時）──────────────────────────
 # --ref 讓 workflow checkout tag 的 commit。不加的話會 build main 的 HEAD。
@@ -216,7 +221,7 @@ The output is the patched Node.js version for that image, `v<22.x.y>` or `v<24.x
 | `ci.yml` | pull_request (src/Cargo/Dockerfile) | cargo check + clippy + test |
 | `release-pr.yml` | workflow_dispatch | 建立 Release PR（更新版本檔案） |
 | `tag-on-merge.yml` | release/ PR merge to main | 自動打 tag |
-| `build-operator.yml` | tag push `v*` | pre-release: 完整 build / stable: promote；兩者都 push helm chart 到 OCI |
+| `build-operator.yml` | tag push `v*` | pre-release: 完整 build / stable: 有 pre-release tag 時 promote，否則 fallback 直接 build；兩者都 push helm chart 到 OCI |
 | `build-binaries.yml` | tag push `v*` | build openab binaries，上傳到 `openab-<version>` GitHub Release |
 | `release.yml` | Chart.yaml 變更 push to main | chart-releaser 更新 GitHub Pages index |
 | `build-oabctl.yml` | Chart.yaml 變更 push to main | build oabctl，上傳到 `openab-<version>` GitHub Release |
@@ -277,7 +282,7 @@ helm install openab oci://ghcr.io/openabdev/charts/openab --version 0.7.0
 |---|---|
 | 準備 release | Actions → Release PR → Run workflow |
 | 需要 beta 測試 | 指定 version 如 `0.7.0-beta.1` |
-| 測試通過 | 指定 stable version 如 `0.7.0` → promote |
+| 測試通過 | 指定 stable version 如 `0.7.0` → promote（沒有 pre-release tag 時 fallback 直接 build） |
 | build 失敗或需重跑 | `gh workflow run build-operator.yml --ref <tag> -f tag=<tag>` |
 | Node.js 或其他 base image 有 security release | 照 [Base Image Security Release](#base-image-security-release) |
 
@@ -295,7 +300,7 @@ release-pr.yml 和 tag-on-merge.yml 使用 GitHub App token 來建立 PR 和推�
 
 ## 限制與注意事項
 
-- **Stable release 必須先有 pre-release**：promote-stable 會查找 `v{version}-*` 的 pre-release tag，找不到就失敗
+- **Stable release 採 promote-first**：有對應的 `v{version}-*` pre-release tag 時，promote-stable 會驗證並 re-tag pre-release image，不 rebuild；沒有 pre-release tag 時，`build-operator.yml` fallback 從 stable tag 的 commit 直接 build
 - **promote 用 version tag 找 image**：不依賴 commit SHA，pre-release 和 stable 可以在不同 commit 上
 - **外部用戶不會裝到 pre-release**：`helm install` 預設只拿 stable 版本，pre-release 需明確指定 `--version`
 
