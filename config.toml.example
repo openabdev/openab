@@ -101,34 +101,6 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allowed_users = ["userId-uuid"]       # userIds admitted when allow_all_users=false. env fallback: LINEWORKS_ALLOWED_USERS
 
 
-# --- Feishu/Lark (first-class section; config-first with FEISHU_* env fallback) ---
-# app_id + app_secret are mandatory (after env fallback); incomplete = adapter disabled.
-# DEPRECATED (#1797): The Feishu/Lark adapter is deprecated and will be removed in 0.11.0.
-# It continues to work unchanged through the final 0.10.x patch release.
-# [feishu]
-# app_id     = "${FEISHU_APP_ID}"       # env fallback: FEISHU_APP_ID
-# app_secret = "${FEISHU_APP_SECRET}"   # env fallback: FEISHU_APP_SECRET
-# encrypt_key = "${FEISHU_ENCRYPT_KEY}" # webhook signature key (L1); env fallback: FEISHU_ENCRYPT_KEY
-# verification_token = "${FEISHU_VERIFICATION_TOKEN}"
-# domain = "feishu"                     # "feishu" | "lark"
-# connection_mode = "websocket"         # "websocket" (default, no public URL) | "webhook"
-# webhook_path = "/webhook/feishu"
-# allowed_users  = ["ou_xxxx"]          # open_id allowlist (per-app!); env: FEISHU_ALLOWED_USERS
-# allowed_groups = ["oc_xxxx"]          # env: FEISHU_ALLOWED_GROUPS
-# trusted_bot_ids = ["ou_bot1"]         # env: FEISHU_TRUSTED_BOT_IDS
-# require_mention = true                # env: FEISHU_REQUIRE_MENTION
-# allow_bots = "off"                    # off | mentions | all
-# allow_user_messages = "multibot_mentions"  # multibot_mentions | mentions | involved
-# max_bot_turns = 20
-# dedupe_ttl_secs = 300
-# message_limit = 4000
-# session_ttl_hours = 24                # 0 disables participation tracking
-# card_streaming_mode = "auto"          # auto | post | card
-# card_fallback_to_post = true
-# card_promote_bytes = 4000
-# card_idle_finalize_ms = 3000
-# allow_all_users = false               # L3 shared-gate opt-in; env: FEISHU_ALLOW_ALL_USERS
-
 # --- AgentCore Runtime (alternative to [agent]) ---
 # When [agentcore] is set and [agent].command is not explicitly provided,
 # OAB auto-spawns the bundled agentcore-acp adapter. No manual wiring needed.

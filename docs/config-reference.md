@@ -113,12 +113,12 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 
 ## `[gateway]`
 
-Custom Gateway adapter for platforms like Telegram, LINE, and Feishu/Lark. Connects to the gateway via WebSocket.
+Custom Gateway adapter for platforms like Telegram and LINE. Connects to the gateway via WebSocket.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `url` | string | *required* | WebSocket URL of the gateway (e.g. `ws://openab-gateway:8080/ws`). |
-| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`, `"feishu"`). |
+| `platform` | string | `"telegram"` | Platform name for session key namespacing (e.g. `"telegram"`, `"line"`). |
 | `token` | string | — | Shared token for WebSocket authentication (optional but recommended). |
 | `bot_username` | string | — | Bot username for @mention gating in groups. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
@@ -195,40 +195,6 @@ private_key_file = "/etc/openab/lineworks_private_key.pem"
 
 ---
 
-
----
-
-## `[feishu]`
-
-> **⚠️ Deprecated:** The Feishu/Lark adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
-
-Full first-class Feishu/Lark section (config-first parity, #1377) — credentials, connection, behavior, and L3 identity trust. Each field resolves: config → `FEISHU_*` env → default. `app_id` + `app_secret` are mandatory (after env fallback); an incomplete section disables the adapter. The gateway adapter's parser remains the single source of truth — the section renders into the same form the env vars use, so defaults and enum rules cannot diverge.
-
-| Key | Type | Default | Env |
-|-----|------|---------|-----|
-| `app_id` / `app_secret` | string | — (mandatory) | `FEISHU_APP_ID` / `FEISHU_APP_SECRET` |
-| `verification_token` | string | — | `FEISHU_VERIFICATION_TOKEN` |
-| `encrypt_key` | string | — (enables webhook signature, L1) | `FEISHU_ENCRYPT_KEY` |
-| `domain` | string | `feishu` (`feishu`\|`lark`) | `FEISHU_DOMAIN` |
-| `connection_mode` | string | `websocket` (`websocket`\|`webhook`) | `FEISHU_CONNECTION_MODE` |
-| `webhook_path` | string | `/webhook/feishu` | `FEISHU_WEBHOOK_PATH` |
-| `allowed_users` | string[] | `[]` (open_ids — per-app!) | `FEISHU_ALLOWED_USERS` |
-| `allowed_groups` | string[] | `[]` | `FEISHU_ALLOWED_GROUPS` |
-| `trusted_bot_ids` | string[] | `[]` | `FEISHU_TRUSTED_BOT_IDS` |
-| `require_mention` | bool | `true` | `FEISHU_REQUIRE_MENTION` |
-| `allow_bots` | string | `off` (`off`\|`mentions`\|`all`) | `FEISHU_ALLOW_BOTS` |
-| `allow_user_messages` | string | `multibot_mentions` (`multibot_mentions`\|`mentions`\|`involved`) | `FEISHU_ALLOW_USER_MESSAGES` |
-| `max_bot_turns` | u32 | `20` | `FEISHU_MAX_BOT_TURNS` |
-| `dedupe_ttl_secs` | u64 | `300` | `FEISHU_DEDUPE_TTL_SECS` |
-| `message_limit` | u64 | `4000` | `FEISHU_MESSAGE_LIMIT` |
-| `session_ttl_hours` | u64 | `24` (`0` disables) | `FEISHU_SESSION_TTL_HOURS` |
-| `card_streaming_mode` | string | `auto` (`auto`\|`post`\|`card`) | `FEISHU_CARD_STREAMING_MODE` |
-| `card_fallback_to_post` | bool | `true` | `FEISHU_CARD_FALLBACK_TO_POST` |
-| `card_promote_bytes` | u64 | `4000` | `FEISHU_CARD_PROMOTE_BYTES` |
-| `card_idle_finalize_ms` | u64 | `3000` | `FEISHU_CARD_IDLE_FINALIZE_MS` |
-| `allow_all_users` | bool \| omit | `false` (deny-all at the shared L3 gate) | `FEISHU_ALLOW_ALL_USERS` |
-
-> The `[feishu]` section also feeds the shared trust registry (feishu was the last platform on the uniform `GATEWAY_*` seed). The gateway-side `allowed_users`/`allowed_groups` double-gate elimination is tracked on #1357.
 
 ---
 
@@ -918,7 +884,6 @@ Each platform is auto-enabled when its env vars are present:
 |----------|-----------------|----------|
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
 | LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
-| Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >
