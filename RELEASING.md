@@ -15,9 +15,9 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 
 ## Release Flow (Tag-Driven)
 
-> **核心原則：測過什麼就發什麼 (what you tested is what you ship)**
+> **核心原則：測過什麼就發什麼 (what you tested is what you ship)（promote 路徑）**
 > stable release 優先 promote pre-release 驗證過的 image，不重新 build。
-> 只有找不到對應的 pre-release tag 時，才 fallback 直接從 stable tag 的 commit build。
+> 例外：只有找不到對應的 pre-release tag 時，才 fallback 直接從 stable tag 的 commit build（此路徑的 image 未經 pre-release 測試）。
 
 ##### Step 1 — 建立 Release PR
 
@@ -64,7 +64,7 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
   └─────────────────────────────────────────────────────────────────┘
 ```
 
-##### Step 3 — Stable Release（Promote）
+##### Step 3 — Stable Release（Promote-First）
 
 ```
   ┌─────────────────────────────────────────────────────────────────┐
@@ -116,10 +116,19 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 # → merge → 自動打 tag → promote beta image (不 rebuild)
 # 若沒有對應的 pre-release tag，build-operator 會 fallback 直接 build stable image
 
-# ── 手動重跑（build 失敗時）──────────────────────────
-# --ref 讓 workflow checkout tag 的 commit。不加的話會 build main 的 HEAD。
-gh workflow run build-operator.yml --ref v0.7.0-beta.1 -f tag=v0.7.0-beta.1
-gh workflow run build-operator.yml --ref v0.7.0 -f tag=v0.7.0
+# ── 手動重跑 / backfill（build 失敗或補發舊版時）─────────
+# 從 main dispatch，用 -f tag 指定 tag：resolve-tag 會把 refs/tags/<tag>
+# 解析成 source_sha，build-core / build-agents / release-chart 都 checkout
+# 這個 commit；<short-sha>-<agent> 的 SHORT_SHA 取 source_sha 前 7 碼。
+# --ref 只選擇要執行哪個版本的 workflow 定義，不決定 checkout 的 commit。
+gh workflow run build-operator.yml --ref main -f tag=v0.7.0-beta.1
+gh workflow run build-operator.yml --ref main -f tag=v0.7.0
+
+# ⚠️ 補發舊版（backfill）必須依版本由舊到新執行：
+# 較新的 build 會更新 stable-<agent> 和 <major.minor>-<agent>；
+# 先跑新的再跑舊的會把這些 floating tag 蓋回舊版。
+gh workflow run build-operator.yml --ref main -f tag=v0.7.0
+gh workflow run build-operator.yml --ref main -f tag=v0.7.1
 ```
 
 ## Base Image Security Release
@@ -250,7 +259,7 @@ Image tags 依 release 類型不同：
 
 | Tag | Stable (`v0.7.0`) | Pre-release (`v0.7.0-beta.1`) |
 |---|---|---|
-| `<short-sha>-<agent>` | v (from pre-release) | v |
+| `<short-sha>-<agent>` | v (promote 路徑沿用 pre-release 既有的 tag；fallback 路徑由 stable tag 的 `source_sha` build) | v |
 | `0.7.0-<agent>` / `0.7.0-beta.1-<agent>` | v | v |
 | `beta-<agent>` | x | v |
 | `0.7-<agent>` | v | x |
@@ -283,7 +292,8 @@ helm install openab oci://ghcr.io/openabdev/charts/openab --version 0.7.0
 | 準備 release | Actions → Release PR → Run workflow |
 | 需要 beta 測試 | 指定 version 如 `0.7.0-beta.1` |
 | 測試通過 | 指定 stable version 如 `0.7.0` → promote（沒有 pre-release tag 時 fallback 直接 build） |
-| build 失敗或需重跑 | `gh workflow run build-operator.yml --ref <tag> -f tag=<tag>` |
+| build 失敗或需重跑 | 從 main dispatch：`gh workflow run build-operator.yml --ref main -f tag=<tag>`（`--ref` 只選 workflow 定義；checkout 用 tag 解析出的 `source_sha`） |
+| 補發舊版（backfill） | 同樣從 main 指定 `tag`，依版本由舊到新執行，避免覆蓋較新的 `stable-<agent>` / `<major.minor>-<agent>` |
 | Node.js 或其他 base image 有 security release | 照 [Base Image Security Release](#base-image-security-release) |
 
 ## GitHub App 權限
