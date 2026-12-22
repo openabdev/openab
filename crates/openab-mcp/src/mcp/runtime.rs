@@ -2979,6 +2979,7 @@ mod tests {
         #[derive(Clone, Default)]
         struct Seen {
             methods: Arc<tokio::sync::Mutex<SeenRequests>>,
+            init_protocol_version: Arc<tokio::sync::Mutex<Option<String>>>,
         }
 
         async fn handler(
@@ -2997,6 +2998,10 @@ mod tests {
             let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
             match method.as_str() {
                 "initialize" => {
+                    *seen.init_protocol_version.lock().await = body
+                        .pointer("/params/protocolVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     let payload = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -3092,6 +3097,11 @@ mod tests {
         let txt = serde_json::to_value(&call).unwrap();
         assert_eq!(txt["content"][0]["text"], "pong");
 
+        let init_pv = seen.init_protocol_version.lock().await.clone();
+        assert!(
+            init_pv.as_deref().is_some_and(|pv| !pv.is_empty()),
+            "client initialize request must send a non-empty protocolVersion, got: {init_pv:?}"
+        );
         let methods = seen.methods.lock().await;
         assert_eq!(methods[0], ("initialize".into(), None));
         assert!(

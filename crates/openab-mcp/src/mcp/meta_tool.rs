@@ -247,9 +247,10 @@ async fn call_tool(
             r
         }
         Ok(ServerResult::CreateTaskResult(_)) => {
-            // Do not trip the circuit breaker: the server accepted the call
-            // and materialized a task (SEP-2663), which openab-agent does not
-            // implement. Refuse cleanly like the old TaskSupport::Required guard.
+            // Server responded validly and materialized a task (SEP-2663), so
+            // reset the consecutive transport failure streak — do not trip the
+            // breaker. Refuse cleanly like the old TaskSupport::Required guard.
+            manager.record_tool_call_outcome(server, true);
             tracing::info!(
                 target: "mcp.audit",
                 server,
@@ -505,13 +506,6 @@ fn task_response_refusal_message(server: &str, tool: &str) -> String {
     )
 }
 
-/// Classify a `ServerResult` returned by `tools/call` for the pre-flight/task
-/// rejection unit test.
-#[cfg(test)]
-fn is_task_response(result: &ServerResult) -> bool {
-    matches!(result, ServerResult::CreateTaskResult(_))
-}
-
 /// Validate a `call`'s `arguments` against the tool's declared `inputSchema`
 /// before dispatching `tools/call` (MCP rows 19-20). `validator_for`
 /// auto-selects the JSON Schema draft from the schema's `$schema` keyword
@@ -740,23 +734,115 @@ mod tests {
         assert!(v2.get("unavailable_reason").is_none());
     }
 
-    #[test]
-    fn create_task_result_is_refused_with_actionable_error() {
-        let task_result: ServerResult = ServerResult::CreateTaskResult(
-            serde_json::from_value(json!({
-                "resultType": "task",
-                "taskId": "task-123",
-                "status": "working",
-                "createdAt": "2026-01-01T00:00:00Z",
-                "lastUpdatedAt": "2026-01-01T00:00:00Z",
-                "ttl": 60000
-            }))
-            .expect("valid CreateTaskResult JSON"),
+    #[tokio::test]
+    async fn call_tool_refuses_create_task_result_and_resets_breaker() {
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mock_task_server(raw: axum::body::Bytes) -> Response {
+            let body: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON-RPC");
+            let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            match body["method"].as_str().unwrap_or_default() {
+                "initialize" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-task", "version": "1.0.0" }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "long_op",
+                                "description": "returns a SEP-2663 task",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                "tools/call" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "task",
+                            "taskId": "task-123",
+                            "status": "working",
+                            "createdAt": "2026-01-01T00:00:00Z",
+                            "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                            "ttlMs": 60000
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                other => panic!("unexpected method on mock task server: {other}"),
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/mcp", post(mock_task_server));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg: crate::mcp::config::McpConfig = serde_json::from_value(json!({
+            "mcpServers": {
+                "task-srv": { "type": "http", "url": format!("http://{addr}/mcp") }
+            }
+        }))
+        .expect("valid test config");
+        let manager = McpRuntimeManager::from_config(cfg);
+
+        // Seed FAIL_THRESHOLD - 1 consecutive transport failures so that
+        // any single extra failure trips the breaker, whereas a valid server
+        // response (CreateTaskResult) resets the streak to 0.
+        for _ in 0..(crate::mcp::breaker::FAIL_THRESHOLD - 1) {
+            manager.record_tool_call_outcome("task-srv", false);
+        }
+
+        let err = call_tool(&manager, "task-srv", "long_op", json!({}))
+            .await
+            .expect_err("CreateTaskResult must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("task response") && msg.contains("SEP-2663"),
+            "unexpected refusal message: {msg}"
         );
-        assert!(is_task_response(&task_result));
-        let msg = task_response_refusal_message("planner-srv", "long_op");
-        assert!(msg.contains("planner-srv") && msg.contains("long_op"));
-        assert!(msg.contains("task response") && msg.contains("SEP-2663"));
+        assert!(
+            msg.contains("task-srv") && msg.contains("long_op"),
+            "refusal message must name server and tool: {msg}"
+        );
+
+        // One more failure must NOT trip the breaker (proves the task
+        // response called record_tool_call_outcome(server, true)).
+        manager.record_tool_call_outcome("task-srv", false);
+        manager
+            .connect("task-srv")
+            .await
+            .expect("breaker must remain closed after CreateTaskResult reset + 1 failure");
+
+        server.abort();
     }
 
     #[test]
