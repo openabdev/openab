@@ -35,7 +35,6 @@ Here is my reply to that specific message.
 
 **Behavior**:
 - Discord: sends with `message_reference`, showing the native "replying to..." UI
-- Feishu: sends via Reply API (`POST /im/v1/messages/{id}/reply`), showing native quote UI
 - Invalid/non-existent message ID: silently falls back to plain send
 - Works in both streaming and send-once modes
 
@@ -74,7 +73,7 @@ This creates clear visual conversation threads within a Discord thread — essen
 | Hermes Agent | `DISCORD_REPLY_TO_MODE` env var | ❌ Platform decides, always to trigger msg |
 | **OAB** | `[[reply_to:message_id]]` directive | ✅ Agent chooses any message |
 
-> **Note:** `reply_to` is currently implemented for Discord and Feishu (gateway). Slack behavior depends on `assistant_mode`:
+> **Note:** `reply_to` is currently implemented for Discord. Slack behavior depends on `assistant_mode`:
 >
 > - **`assistant_mode = true` (default):** When native streaming is active, the `reply_to` directive is **bypassed** — the streamed message is itself the in-thread reply and cannot target a different message. The directive is silently ignored (no error).
 > - **`assistant_mode = false`:** The Slack adapter does not implement `reply_to` — it falls back to plain send (same as previous behavior). Slack support for targeted replies can be added in a future PR.

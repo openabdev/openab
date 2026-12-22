@@ -36,7 +36,6 @@ Each `schema/<platform>.toml` has three schema-driven parts:
 | slack | [schema/slack.toml](./schema/slack.toml) |
 | telegram | [schema/telegram.toml](./schema/telegram.toml) |
 | discord | [schema/discord.toml](./schema/discord.toml) |
-| feishu | [schema/feishu.toml](./schema/feishu.toml) (deprecated — removed in 0.11.0, #1797) |
 | lineworks | [schema/lineworks.toml](./schema/lineworks.toml) |
 
 ---
@@ -113,7 +112,7 @@ Freeform dated log — anything not captured by sections 1/2 (special models, go
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  docs/platforms/schema/*.toml  (machine-readable facts, source of truth)│
 │                                                                         │
-│  line.toml │ slack.toml │ discord.toml │ telegram.toml │ feishu.toml │…│
+│  line.toml │ slack.toml │ discord.toml │ telegram.toml │ lineworks.t…│
 └──────┬──────────────┬──────────────┬────────────────────────────────────┘
        │              │              │
        ▼              ▼              ▼

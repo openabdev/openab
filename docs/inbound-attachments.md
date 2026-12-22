@@ -22,7 +22,6 @@ User sends media (photo/voice/file)
 |----------|--------|-------------|------------|-------|--------------|
 | **Discord** | ✅ | ✅ (STT) | ✅ | metadata only | skipped |
 | **Telegram** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
-| **Feishu** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **LINE** | ✅ (LINE-hosted only) | ✅ (STT, 1:1 only, LINE-hosted only) | — | — | — |
 | **LINE WORKS** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **Slack** | ✅ | ✅ (STT) | ✅ | — | skipped |
@@ -86,7 +85,7 @@ Media is stored at `~/.openab/media/inbound/<uuid>`:
 ### Security
 
 - **Path traversal**: Impossible — filenames are UUID only, never user-supplied
-- **Token leakage**: Platform auth tokens (Telegram bot token, LINE access token, Feishu tenant token) stay in Gateway, never reach Core or agent
+- **Token leakage**: Platform auth tokens (Telegram bot token, LINE access token) stay in Gateway, never reach Core or agent
 - **Disk exhaustion**: TTL eviction + size limits prevent unbounded growth
 - **No executable content**: Files are raw data, never executed
 
@@ -102,6 +101,5 @@ No additional configuration required. The filesystem store is always active when
 
 - [Local OpenAI-Compatible Vision Models](local-vision-models.md) — Local vision model setup for Pi and OpenCode
 - [Telegram](telegram.md) — Telegram-specific behavior and limitations
-- [Feishu](feishu.md) — Feishu image/file/audio handling
 - [STT (Speech-to-Text)](stt.md) — Audio transcription configuration
 - [Sending Files (Outbound)](sendfiles.md) — Agent → user file delivery (separate mechanism)

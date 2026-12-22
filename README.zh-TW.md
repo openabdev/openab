@@ -6,7 +6,7 @@
 
 ![OpenAB banner](images/banner.jpg)
 
-一個輕量、安全、雲端原生的 ACP harness，透過 stdio JSON-RPC 將 **Discord、Slack** 與任何相容於 [Agent Client Protocol](https://github.com/anthropics/agent-protocol) 的程式開發 CLI（Kiro CLI、Claude Code、Codex、Gemini、OpenCode、MiMo-Code、Kimi Code、Copilot CLI、Grok Build、Devin、Antigravity、Pi 等）連接起來，帶來新一代的開發體驗。**Telegram、LINE 與 Feishu/Lark** 則由 gateway adapters 支援；可將 adapters 編入 unified binary，或部署為獨立的 [Custom Gateway](crates/openab-gateway/)。
+一個輕量、安全、雲端原生的 ACP harness，透過 stdio JSON-RPC 將 **Discord、Slack** 與任何相容於 [Agent Client Protocol](https://github.com/anthropics/agent-protocol) 的程式開發 CLI（Kiro CLI、Claude Code、Codex、Gemini、OpenCode、MiMo-Code、Kimi Code、Copilot CLI、Grok Build、Devin、Antigravity、Pi 等）連接起來，帶來新一代的開發體驗。**Telegram 與 LINE** 則由 gateway adapters 支援；可將 adapters 編入 unified binary，或部署為獨立的 [Custom Gateway](crates/openab-gateway/)。
 
 🪼 **加入我們的社群！** 歡迎到 Discord 和大家打招呼：**[🪼 OpenAB — Official](https://openab.dev/discord)** 🎉
 
@@ -23,10 +23,10 @@
 ├──────────────┤              │        │ (standalone)         │ copilot --acp           │
 │ LINE         │◄webhook/API─►┤        │ or in-process        │ cursor-agent acp        │
 │ User         │              │        │ (unified)            │                         │
-├──────────────┤              │ ┌──────┴───────────┐          │ opencode acp            │
-│ Feishu/Lark  │◄─WS/webhook─►┴►│ gateway adapters │          │ mimo acp                │
-│ User         │                │ standalone or    │          │ kimi acp                │
-└──────────────┘                │                  │          │ grok agent stdio        │
+└──────────────┘              │ ┌──────┴───────────┐          │ opencode acp            │
+                              └►│ gateway adapters │          │ mimo acp                │
+                                │ standalone or    │          │ kimi acp                │
+                                │                  │          │ grok agent stdio        │
                                 │ embedded unified │          │ devin acp               │
                                 └──────────────────┘          │ agy acp                 │
                                                               │ pi-acp                  │
@@ -42,7 +42,7 @@ dispatcher 與 session pool，再透過單一 ACP stdio boundary 連接所選的
 agent runtime。Gateway adapters 可作為 standalone companion 執行，也可
 內嵌於 unified build，兩種部署方式都不會改變這個 boundary。Platform
 edge 的 labels 會分別呈現 inbound delivery 與 outbound reply：webhook
-platforms 使用 `webhook/API`，Feishu/Lark 則使用 `WS/webhook`。
+platforms 使用 `webhook/API`。
 
 ## 示範
 
@@ -51,7 +51,7 @@ platforms 使用 `webhook/API`，Feishu/Lark 則使用 `WS/webhook`。
 ## 功能特色
 
 - **多平台支援** — 支援 Discord 與 Slack，可單獨或同時執行
-- **Gateway adapters** — 可透過獨立的 [gateway](crates/openab-gateway/) 或 opt-in unified build 擴充至 Telegram、LINE 與 Feishu/Lark
+- **Gateway adapters** — 可透過獨立的 [gateway](crates/openab-gateway/) 或 opt-in unified build 擴充至 Telegram 與 LINE
 - **可替換的 agent backend** — 可透過設定在 Kiro CLI、Claude Code、Codex、Gemini、OpenCode、MiMo-Code、Kimi Code、Copilot CLI、Grok Build、Devin、Antigravity、Pi 之間切換
 - **@mention 觸發** — 在允許的頻道中 mention bot，即可開始對話
 - **以討論串進行多輪對話** — 自動建立討論串；後續訊息不需再次 @mention
@@ -112,13 +112,6 @@ platforms 使用 `webhook/API`，Feishu/Lark 則使用 `WS/webhook`。
 <summary><strong>LINE</strong>（透過 Custom Gateway）</summary>
 
 完整設定指南請參閱 [docs/line.md](docs/line.md)。需要獨立的 [Custom Gateway](crates/openab-gateway/) service。
-
-</details>
-
-<details>
-<summary><strong>Feishu/Lark</strong>（透過 Custom Gateway）</summary>
-
-完整設定指南請參閱 [docs/feishu.md](docs/feishu.md)。需要獨立的 [Custom Gateway](crates/openab-gateway/) service。支援 WebSocket 長連線（預設，不需要公開 URL）與 HTTP webhook fallback。
 
 </details>
 

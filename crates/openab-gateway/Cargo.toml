@@ -21,21 +21,16 @@ hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
-aes = "0.8"
-cbc = "0.1"
-prost = "0.13"
 subtle = "2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-parking_lot = "0.12"
 urlencoding = "2"
 
 [dev-dependencies]
 wiremock = "0.6"
 
 [features]
-default = ["telegram", "line", "feishu", "lineworks"]
+default = ["telegram", "line", "lineworks"]
 telegram = []
 line = []
-feishu = []
 acp = []
 lineworks = []

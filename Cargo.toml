@@ -31,7 +31,7 @@ serenity = { version = "0.12", default-features = false, features = ["client", "
 default = ["discord", "slack", "secrets-aws", "agentcore", "config-s3", "pre-seed", "filestore"]
 
 # Opt-in: compile all gateway adapters into a single unified binary
-unified = ["telegram", "line", "feishu", "acp", "lineworks"]
+unified = ["telegram", "line", "acp", "lineworks"]
 
 # Core adapters
 discord = ["dep:serenity", "openab-core/discord"]
@@ -47,7 +47,6 @@ filestore = ["openab-core/filestore"]
 # Gateway adapters (each pulls in the gateway crate + axum for embedded server)
 telegram = ["dep:openab-gateway", "dep:axum", "openab-gateway/telegram"]
 line = ["dep:openab-gateway", "dep:axum", "openab-gateway/line"]
-feishu = ["dep:openab-gateway", "dep:axum", "openab-gateway/feishu"]
 acp = ["dep:openab-gateway", "dep:axum", "openab-gateway/acp", "openab-core/acp-mcp"]
 lineworks = ["dep:openab-gateway", "dep:axum", "openab-gateway/lineworks"]
 

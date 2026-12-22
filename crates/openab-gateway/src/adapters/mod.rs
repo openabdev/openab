@@ -2,10 +2,6 @@
 pub mod telegram;
 #[cfg(feature = "line")]
 pub mod line;
-#[cfg(feature = "feishu")]
-pub mod feishu;
-#[cfg(feature = "feishu")]
-pub mod feishu_card;
 #[cfg(feature = "acp")]
 pub mod acp_server;
 #[cfg(feature = "acp")]

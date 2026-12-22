@@ -60,8 +60,6 @@ pub struct AppState {
     /// Webhook mount path for LINE (env: `LINE_WEBHOOK_PATH`; config-first via
     /// `apply_line_config`, default `/webhook/line`).
     pub line_webhook_path: String,
-    #[cfg(feature = "feishu")]
-    pub feishu: Option<adapters::feishu::FeishuAdapter>,
     #[cfg(feature = "acp")]
     pub acp: Option<adapters::acp_server::AcpConfig>,
     #[cfg(feature = "acp")]
@@ -105,8 +103,6 @@ impl AppState {
             line_channel_secret: None,
             line_access_token: None,
             line_webhook_path: "/webhook/line".into(),
-            #[cfg(feature = "feishu")]
-            feishu: None,
             #[cfg(feature = "acp")]
             acp: None,
             #[cfg(feature = "acp")]
@@ -151,11 +147,6 @@ impl AppState {
         let line_webhook_path =
             std::env::var("LINE_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/line".into());
 
-        // Feishu
-        #[cfg(feature = "feishu")]
-        let feishu = adapters::feishu::FeishuConfig::from_env()
-            .map(adapters::feishu::FeishuAdapter::new);
-
         // ACP Server
         #[cfg(feature = "acp")]
         let acp = adapters::acp_server::AcpConfig::from_env();
@@ -184,8 +175,6 @@ impl AppState {
             line_channel_secret,
             line_access_token,
             line_webhook_path,
-            #[cfg(feature = "feishu")]
-            feishu,
             #[cfg(feature = "acp")]
             acp,
             #[cfg(feature = "acp")]
@@ -214,19 +203,12 @@ impl AppState {
     /// gate. Phase 1 only warns (backward-compatible: existing no-secret
     /// deployments keep running); a later phase may escalate to a hard error.
     ///
-    /// `feishu_webhook_route_mounted`: whether the caller actually mounted the
-    /// Feishu webhook route. The two binaries differ — the standalone gateway
-    /// mounts it only in Webhook connection mode, while the unified binary
-    /// mounts it unconditionally — so exposure is the caller's knowledge, not
-    /// derivable from `AppState` alone.
-    ///
     /// Call this once at startup **after** all config overrides are applied
     /// (e.g. after `apply_telegram_config`), so a config-supplied secret is not
     /// falsely reported as missing.
-    #[cfg_attr(not(feature = "feishu"), allow(unused_variables))]
-    pub fn warn_unenforceable_l1(&self, feishu_webhook_route_mounted: bool) {
+    pub fn warn_unenforceable_l1(&self) {
         use tracing::warn;
-        for (platform, hint) in self.unenforceable_l1(feishu_webhook_route_mounted) {
+        for (platform, hint) in self.unenforceable_l1() {
             warn!(
                 platform,
                 hint,
@@ -243,11 +225,7 @@ impl AppState {
     /// The platforms whose L1 is unenforceable right now, with a remediation
     /// hint each. Separated from the warn wrapper so the per-platform
     /// active/configured wiring is unit-testable.
-    #[cfg_attr(not(feature = "feishu"), allow(unused_variables))]
-    fn unenforceable_l1(
-        &self,
-        feishu_webhook_route_mounted: bool,
-    ) -> Vec<(&'static str, &'static str)> {
+    fn unenforceable_l1(&self) -> Vec<(&'static str, &'static str)> {
         // (platform, active, l1_configured, remediation hint)
         #[allow(unused_mut)]
         let mut checks: Vec<(&str, bool, bool, &str)> = vec![
@@ -271,21 +249,6 @@ impl AppState {
                 "set LINE_CHANNEL_SECRET",
             ),
         ];
-        #[cfg(feature = "feishu")]
-        checks.push((
-            "feishu",
-            // Active = the webhook route is actually exposed (caller-supplied:
-            // the standalone gateway mounts it only in Webhook connection
-            // mode; the unified binary mounts it unconditionally). Websocket
-            // delivery itself needs no L1 secret — events arrive over an
-            // outbound long-connection.
-            self.feishu.is_some() && feishu_webhook_route_mounted,
-            self.feishu
-                .as_ref()
-                .map(|f| f.config.encrypt_key.is_some())
-                .unwrap_or(false),
-            "set FEISHU_ENCRYPT_KEY",
-        ));
         checks
             .into_iter()
             .filter(|(_, active, l1_configured, _)| l1_unenforceable(*active, *l1_configured))
@@ -301,10 +264,6 @@ impl AppState {
     pub fn deprecated_adapters_enabled(&self) -> Vec<&'static str> {
         #[allow(unused_mut)]
         let mut enabled = Vec::new();
-        #[cfg(feature = "feishu")]
-        if self.feishu.is_some() {
-            enabled.push("feishu");
-        }
         enabled
     }
 
@@ -375,16 +334,6 @@ impl AppState {
         .map(|config| Arc::new(adapters::lineworks::LineWorksAdapter::new(config)));
     }
 
-    /// Apply resolved `[feishu]` config values (#1377), rebuilding the
-    /// adapter through the same `from_reader` construction as env-only
-    /// startup (app_id + app_secret mandatory; incomplete section disables
-    /// the adapter). Call before [`AppState::warn_unenforceable_l1`] so a
-    /// config-supplied `encrypt_key` is not falsely flagged.
-    #[cfg(feature = "feishu")]
-    pub fn apply_feishu_config(&mut self, cfg: GatewayFeishuConfig) {
-        self.feishu = adapters::feishu::FeishuConfig::from_reader(|k| cfg.pairs.get(k).cloned())
-            .map(adapters::feishu::FeishuAdapter::new);
-    }
 }
 
 /// Parameter object for passing resolved Telegram config across the crate
@@ -426,14 +375,6 @@ pub struct GatewayLineWorksConfig {
     pub ack_message: Option<String>,
 }
 
-/// Parameter object for passing resolved Feishu config across the crate
-/// boundary without introducing a dependency on `openab-core` (#1377).
-/// Carries the config-first key/value pairs in env-var string form; the
-/// adapter's `from_reader` performs all parsing and default resolution.
-#[derive(Debug, Clone)]
-pub struct GatewayFeishuConfig {
-    pub pairs: std::collections::HashMap<String, String>,
-}
 
 // --- Public serve() entry point ---
 
@@ -530,51 +471,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     #[cfg(not(feature = "line"))]
     let line_webhook_path = "/webhook/line".to_string();
 
-    // Feishu adapter
-    #[cfg(feature = "feishu")]
-    let feishu_config = adapters::feishu::FeishuConfig::from_env();
-    #[cfg(feature = "feishu")]
-    let feishu_ws_mode = feishu_config
-        .as_ref()
-        .map(|c| c.connection_mode == adapters::feishu::ConnectionMode::Websocket)
-        .unwrap_or(false);
-    #[cfg(feature = "feishu")]
-    if let Some(ref config) = feishu_config {
-        match config.connection_mode {
-            adapters::feishu::ConnectionMode::Websocket => {
-                info!("feishu adapter enabled (websocket) — will connect after state init");
-            }
-            adapters::feishu::ConnectionMode::Webhook => {
-                let path = config.webhook_path.clone();
-                info!(path = %path, "feishu adapter enabled (webhook)");
-                app = app.route(&path, post(adapters::feishu::webhook));
-            }
-        }
-    }
-    #[cfg(feature = "feishu")]
-    let feishu = feishu_config.map(adapters::feishu::FeishuAdapter::new);
-    #[cfg(not(feature = "feishu"))]
-    let feishu: Option<()> = None;
-    #[cfg(not(feature = "feishu"))]
-    let feishu_ws_mode = false;
-
-    // Resolve feishu bot identity early
-    #[cfg(feature = "feishu")]
-    if let Some(ref f) = feishu {
-        f.resolve_bot_identity().await;
-        if f.config.streaming_mode != adapters::feishu::StreamingMode::Post {
-            let sessions = f.stream_sessions.clone();
-            let token_cache = f.token_cache.clone();
-            let client = f.client.clone();
-            let api_base = f.config.api_base();
-            let idle_ms = f.config.card_idle_finalize_ms;
-            tokio::spawn(adapters::feishu::run_idle_reaper(
-                sessions, token_cache, client, api_base, idle_ms,
-            ));
-            info!(idle_ms, "feishu card-streaming idle reaper started");
-        }
-    }
-
     // ACP server — extract once so the config and its reply registry share a
     // single from_env() result (a registry is only created when ACP is enabled).
     #[cfg(feature = "acp")]
@@ -616,8 +512,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         line_channel_secret,
         line_access_token,
         line_webhook_path,
-        #[cfg(feature = "feishu")]
-        feishu,
         #[cfg(feature = "acp")]
         acp,
         #[cfg(feature = "acp")]
@@ -638,17 +532,7 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
 
     // Phase 1 L1 audit (#1356): warn if any active webhook platform has no
     // transport authentication configured (identity trust unenforceable).
-    // The standalone gateway mounts the feishu webhook route only in Webhook
-    // connection mode (see the route setup above).
-    #[cfg(feature = "feishu")]
-    let feishu_webhook_route_mounted = state
-        .feishu
-        .as_ref()
-        .map(|f| f.config.connection_mode == adapters::feishu::ConnectionMode::Webhook)
-        .unwrap_or(false);
-    #[cfg(not(feature = "feishu"))]
-    let feishu_webhook_route_mounted = false;
-    state.warn_unenforceable_l1(feishu_webhook_route_mounted);
+    state.warn_unenforceable_l1();
     // Required by #1797 (sunset notice for 0.10.x): do not remove while
     // deprecated adapters remain in the build (tracked in #1790).
     state.warn_deprecated_adapters();
@@ -678,30 +562,9 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     // Background: evict expired media files
     tokio::spawn(store::eviction_loop());
 
-    // Spawn feishu WebSocket long-connection if configured
-    let (feishu_shutdown_tx, feishu_shutdown_rx) = tokio::sync::watch::channel(false);
-    #[cfg(feature = "feishu")]
-    if feishu_ws_mode {
-        if let Some(ref feishu) = state.feishu {
-            match adapters::feishu::start_websocket(
-                feishu,
-                state.event_tx.clone(),
-                feishu_shutdown_rx,
-            )
-            .await
-            {
-                Ok(_handle) => info!("feishu websocket task spawned"),
-                Err(e) => tracing::error!(err = %e, "feishu websocket startup failed"),
-            }
-        }
-    }
-    #[cfg(not(feature = "feishu"))]
-    let _ = feishu_shutdown_rx;
-
     info!(addr = %listen_addr, "gateway starting");
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     axum::serve(listener, app).await?;
-    drop(feishu_shutdown_tx);
     Ok(())
 }
 
@@ -794,19 +657,6 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     warn!("reply for line but adapter not configured");
                                 }
                             }
-                            #[cfg(feature = "feishu")]
-                            "feishu" => {
-                                if let Some(ref feishu) = state_for_recv.feishu {
-                                    adapters::feishu::handle_reply(
-                                        &reply,
-                                        feishu,
-                                        &state_for_recv.event_tx,
-                                    )
-                                    .await;
-                                } else {
-                                    warn!("reply for feishu but adapter not configured");
-                                }
-                            }
                             #[cfg(feature = "acp")]
                             "acp" => {
                                 if let Some(ref registry) = state_for_recv.acp_reply_registry {
@@ -875,7 +725,7 @@ mod l1_audit_tests {
     }
 
     fn flagged(s: &AppState) -> Vec<&'static str> {
-        s.unenforceable_l1(false)
+        s.unenforceable_l1()
             .into_iter()
             .map(|(p, _)| p)
             .collect()
@@ -885,8 +735,6 @@ mod l1_audit_tests {
     fn inactive_platforms_are_never_flagged() {
         // test_default is all-None → nothing configured, nothing active.
         assert!(flagged(&state()).is_empty());
-        // …even when a feishu webhook route is reported as mounted (no adapter).
-        assert!(state().unenforceable_l1(true).is_empty());
     }
 
     #[test]
@@ -917,38 +765,6 @@ mod l1_audit_tests {
         assert!(flagged(&s).is_empty());
     }
 
-    #[cfg(feature = "feishu")]
-    #[test]
-    fn apply_feishu_config_requires_credentials() {
-        use super::GatewayFeishuConfig;
-        use std::collections::HashMap;
-        let mut s = state();
-        // Complete credentials → adapter built via the shared from_reader.
-        let mut pairs = HashMap::new();
-        pairs.insert("FEISHU_APP_ID".to_string(), "cli_x".to_string());
-        pairs.insert("FEISHU_APP_SECRET".to_string(), "sec".to_string());
-        pairs.insert("FEISHU_CONNECTION_MODE".to_string(), "webhook".to_string());
-        pairs.insert("FEISHU_ENCRYPT_KEY".to_string(), "ek".to_string());
-        s.apply_feishu_config(GatewayFeishuConfig {
-            pairs: pairs.clone(),
-        });
-        assert!(s.feishu.is_some());
-        let cfg = &s.feishu.as_ref().unwrap().config;
-        assert_eq!(cfg.app_id, "cli_x");
-        assert!(matches!(
-            cfg.connection_mode,
-            super::adapters::feishu::ConnectionMode::Webhook
-        ));
-        assert_eq!(cfg.encrypt_key.as_deref(), Some("ek"));
-        // Config-supplied encrypt_key satisfies the L1 startup check
-        // when the webhook route is exposed.
-        assert!(s.unenforceable_l1(true).is_empty());
-
-        // Missing secret → adapter disabled.
-        pairs.remove("FEISHU_APP_SECRET");
-        s.apply_feishu_config(GatewayFeishuConfig { pairs });
-        assert!(s.feishu.is_none());
-    }
 
     #[test]
     fn apply_line_config_overrides_env_state_and_feeds_l1_warning() {
@@ -1078,6 +894,7 @@ mod deprecation_warning_tests {
         )
     }
 
+    #[allow(dead_code)]
     fn assert_exact_deprecation_warnings(events: &[CapturedEvent], expected_adapters: &[&str]) {
         assert_eq!(
             events.len(),
@@ -1122,20 +939,6 @@ mod deprecation_warning_tests {
         AppState::test_default(tx)
     }
 
-    #[cfg(feature = "feishu")]
-    fn enable_feishu(s: &mut AppState) {
-        let mut pairs = std::collections::HashMap::new();
-        pairs.insert("FEISHU_APP_ID".to_string(), "cli_x".to_string());
-        pairs.insert("FEISHU_APP_SECRET".to_string(), "sec".to_string());
-        s.apply_feishu_config(super::GatewayFeishuConfig { pairs });
-    }
-
-    #[cfg(feature = "feishu")]
-    fn disable_feishu(s: &mut AppState) {
-        s.apply_feishu_config(super::GatewayFeishuConfig {
-            pairs: std::collections::HashMap::new(),
-        });
-    }
 
     #[test]
     fn no_warning_when_no_deprecated_adapters_enabled() {
@@ -1150,7 +953,7 @@ mod deprecation_warning_tests {
 
     #[test]
     fn warning_message_matches_1797_spec() {
-        for adapter in ["feishu"] {
+        for adapter in [] as [&str; 0] {
             assert_eq!(
                 AppState::deprecated_adapter_warning(adapter),
                 expected_deprecation_warning(adapter),
@@ -1159,36 +962,6 @@ mod deprecation_warning_tests {
         }
     }
 
-    #[cfg(feature = "feishu")]
-    #[test]
-    fn feishu_emits_deprecation_warning_only_when_enabled() {
-        let mut s = state();
-        enable_feishu(&mut s);
-        assert_eq!(s.deprecated_adapters_enabled(), vec!["feishu"]);
-        let events = capture_deprecation_warnings(&s);
-        assert_exact_deprecation_warnings(&events, &["feishu"]);
-    }
-
-    #[cfg(feature = "feishu")]
-    #[test]
-    fn config_override_disabling_adapter_suppresses_warning() {
-        let mut s = state();
-        #[cfg(feature = "feishu")]
-        {
-            enable_feishu(&mut s);
-            disable_feishu(&mut s);
-        }
-        assert!(
-            s.deprecated_adapters_enabled().is_empty(),
-            "expected all adapters cleared after override disable, got: {:?}",
-            s.deprecated_adapters_enabled()
-        );
-        let events = capture_deprecation_warnings(&s);
-        assert!(
-            events.is_empty(),
-            "expected zero warnings after override disable, got: {events:?}"
-        );
-    }
 }
 
 /// Render a channel id for logs, hashing it when it is an ACP channel or session id.
