@@ -2023,6 +2023,41 @@ mod telegram_upgrade_cleanup_tests {
         }
     }
 
+    /// Serialize tests that hit `cleanup_legacy_mappings`'s tracing callsites.
+    ///
+    /// In `tracing-core` 0.1.36 (`src/callsite.rs`), `Dispatchers::rebuilder`
+    /// uses an unlocked `Rebuilder::JustOne` fast path when at most one scoped
+    /// dispatcher is registered. If another test thread with no subscriber (e.g.
+    /// `cleanup_legacy_slack_mappings_drops_bare_ts_and_preserves_scoped_keys`
+    /// or the retry `SessionPool::new_in` in
+    /// `upgrade_skips_marker_and_logs_error_when_map_persist_fails`) registers
+    /// the shared `info!` callsite while a sibling test has installed a
+    /// thread-local subscriber via `set_default`, the callsite's interest is
+    /// cached as `Interest::never()` and the log event is silently dropped.
+    static CLEANUP_LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cleanup_logs() -> std::sync::MutexGuard<'static, ()> {
+        CLEANUP_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn with_captured_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let _lock = lock_cleanup_logs();
+        let log_buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let log_buf = log_buf.clone();
+                    move || VecMakeWriter(log_buf.clone())
+                }),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let res = f();
+        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        (res, logs)
+    }
+
     #[test]
     fn candidate_classifier_distinguishes_legacy_thread_from_group_new_thread_and_other_platforms() {
         // Legacy Telegram thread keys (single positive int) match.
@@ -2109,26 +2144,15 @@ mod telegram_upgrade_cleanup_tests {
         )
         .unwrap();
 
-        let log_buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let log_buf = log_buf.clone();
-                    move || VecMakeWriter(log_buf.clone())
-                }),
-        );
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let pool = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
-
-        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        let (pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
         assert!(
             logs.contains("dropped legacy telegram thread mappings during one-time upgrade cleanup"),
             "expected drop log, got: {logs}"
@@ -2209,13 +2233,16 @@ mod telegram_upgrade_cleanup_tests {
         )
         .unwrap();
 
-        let pool_after_restart = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
+        let pool_after_restart = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
         let state2 = pool_after_restart.state.read().await;
         assert_eq!(
             state2.persisted.get("telegram:5123456789").map(String::as_str),
@@ -2246,26 +2273,15 @@ mod telegram_upgrade_cleanup_tests {
         // Pre-create thread_map.json.tmp as a directory so write_json_map fails with EISDIR.
         std::fs::create_dir_all(state_dir.join("thread_map.json.tmp")).unwrap();
 
-        let log_buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let log_buf = log_buf.clone();
-                    move || VecMakeWriter(log_buf.clone())
-                }),
-        );
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let pool = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
-
-        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        let (pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
         assert!(
             logs.contains("skipping marker so cleanup retries on next startup"),
             "expected error log when map persist fails, got: {logs}"
@@ -2279,13 +2295,16 @@ mod telegram_upgrade_cleanup_tests {
 
         // Once the transient write obstruction is removed, the next startup retries and succeeds.
         std::fs::remove_dir(state_dir.join("thread_map.json.tmp")).unwrap();
-        let _pool_retry = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
+        let _pool_retry = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
         assert!(state_dir.join(TELEGRAM_THREAD_CLEANUP_MARKER).is_file());
         let on_disk_map: HashMap<String, String> = serde_json::from_str(
             &std::fs::read_to_string(state_dir.join("thread_map.json")).unwrap(),
@@ -2305,26 +2324,15 @@ mod telegram_upgrade_cleanup_tests {
         std::fs::create_dir_all(state_dir.join(format!("{TELEGRAM_THREAD_CLEANUP_MARKER}.tmp")))
             .unwrap();
 
-        let log_buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer({
-                    let log_buf = log_buf.clone();
-                    move || VecMakeWriter(log_buf.clone())
-                }),
-        );
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let _pool = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
-
-        let logs = String::from_utf8(log_buf.lock().unwrap().clone()).unwrap();
+        let (_pool, logs) = with_captured_logs(|| {
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        });
         assert!(
             logs.contains("legacy cleanup marker write failed")
                 && logs.contains("platform=\"telegram\""),
@@ -2360,13 +2368,16 @@ mod telegram_upgrade_cleanup_tests {
         )
         .unwrap();
 
-        let pool = SessionPool::new_in(
-            AgentConfig::default(),
-            4,
-            60,
-            HashMap::new(),
-            state_dir.clone(),
-        );
+        let pool = {
+            let _lock = lock_cleanup_logs();
+            SessionPool::new_in(
+                AgentConfig::default(),
+                4,
+                60,
+                HashMap::new(),
+                state_dir.clone(),
+            )
+        };
         let state = pool.state.read().await;
         assert!(!state.persisted.contains_key("slack:1700000000.123456"));
         assert_eq!(
