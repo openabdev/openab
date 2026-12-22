@@ -10,8 +10,6 @@ pub mod feishu_card;
 pub mod googlechat;
 #[cfg(feature = "wecom")]
 pub mod wecom;
-#[cfg(feature = "teams")]
-pub mod teams;
 #[cfg(feature = "acp")]
 pub mod acp_server;
 #[cfg(feature = "acp")]

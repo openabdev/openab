@@ -435,16 +435,6 @@ agents:
       line:
         channelSecret: ""      # → LINE_CHANNEL_SECRET (webhook signature validation)
         channelAccessToken: "" # → LINE_CHANNEL_ACCESS_TOKEN (reply/push API)
-      # MS Teams adapter config (gateway-side env vars)
-      # See docs/msteams-enterprise.md for full setup guide
-      teams:
-        appId: ""              # Azure Entra ID application (client) ID → TEAMS_APP_ID
-        appSecret: ""          # Azure Entra ID client secret → TEAMS_APP_SECRET (use --set-literal or external secret mgmt)
-        # ⚠️ Required for Single Tenant bots — use tenant-specific endpoint
-        oauthEndpoint: ""      # → TEAMS_OAUTH_ENDPOINT
-        openidMetadata: ""     # Override for sovereign clouds → TEAMS_OPENID_METADATA
-        allowedTenants: []     # List of tenant IDs → TEAMS_ALLOWED_TENANTS
-        webhookPath: ""        # Gateway default: /webhook/teams → TEAMS_WEBHOOK_PATH
       # Feishu/Lark adapter config (gateway-side env vars)
       # See docs/feishu.md for full setup guide
       feishu:

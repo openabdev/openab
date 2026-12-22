@@ -139,7 +139,7 @@ Custom Gateway adapter for platforms like Telegram, LINE, Feishu/Lark, and Googl
 
 First-class LINE section — credentials, connection, and L3 identity trust (config-first parity, #1376). Replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for LINE trust — relying on those for LINE is deprecated and warns at startup.
 
-> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` / `[googlechat]` / `[teams]` below — the same applies here).
+> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` / `[googlechat]` below — the same applies here).
 
 Each field resolves: config value → `LINE_*` env var → default (deny-all).
 
@@ -246,52 +246,6 @@ ServiceAccount for the runtime GSA. An empty value omits `serviceAccountName`
 and preserves the Kubernetes default identity; it does not inherit per-agent or
 chart-global ServiceAccount values. The chart does not create or annotate the
 ServiceAccount.
-
----
-
-## `[teams]`
-
-> **⚠️ Deprecated:** The Microsoft Teams adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
-
-Full first-class Teams section (config-first parity, #1380) — credentials, connection, and L3 identity trust. Each field resolves: config → `TEAMS_*` env → default. `app_id` + `app_secret` are mandatory (after env fallback); an incomplete section disables the adapter.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `app_id` | string | — | Azure AD app (bot) ID. Env: `TEAMS_APP_ID`. |
-| `app_secret` | string | — | App client secret. Env: `TEAMS_APP_SECRET`. |
-| `allowed_tenants` | string[] | `[]` (all) | Restrict to tenant IDs. Env: `TEAMS_ALLOWED_TENANTS`. |
-| `oauth_endpoint` | string | Bot Framework | Env: `TEAMS_OAUTH_ENDPOINT`. |
-| `openid_metadata` | string | Bot Framework | Env: `TEAMS_OPENID_METADATA`. |
-| `webhook_path` | string | `/webhook/teams` | Env: `TEAMS_WEBHOOK_PATH`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `TEAMS_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | `activity.from.id` values (`29:…`). Env: `TEAMS_ALLOWED_USERS`. |
-
-<details><summary>Previous trust-only description</summary>
-
-First-class L3 identity trust — same shape and semantics as `[line]`. Each section replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for its platform (deprecated: warns at startup, becomes an error in Phase 2). Platform credentials remain on the gateway env vars (`TEAMS_APP_ID`/`TEAMS_APP_SECRET`) until the Teams config-first parity slice lands (#1380).
-
-> **Trust resolution:** these sections (like `[line]`) apply in **both** deployment modes — the embedded/unified adapter path and the broker's WebSocket path to the standalone `openab-gateway` companion both consult the shared per-platform trust registry. Precedence per platform: `GATEWAY_*` env < `[gateway]` section < `[<platform>]` section (the platform section wins when both are set).
-
-Each field resolves: config value → `TEAMS_*` env var → default (deny-all).
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `allow_all_users` | bool \| omit | `false` (deny-all) | `true` = any user may interact (bypasses `allowed_users` entirely). Env fallback: `{PREFIX}_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | Platform user IDs allowed to interact. Only checked when `allow_all_users` resolves to false. Env fallback: `{PREFIX}_ALLOWED_USERS` (comma-separated). |
-
-Sender ID formats per platform:
-
-| Platform | Sender ID format | Example |
-|----------|-----------------|---------|
-| MS Teams | Bot Framework `activity.from.id` | `"29:1abc..."` |
-
-```toml
-[teams]
-allowed_users = ["29:1abc..."]
-# allow_all_users = true   # explicit opt-in only
-```
-
-</details>
 
 ---
 
@@ -1018,7 +972,6 @@ Each platform is auto-enabled when its env vars are present:
 | Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
 | Google Chat | `GOOGLE_CHAT_ENABLED=true` | `GOOGLE_CHAT_SA_KEY_JSON`, `GOOGLE_CHAT_SA_KEY_FILE`, `GOOGLE_CHAT_ACCESS_TOKEN`, `GOOGLE_CHAT_AUDIENCE`, `GOOGLE_CHAT_WEBHOOK_PATH` |
 | WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
-| Teams | `TEAMS_APP_ID` | `TEAMS_WEBHOOK_PATH` |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >

@@ -19,7 +19,6 @@ const EXPECTED_PLATFORMS: &[&str] = &[
     "feishu",
     "wecom",
     "googlechat",
-    "teams",
     "lineworks",
 ];
 

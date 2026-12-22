@@ -5,7 +5,6 @@
 {{- $d := dict "ctx" $ "agent" (printf "%s-gateway" $name) "cfg" $gwCfg }}
 {{- $agentD := dict "ctx" $ "agent" $name "cfg" $cfg }}
 {{- $gatewaySvcAcct := (($cfg.gateway).serviceAccountName) }}
-{{- $hasTeams := and (($cfg.gateway).teams).appId (($cfg.gateway).teams).appSecret }}
 {{- $hasTelegram := (($cfg.gateway).telegram).botToken }}
 {{- $hasLine := (($cfg.gateway).line).channelSecret }}
 ---
@@ -86,31 +85,6 @@ spec:
                 secretKeyRef:
                   name: {{ include "openab.agentFullname" $d }}
                   key: line-channel-access-token
-            {{- end }}
-            {{- end }}
-            {{- if $hasTeams }}
-            - name: TEAMS_APP_ID
-              value: {{ ($cfg.gateway).teams.appId | quote }}
-            - name: TEAMS_APP_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: teams-app-secret
-            {{- if ($cfg.gateway).teams.oauthEndpoint }}
-            - name: TEAMS_OAUTH_ENDPOINT
-              value: {{ ($cfg.gateway).teams.oauthEndpoint | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.openidMetadata }}
-            - name: TEAMS_OPENID_METADATA
-              value: {{ ($cfg.gateway).teams.openidMetadata | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.allowedTenants }}
-            - name: TEAMS_ALLOWED_TENANTS
-              value: {{ ($cfg.gateway).teams.allowedTenants | join "," | quote }}
-            {{- end }}
-            {{- if ($cfg.gateway).teams.webhookPath }}
-            - name: TEAMS_WEBHOOK_PATH
-              value: {{ ($cfg.gateway).teams.webhookPath | quote }}
             {{- end }}
             {{- end }}
             {{- $hasFeishu := and (($cfg.gateway).feishu).appId (($cfg.gateway).feishu).appSecret }}
