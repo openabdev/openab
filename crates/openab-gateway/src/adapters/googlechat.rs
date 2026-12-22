@@ -4255,9 +4255,11 @@ mod tests {
         });
         let auth = sign_test_googlechat_jwt(claims);
         let mut chars: Vec<char> = auth.chars().collect();
-        let last = chars.len() - 1;
-        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let sig_start = auth.rfind('.').unwrap() + 1;
+        let mid = sig_start + (chars.len() - sig_start) / 2;
+        chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
         let tampered: String = chars.into_iter().collect();
-        assert!(verifier.verify(&tampered).await.is_err());
+        let err = verifier.verify(&tampered).await.unwrap_err();
+        assert!(err.contains("InvalidSignature"), "unexpected err: {err}");
     }
 }

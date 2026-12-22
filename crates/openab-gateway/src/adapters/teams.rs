@@ -954,10 +954,12 @@ mod tests {
         });
         let auth = sign_test_teams_jwt(claims);
         let mut chars: Vec<char> = auth.chars().collect();
-        let last = chars.len() - 1;
-        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let sig_start = auth.rfind('.').unwrap() + 1;
+        let mid = sig_start + (chars.len() - sig_start) / 2;
+        chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
         let tampered: String = chars.into_iter().collect();
-        assert!(adapter.validate_jwt(&tampered, &activity).await.is_err());
+        let err = adapter.validate_jwt(&tampered, &activity).await.unwrap_err();
+        assert!(err.to_string().contains("InvalidSignature"), "unexpected err: {err}");
     }
 
     // --- Activity deserialization ---
