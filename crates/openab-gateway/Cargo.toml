@@ -21,7 +21,7 @@ hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 jsonwebtoken = { version = "12.0", features = ["aws_lc_rs"] }
-aes = "0.8"
+aes = "0.9"
 cbc = "0.1"
 prost = "0.13"
 subtle = "2"
