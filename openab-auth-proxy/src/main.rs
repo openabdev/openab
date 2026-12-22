@@ -518,6 +518,9 @@ async fn do_serve(provider: &ProviderConfig, bind: &str, port: u16) -> Result<()
         store
     };
 
+    // Preserve existing TLS/crypto behavior while unblocking CI (openab-auth-proxy) in #1823 PR 1.
+    // Follow-up will migrate from deprecated `with_native_roots()` and `ring::default_provider()`.
+    #[allow(deprecated)]
     let https = hyper_rustls::HttpsConnectorBuilder::new()
         .with_native_roots()?
         .https_or_http()
@@ -551,6 +554,9 @@ async fn do_serve(provider: &ProviderConfig, bind: &str, port: u16) -> Result<()
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Preserve existing TLS/crypto behavior while unblocking CI (openab-auth-proxy) in #1823 PR 1.
+    // Follow-up will evaluate migrating from deprecated `rustls::crypto::ring::default_provider()`.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
