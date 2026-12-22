@@ -189,6 +189,7 @@ impl ServerConfig {
 /// rmcp `LoggingLevel`. Accepts the eight spec levels plus `warn` as an alias
 /// for `warning`. Returns `None` for unrecognised input (caller skips
 /// `setLevel` rather than failing the connection).
+#[allow(deprecated)] // rmcp 3.x deprecates MCP logging (SEP-2577)
 pub fn parse_logging_level(s: &str) -> Option<rmcp::model::LoggingLevel> {
     use rmcp::model::LoggingLevel::*;
     Some(match s.to_ascii_lowercase().as_str() {

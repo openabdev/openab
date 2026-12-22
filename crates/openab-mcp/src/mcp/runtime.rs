@@ -26,12 +26,12 @@ use oauth2::{
     DeviceCodeErrorResponseType, RequestTokenError, Scope, StandardDeviceAuthorizationResponse,
     TokenResponse, TokenUrl,
 };
+#[allow(deprecated)] // rmcp 3.x deprecates roots/sampling/logging (SEP-2577)
 use rmcp::model::{
-    ClientInfo, CreateElicitationRequestParams, CreateElicitationResult,
-    CreateMessageRequestParams, CreateMessageResult, ElicitationAction, ElicitationCapability,
-    ErrorData, FormElicitationCapability, ListRootsResult, LoggingLevel,
-    LoggingMessageNotificationParam, Root, RootsCapabilities, SamplingCapability,
-    SetLevelRequestParams,
+    ClientConfig, CreateMessageRequestParams, CreateMessageResult, ElicitRequestParams, ElicitResult,
+    ElicitationAction, ElicitationCapability, ErrorData, FormElicitationCapability,
+    ListRootsResult, LoggingLevel, LoggingMessageNotificationParam, Root, RootsCapabilities,
+    SamplingCapability, SetLevelRequestParams,
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -88,6 +88,7 @@ pub struct OpenabClientHandler {
     /// The `roots` this client advertises and returns from `list_roots`.
     /// Shared (`Arc`) read-only across every connection's handler; computed
     /// once at manager construction (spec rows 363-384).
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     roots: Arc<Vec<Root>>,
     /// Provider used to serve server-initiated `sampling/createMessage`
     /// (spec §390). `None` when no LLM credentials are configured — in which
@@ -104,6 +105,7 @@ pub struct OpenabClientHandler {
 }
 
 impl OpenabClientHandler {
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     fn new(
         server_name: String,
         tools_cache: ToolsCache,
@@ -136,14 +138,14 @@ impl OpenabClientHandler {
 }
 
 impl ClientHandler for OpenabClientHandler {
-    fn get_info(&self) -> ClientInfo {
+    fn get_info(&self) -> ClientConfig {
         // Advertise the `roots` capability so servers know they may call
         // `roots/list`. No `listChanged`: the root set is fixed for the
         // session (working dir + config allow-list), so we never emit
         // `notifications/roots/list_changed` (spec rows 363-384). Everything
         // else stays at the SDK default, byte-identical to the prior posture.
-        let mut info = ClientInfo::default();
-        info.capabilities.roots = Some(RootsCapabilities { list_changed: None });
+        let mut info = ClientConfig::default();
+        info.capabilities.roots = Some(RootsCapabilities::default());
         // Advertise `sampling` only when an LLM provider is configured — the
         // capability is a promise we can actually serve `create_message`. No
         // `tools` sub-capability: text-only baseline (`sampling.tools` is a
@@ -158,16 +160,15 @@ impl ClientHandler for OpenabClientHandler {
         // schema to the host UI and do not validate the reply ourselves (spec
         // §1, row 439).
         if self.host_bridge.is_some() {
-            info.capabilities.elicitation = Some(ElicitationCapability {
-                form: Some(FormElicitationCapability {
-                    schema_validation: Some(false),
-                }),
-                url: None,
-            });
+            info.capabilities.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new().with_schema_validation(false)),
+            );
         }
         info
     }
 
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     fn list_roots(
         &self,
         _context: RequestContext<RoleClient>,
@@ -181,10 +182,9 @@ impl ClientHandler for OpenabClientHandler {
     #[allow(clippy::manual_async_fn)]
     fn create_elicitation(
         &self,
-        request: CreateElicitationRequestParams,
+        request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
-    ) -> impl std::future::Future<Output = Result<CreateElicitationResult, ErrorData>> + Send + '_
-    {
+    ) -> impl std::future::Future<Output = Result<ElicitResult, ErrorData>> + Send + '_ {
         async move {
             // Headless / pre-bridge: `get_info` advertised no `elicitation`
             // capability at all, so any inbound `elicitation/create` is a
@@ -200,14 +200,20 @@ impl ClientHandler for OpenabClientHandler {
             // mode we did not declare → -32602 (spec rows 416/439); a compliant
             // server never sends it (row 417).
             let (message, requested_schema) = match request {
-                CreateElicitationRequestParams::FormElicitationParams {
+                ElicitRequestParams::FormElicitationParams {
                     message,
                     requested_schema,
                     ..
                 } => (message, requested_schema),
-                CreateElicitationRequestParams::UrlElicitationParams { .. } => {
+                ElicitRequestParams::UrlElicitationParams { .. } => {
                     return Err(ErrorData::invalid_params(
                         "url elicitation mode not declared",
+                        None,
+                    ));
+                }
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "unsupported elicitation mode",
                         None,
                     ));
                 }
@@ -224,14 +230,14 @@ impl ClientHandler for OpenabClientHandler {
                 // (channel closed / host can't answer / method unknown). Degrade
                 // to decline so the server's operation continues (row 477)
                 // instead of failing the whole tool call.
-                Err(_) => Ok(CreateElicitationResult::new(ElicitationAction::Decline)),
+                Err(_) => Ok(ElicitResult::new(ElicitationAction::Decline)),
             }
         }
     }
 
     // Manual `-> impl Future + Send` (not `async fn`): same Send-on-RPITIT
     // reason as create_elicitation above.
-    #[allow(clippy::manual_async_fn)]
+    #[allow(clippy::manual_async_fn, deprecated)] // rmcp 3.x deprecates MCP sampling (SEP-2577)
     fn create_message(
         &self,
         request: CreateMessageRequestParams,
@@ -267,6 +273,7 @@ impl ClientHandler for OpenabClientHandler {
         }
     }
 
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP logging (SEP-2577)
     fn on_logging_message(
         &self,
         params: LoggingMessageNotificationParam,
@@ -275,7 +282,7 @@ impl ClientHandler for OpenabClientHandler {
         let server = context
             .peer
             .peer_info()
-            .map(|i| i.server_info.name.clone())
+            .and_then(|i| i.server_info.as_ref().map(|s| s.name.clone()))
             .unwrap_or_else(|| "<unknown>".to_string());
         let logger = params.logger.clone().unwrap_or_default();
 
@@ -466,6 +473,7 @@ pub struct McpRuntimeManager {
     /// from the working directory + `McpConfig.roots` allow-list; cloned into
     /// each connection's `OpenabClientHandler`. Static for the session, so no
     /// `notifications/roots/list_changed` is ever sent.
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     roots: Arc<Vec<Root>>,
     /// Shared LLM provider used to serve server-initiated sampling (spec §390).
     /// Resolved once at construction from `OPENAB_AGENT_PROVIDER` + credentials;
@@ -1015,8 +1023,9 @@ impl McpRuntimeManager {
         let authorize_url = {
             let mut mgr = client.auth_manager.lock().await;
             let metadata = mgr
-                .discover_metadata()
+                .resolve_metadata()
                 .await
+                .map(|r| r.metadata)
                 .map_err(|e| anyhow!("mcp server {name:?} oauth discovery failed: {e}"))?;
             // A4 (PKCE S256 hard-check): rmcp only *warns* when the AS advertises
             // PKCE methods without S256. Reject outright so we never proceed with
@@ -1410,6 +1419,7 @@ impl McpRuntimeManager {
         // from config before `resolved` is consumed by the dial-plan match so
         // we can issue `set_level` once the handshake succeeds below. Assigned
         // on every path that reaches the dial; earlier paths return.
+        #[allow(deprecated)] // rmcp 3.x deprecates MCP logging (SEP-2577)
         let connect_log_level: Option<LoggingLevel>;
         let plan = {
             let mut guard = self.handles.write().await;
@@ -1765,16 +1775,16 @@ impl Drop for InFlightGuard {
 }
 
 /// Map a host reply to our `session/request_input` elicitation request into a
-/// `CreateElicitationResult`. The host returns `{ action, content }`; a missing
+/// `ElicitResult`. The host returns `{ action, content }`; a missing
 /// or unrecognized `action` defaults to `accept` when `content` is present (so a
 /// bare content object is treated as an acceptance). `decline` / `cancel` carry
 /// no content per the elicitation result shape.
-fn elicitation_result_from_reply(reply: &serde_json::Value) -> CreateElicitationResult {
+fn elicitation_result_from_reply(reply: &serde_json::Value) -> ElicitResult {
     match reply.get("action").and_then(|a| a.as_str()) {
-        Some("decline") => CreateElicitationResult::new(ElicitationAction::Decline),
-        Some("cancel") => CreateElicitationResult::new(ElicitationAction::Cancel),
+        Some("decline") => ElicitResult::new(ElicitationAction::Decline),
+        Some("cancel") => ElicitResult::new(ElicitationAction::Cancel),
         _ => {
-            let mut result = CreateElicitationResult::new(ElicitationAction::Accept);
+            let mut result = ElicitResult::new(ElicitationAction::Accept);
             if let Some(content) = reply.get("content") {
                 result = result.with_content(content.clone());
             }
@@ -2045,6 +2055,7 @@ pub(crate) fn classify_stored_creds(
 const OAUTH_REFRESH_BUFFER_SECS: u64 = 60;
 
 impl Dial {
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     async fn run(
         self,
         name: &str,
@@ -2142,6 +2153,7 @@ impl Dial {
 /// it resolves to an existing directory. Duplicates (after canonicalization)
 /// are dropped so a config entry equal to the cwd isn't advertised twice.
 /// Roots are returned as `file://` URIs named by their final path component.
+#[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
 fn compute_roots(cwd: Option<PathBuf>, extra: &[String]) -> Vec<Root> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -2343,7 +2355,11 @@ mod tests {
             caps.elicitation.is_none(),
             "no host bridge (Default handler) → must not advertise elicitation"
         );
-        assert!(caps.tasks.is_none(), "must not advertise tasks");
+        assert_eq!(
+            serde_json::to_value(&roots).unwrap(),
+            serde_json::json!({}),
+            "roots capability must serialize without listChanged"
+        );
     }
 
     #[test]
@@ -2367,9 +2383,14 @@ mod tests {
             .capabilities
             .elicitation
             .expect("bridge wired → must advertise elicitation");
-        let form = elicitation.form.expect("must advertise form mode");
+        let form = elicitation.form.as_ref().expect("must advertise form mode");
         assert_eq!(form.schema_validation, Some(false));
         assert!(elicitation.url.is_none(), "must not advertise url mode");
+        assert_eq!(
+            serde_json::to_value(&elicitation).unwrap(),
+            serde_json::json!({ "form": { "schemaValidation": false } }),
+            "elicitation capability wire JSON must omit url and set schemaValidation: false"
+        );
     }
 
     #[test]
@@ -2472,6 +2493,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     fn compute_roots_canonicalizes_dedups_and_drops_invalid() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
@@ -2505,6 +2527,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // rmcp 3.x deprecates MCP roots (SEP-2577)
     fn handler_carries_advertised_roots() {
         // `list_roots` returns `ListRootsResult::new((*self.roots).clone())`,
         // but its `RequestContext` can't be fabricated without a live `Peer`
@@ -2940,6 +2963,168 @@ mod tests {
 
         redirect_server.abort();
         redirected_server.abort();
+    }
+
+    #[tokio::test]
+    async fn client_negotiates_legacy_stateful_2025_06_18_session() {
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        const SESSION_ID: &str = "legacy-sess-2025-06-18";
+
+        type SeenRequests = Vec<(String, Option<String>)>;
+
+        #[derive(Clone, Default)]
+        struct Seen {
+            methods: Arc<tokio::sync::Mutex<SeenRequests>>,
+            init_protocol_version: Arc<tokio::sync::Mutex<Option<String>>>,
+        }
+
+        async fn handler(
+            State(seen): State<Seen>,
+            headers: HeaderMap,
+            raw: axum::body::Bytes,
+        ) -> Response {
+            let body: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON-RPC body");
+            let method = body["method"].as_str().unwrap_or_default().to_string();
+            let sid = headers
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            seen.methods.lock().await.push((method.clone(), sid.clone()));
+
+            let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            match method.as_str() {
+                "initialize" => {
+                    *seen.init_protocol_version.lock().await = body
+                        .pointer("/params/protocolVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-legacy", "version": "1.0.0" }
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [
+                            ("content-type", "application/json"),
+                            ("mcp-session-id", SESSION_ID),
+                        ],
+                        serde_json::to_vec(&payload).unwrap(),
+                    )
+                        .into_response()
+                }
+                "notifications/initialized" => {
+                    assert_eq!(sid.as_deref(), Some(SESSION_ID));
+                    StatusCode::ACCEPTED.into_response()
+                }
+                "tools/list" => {
+                    assert_eq!(sid.as_deref(), Some(SESSION_ID));
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "echo",
+                                "description": "echoes pong",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        serde_json::to_vec(&payload).unwrap(),
+                    )
+                        .into_response()
+                }
+                "tools/call" => {
+                    assert_eq!(sid.as_deref(), Some(SESSION_ID));
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "pong" }],
+                            "isError": false
+                        }
+                    });
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        serde_json::to_vec(&payload).unwrap(),
+                    )
+                        .into_response()
+                }
+                other => panic!("unexpected method on mock legacy server: {other}"),
+            }
+        }
+
+        let seen = Seen::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                let app = axum::Router::new()
+                    .route("/mcp", post(handler))
+                    .with_state(seen);
+                axum::serve(listener, app).await.unwrap();
+            }
+        });
+
+        let transport = StreamableHttpClientTransport::from_uri(format!("http://{addr}/mcp"));
+        let client = ()
+            .serve(transport)
+            .await
+            .expect("legacy handshake must succeed");
+        let tools = client.peer().list_all_tools().await.expect("tools/list");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name.as_ref(), "echo");
+
+        let call = client
+            .peer()
+            .call_tool(rmcp::model::CallToolRequestParams::new("echo"))
+            .await
+            .expect("tools/call");
+        assert_eq!(call.is_error, Some(false));
+        let txt = serde_json::to_value(&call).unwrap();
+        assert_eq!(txt["content"][0]["text"], "pong");
+
+        let init_pv = seen.init_protocol_version.lock().await.clone();
+        assert!(
+            init_pv.as_deref().is_some_and(|pv| !pv.is_empty()),
+            "client initialize request must send a non-empty protocolVersion, got: {init_pv:?}"
+        );
+        let methods = seen.methods.lock().await;
+        assert_eq!(methods[0], ("initialize".into(), None));
+        assert!(
+            methods
+                .iter()
+                .any(|(m, s)| m == "notifications/initialized" && s.as_deref() == Some(SESSION_ID)),
+            "notifications/initialized must echo session id: {methods:?}"
+        );
+        assert!(
+            methods
+                .iter()
+                .any(|(m, s)| m == "tools/list" && s.as_deref() == Some(SESSION_ID)),
+            "tools/list must echo session id: {methods:?}"
+        );
+        assert!(
+            methods
+                .iter()
+                .any(|(m, s)| m == "tools/call" && s.as_deref() == Some(SESSION_ID)),
+            "tools/call must echo session id: {methods:?}"
+        );
+        drop(methods);
+        drop(client);
+        server.abort();
     }
 
     #[tokio::test]

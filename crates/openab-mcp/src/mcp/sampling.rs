@@ -11,6 +11,7 @@
 //! rate limiting (row 409) are tracked as known gaps. The non-interactive
 //! approval gate below is the headless-friendly stand-in for the consent UI.
 
+#[allow(deprecated)] // rmcp 3.x deprecates MCP sampling (SEP-2577)
 use rmcp::model::{CreateMessageResult, ErrorCode, ErrorData, Role, SamplingMessage};
 
 use crate::llm::{ContentBlock, LlmEvent, Message};
@@ -80,6 +81,7 @@ pub fn approval_gate(policy: SamplingApproval) -> Result<(), ErrorData> {
 /// last word of one block to the first of the next. (Contrast `collect_text`,
 /// which intentionally concatenates without a separator: those are streaming
 /// token fragments of one block, not separate blocks.)
+#[allow(deprecated)] // rmcp 3.x deprecates MCP sampling (SEP-2577)
 pub fn convert_messages(messages: &[SamplingMessage]) -> Result<Vec<Message>, ErrorData> {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
@@ -132,15 +134,17 @@ pub fn collect_text(events: Vec<LlmEvent>) -> Result<String, ErrorData> {
 
 /// Build a text-only [`CreateMessageResult`]: role `assistant`, stop reason
 /// `endTurn`, tagged with the model that produced it.
+#[allow(deprecated)] // rmcp 3.x deprecates MCP sampling (SEP-2577)
 pub fn build_result(text: String, model: &str) -> CreateMessageResult {
     CreateMessageResult::new(SamplingMessage::assistant_text(text), model.to_string())
         .with_stop_reason(CreateMessageResult::STOP_REASON_END_TURN)
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // rmcp 3.x deprecates MCP sampling (SEP-2577)
 mod tests {
     use super::*;
-    use rmcp::model::SamplingMessageContent;
+    use rmcp::model::SamplingMessageContentBlock;
 
     #[test]
     fn approval_parse_defaults_closed() {
@@ -195,8 +199,8 @@ mod tests {
         let msg = SamplingMessage::new_multiple(
             Role::User,
             vec![
-                SamplingMessageContent::text("first"),
-                SamplingMessageContent::text("second"),
+                SamplingMessageContentBlock::text("first"),
+                SamplingMessageContentBlock::text("second"),
             ],
         );
         let out = convert_messages(&[msg]).unwrap();

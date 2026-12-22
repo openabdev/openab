@@ -37,8 +37,8 @@ use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B6
 use base64::Engine as _;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, Content, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::CredentialStore as _;
@@ -648,11 +648,11 @@ labels/drafts, and create draft emails for the user to review and send from Gmai
 send, delete, or modify mail.";
 
 impl ServerHandler for GmailNative {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut server_info = Implementation::default();
         server_info.name = "oab-gmail-native".into();
         server_info.version = env!("CARGO_PKG_VERSION").into();
-        let mut info = ServerInfo::default();
+        let mut info = ServerConfig::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info = server_info;
         info.instructions = Some(INSTRUCTIONS.into());
@@ -675,7 +675,7 @@ impl ServerHandler for GmailNative {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let empty = Map::new();
         let args = request.arguments.as_ref().unwrap_or(&empty);
         let outcome = match request.name.as_ref() {
@@ -695,10 +695,14 @@ impl ServerHandler for GmailNative {
             }
         };
         Ok(match outcome {
-            Ok(v) => CallToolResult::success(vec![Content::text(
+            Ok(v) => CallToolResult::success(vec![ContentBlock::text(
                 serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()),
-            )]),
-            Err(e) => CallToolResult::error(vec![Content::text(redact_secrets(&format!("{e:#}")))]),
+            )])
+            .into(),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(redact_secrets(&format!("{e:#}")))])
+                    .into()
+            }
         })
     }
 }

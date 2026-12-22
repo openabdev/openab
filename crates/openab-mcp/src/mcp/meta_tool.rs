@@ -10,7 +10,6 @@ use std::time::Instant;
 use anyhow::{anyhow, Context, Result};
 use rmcp::model::{
     CallToolRequest, ClientRequest, ListToolsRequest, PaginatedRequestParams, ServerResult,
-    TaskSupport,
 };
 use rmcp::service::{PeerRequestOptions, RoleClient, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::StreamableHttpError;
@@ -199,31 +198,14 @@ async fn call_tool(
     ensure_tools_capability(&peer, server)
         .with_context(|| format!("call_tool {tool:?} on {server:?}"))?;
     // Look up the tool definition once (served from the per-server tools cache,
-    // row 503, when warm — normally no extra `tools/list` round-trip) and use it
-    // for both pre-flight guards below. Both reject before any wire traffic, so
-    // neither must touch the circuit breaker.
+    // row 503, when warm — normally no extra `tools/list` round-trip) for the
+    // input-schema pre-flight guard below. Rejects before any wire traffic so
+    // it never touches the circuit breaker.
+    // Note: rmcp 3.x removed `Tool::execution` / `TaskSupport` (SEP-2663 moved
+    // task execution to `CallToolResponse::Task`).
     let tools = fetch_tools(manager, server).await?;
     let tool_def = tools.iter().find(|t| t.name.as_ref() == tool);
-    // Guard 1 — taskSupport == "required": the MCP spec mandates such tools be
-    // driven through the `tasks` augmentation flow, which openab-agent does not
-    // implement. Reject so the LLM gets a clear reason instead of a server-side
-    // protocol error (rows 492/289).
-    if tool_def.map(|t| t.task_support()) == Some(TaskSupport::Required) {
-        tracing::info!(
-            target: "mcp.audit",
-            server,
-            tool,
-            args_sha256 = %args_sha256,
-            duration_ms = started.elapsed().as_millis() as u64,
-            outcome = "refused",
-            is_error = true,
-            "mcp call_tool exit"
-        );
-        return Err(anyhow!(
-            "tool {tool:?} on {server:?} declares taskSupport=\"required\"; openab-agent does not implement the MCP tasks augmentation flow, so this tool cannot be invoked"
-        ));
-    }
-    // Guard 2 — validate arguments against the tool's declared `inputSchema`
+    // Pre-flight guard — validate arguments against the tool's declared `inputSchema`
     // using the schema's own JSON Schema dialect (MCP rows 19-20). A dialect the
     // validator cannot compile, or arguments that violate a compilable schema,
     // are refused here rather than relayed — the model gets the precise reason
@@ -263,6 +245,23 @@ async fn call_tool(
         Ok(ServerResult::CallToolResult(r)) => {
             manager.record_tool_call_outcome(server, true);
             r
+        }
+        Ok(ServerResult::CreateTaskResult(_)) => {
+            // Server responded validly and materialized a task (SEP-2663), so
+            // reset the consecutive transport failure streak — do not trip the
+            // breaker. Refuse cleanly like the old TaskSupport::Required guard.
+            manager.record_tool_call_outcome(server, true);
+            tracing::info!(
+                target: "mcp.audit",
+                server,
+                tool,
+                args_sha256 = %args_sha256,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "refused",
+                is_error = true,
+                "mcp call_tool exit"
+            );
+            return Err(anyhow!(task_response_refusal_message(server, tool)));
         }
         Ok(_) => {
             manager.record_tool_call_outcome(server, false);
@@ -494,31 +493,17 @@ fn tool_summary(t: &rmcp::model::Tool) -> Value {
             map.insert("annotations".into(), Value::Object(a));
         }
     }
-    let support = t.task_support();
-    let ts = serde_json::to_value(support).unwrap_or(Value::String("forbidden".into()));
-    map.insert("task_support".into(), ts);
-    // Only genuine hard-blocks — ones the `call` path actually refuses — set
-    // `available:false`. A tool's `$schema` dialect is NOT reflected here: any
-    // dialect the validator can compile (draft-07, 2020-12, …) is honoured at
-    // the `call` path via `validate_args`, and a dialect it cannot compile is
-    // reported only when the tool is actually invoked. Surfacing dialect detail
-    // in the LLM-facing summary previously made models decline callable tools
-    // (exa/fs draft-07, 2026-06-05), so it stays out of this view.
-    let mut blocking: Vec<String> = Vec::new();
-    if support == TaskSupport::Required {
-        // We do not implement the MCP `tasks` augmentation flow, so a tool that
-        // *requires* it cannot be invoked (rows 289/617). The `call` path
-        // enforces the same refusal.
-        blocking.push("requires task augmentation (not implemented)".into());
-    }
-    if !blocking.is_empty() {
-        map.insert("available".into(), Value::Bool(false));
-        map.insert(
-            "unavailable_reason".into(),
-            Value::String(blocking.join("; ")),
-        );
-    }
+    // rmcp 3.x removed `Tool::execution` / `TaskSupport` (SEP-2663 moved task
+    // execution to `CallToolResponse::Task`). Keep `"task_support": "forbidden"`
+    // in the summary JSON for backward compatibility.
+    map.insert("task_support".into(), Value::String("forbidden".into()));
     Value::Object(map)
+}
+
+fn task_response_refusal_message(server: &str, tool: &str) -> String {
+    format!(
+        "tool {tool:?} on {server:?} returned a task response (SEP-2663); openab-agent does not implement MCP task polling"
+    )
 }
 
 /// Validate a `call`'s `arguments` against the tool's declared `inputSchema`
@@ -735,28 +720,141 @@ mod tests {
     }
 
     #[test]
-    fn tool_summary_marks_required_task_support_unavailable() {
-        use rmcp::model::{Tool, ToolExecution};
+    fn tool_summary_defaults_task_support_forbidden() {
+        use rmcp::model::Tool;
         use std::sync::Arc;
         let schema = Arc::new(serde_json::Map::new());
 
-        let required = Tool::new("planner", "long task", schema.clone())
-            .with_execution(ToolExecution::new().with_task_support(TaskSupport::Required));
-        let v = tool_summary(&required);
-        assert_eq!(v["task_support"], Value::String("required".into()));
-        assert_eq!(v["available"], Value::Bool(false));
-        assert_eq!(
-            v["unavailable_reason"],
-            Value::String("requires task augmentation (not implemented)".into())
-        );
-
-        // No execution metadata => defaults to forbidden and stays available
-        // (no diagnostic fields added).
+        // rmcp 3.x removed `Tool::execution` / `TaskSupport`; summary keeps
+        // `"task_support": "forbidden"` and omits diagnostic fields.
         let plain = Tool::new("echo", "echoes", schema);
         let v2 = tool_summary(&plain);
         assert_eq!(v2["task_support"], Value::String("forbidden".into()));
         assert!(v2.get("available").is_none());
         assert!(v2.get("unavailable_reason").is_none());
+    }
+
+    #[tokio::test]
+    async fn call_tool_refuses_create_task_result_and_resets_breaker() {
+        use axum::http::StatusCode;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::post;
+
+        async fn mock_task_server(raw: axum::body::Bytes) -> Response {
+            let body: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON-RPC");
+            let id = body.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            match body["method"].as_str().unwrap_or_default() {
+                "initialize" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": { "tools": {} },
+                            "serverInfo": { "name": "mock-task", "version": "1.0.0" }
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
+                "tools/list" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "tools": [{
+                                "name": "long_op",
+                                "description": "returns a SEP-2663 task",
+                                "inputSchema": { "type": "object" }
+                            }]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                "tools/call" => (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "resultType": "task",
+                            "taskId": "task-123",
+                            "status": "working",
+                            "createdAt": "2026-01-01T00:00:00Z",
+                            "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                            "ttlMs": 60000
+                        }
+                    }))
+                    .unwrap(),
+                )
+                    .into_response(),
+                other => panic!("unexpected method on mock task server: {other}"),
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = axum::Router::new().route("/mcp", post(mock_task_server));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let cfg: crate::mcp::config::McpConfig = serde_json::from_value(json!({
+            "mcpServers": {
+                "task-srv": { "type": "http", "url": format!("http://{addr}/mcp") }
+            }
+        }))
+        .expect("valid test config");
+        let manager = McpRuntimeManager::from_config(cfg);
+
+        // Connect AND warm the tools cache FIRST so neither connect()'s nor
+        // fetch_tools()'s breaker reset happens after we seed failures.
+        // call_tool then hits the connected fast path and warm cache, so only
+        // the CreateTaskResult refusal arm can reset the breaker.
+        manager
+            .connect("task-srv")
+            .await
+            .expect("initial connect must succeed");
+        fetch_tools(&manager, "task-srv")
+            .await
+            .expect("warm tools cache");
+
+        // Seed FAIL_THRESHOLD - 1 consecutive transport failures so that
+        // any single extra failure trips the breaker, whereas a valid server
+        // response (CreateTaskResult) resets the streak to 0.
+        for _ in 0..(crate::mcp::breaker::FAIL_THRESHOLD - 1) {
+            manager.record_tool_call_outcome("task-srv", false);
+        }
+
+        let err = call_tool(&manager, "task-srv", "long_op", json!({}))
+            .await
+            .expect_err("CreateTaskResult must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("task response") && msg.contains("SEP-2663"),
+            "unexpected refusal message: {msg}"
+        );
+        assert!(
+            msg.contains("task-srv") && msg.contains("long_op"),
+            "refusal message must name server and tool: {msg}"
+        );
+
+        // One more failure must NOT trip the breaker (proves the task
+        // response called record_tool_call_outcome(server, true)).
+        manager.record_tool_call_outcome("task-srv", false);
+        manager
+            .connect("task-srv")
+            .await
+            .expect("breaker must remain closed after CreateTaskResult reset + 1 failure");
+
+        server.abort();
     }
 
     #[test]
