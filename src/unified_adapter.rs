@@ -250,4 +250,3 @@ impl ChatAdapter for UnifiedGatewayAdapter {
         platform == "telegram" && self.gw_state.telegram_rich_messages
     }
 }
-
