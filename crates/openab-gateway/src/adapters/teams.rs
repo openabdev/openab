@@ -923,6 +923,45 @@ mod tests {
         assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
     }
 
+    #[tokio::test]
+    async fn jwt_rejects_expired_exp() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let expired = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3600);
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "test-app",
+            "exp": expired,
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_tampered_signature() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "test-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        let mut chars: Vec<char> = auth.chars().collect();
+        let sig_start = auth.rfind('.').unwrap() + 1;
+        let mid = sig_start + (chars.len() - sig_start) / 2;
+        chars[mid] = if chars[mid] == 'A' { 'B' } else { 'A' };
+        let tampered: String = chars.into_iter().collect();
+        let err = adapter.validate_jwt(&tampered, &activity).await.unwrap_err();
+        assert!(err.to_string().contains("InvalidSignature"), "unexpected err: {err}");
+    }
+
     // --- Activity deserialization ---
 
     #[test]
