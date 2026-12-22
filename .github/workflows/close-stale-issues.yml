@@ -5,13 +5,16 @@ on:
     - cron: '0 9 * * *'  # daily at 09:00 UTC
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   close-stale:
     runs-on: ubuntu-latest
     permissions:
       issues: write
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const label = 'closing-soon';
