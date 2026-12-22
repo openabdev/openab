@@ -1,7 +1,7 @@
 //! UnifiedGatewayAdapter — routes ChatAdapter calls through in-process gateway
 //! platform adapters based on the ChannelRef.platform field.
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use openab_core::adapter::{ChannelRef, ChatAdapter, MessageRef};
 use openab_gateway::schema::{Content, GatewayReply, ReplyChannel};
@@ -76,26 +76,6 @@ impl UnifiedGatewayAdapter {
                         &self.gw_state.event_tx,
                     )
                     .await;
-                }
-            }
-            #[cfg(feature = "googlechat")]
-            "googlechat" => {
-                if let Some(ref gc) = self.gw_state.google_chat {
-                    if reply.command.is_none() {
-                        return gc
-                            .deliver_message(reply)
-                            .await
-                            .map(Some)
-                            .map_err(anyhow::Error::msg);
-                    }
-                    gc.handle_reply(reply, &self.gw_state.event_tx).await;
-                } else if reply.command.is_none() {
-                    return Err(anyhow!("googlechat adapter is not configured"));
-                } else {
-                    tracing::warn!(
-                        command = ?reply.command.as_deref(),
-                        "googlechat command dropped: adapter is not configured"
-                    );
                 }
             }
             #[cfg(feature = "wecom")]
@@ -268,37 +248,5 @@ impl ChatAdapter for UnifiedGatewayAdapter {
         // table→code-block pre-pass so tables display with proper formatting.
         // Only applies to Telegram; other platforms in unified mode keep wrapping.
         platform == "telegram" && self.gw_state.telegram_rich_messages
-    }
-}
-
-#[cfg(all(test, feature = "googlechat"))]
-mod tests {
-    use super::*;
-    use openab_gateway::adapters::googlechat::GoogleChatAdapter;
-    use tokio::sync::broadcast;
-
-    #[tokio::test]
-    async fn googlechat_send_failure_propagates_in_unified_mode() {
-        let (event_tx, _event_rx) = broadcast::channel(4);
-        let mut state = AppState::test_default(event_tx);
-        // No credential source: delivery fails before any network access.
-        state.google_chat = Some(GoogleChatAdapter::new(None, None, None));
-        let adapter = UnifiedGatewayAdapter::new(Arc::new(state));
-        let channel = ChannelRef {
-            platform: "googlechat".into(),
-            channel_id: "spaces/TEST".into(),
-            thread_id: None,
-            parent_id: None,
-            origin_event_id: Some("evt_test".into()),
-        };
-
-        let err = adapter
-            .send_message(&channel, "hello")
-            .await
-            .expect_err("unified mode must not synthesize success after delivery failure");
-        assert!(
-            err.to_string().contains("no credentials configured"),
-            "{err}"
-        );
     }
 }

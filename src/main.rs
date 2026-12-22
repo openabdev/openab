@@ -3,7 +3,6 @@ mod ctl;
     feature = "telegram",
     feature = "line",
     feature = "feishu",
-    feature = "googlechat",
     feature = "wecom",
     feature = "acp",
     feature = "lineworks",
@@ -164,9 +163,7 @@ enum GmailNativeAction {
 }
 
 /// Returns true if any unified platform is enabled and its corresponding
-/// feature is compiled in. Google Chat uses its config-first resolver so
-/// `[googlechat].enabled` can activate the adapter without a duplicate env var,
-/// and WeCom activates on either `WECOM_CORP_ID` or a credential-complete
+/// feature is compiled in. WeCom activates on either `WECOM_CORP_ID` or a credential-complete
 /// `[wecom]` section (#1389). Remaining platforms are still env-signaled —
 /// config-only activation parity is tracked on #1356.
 /// Single source of truth — used by both startup validation and adapter init.
@@ -176,13 +173,6 @@ fn has_unified_platform(cfg: &config::Config) -> bool {
         || (cfg!(feature = "feishu") && std::env::var("FEISHU_APP_ID").is_ok())
         || (cfg!(feature = "wecom")
             && (std::env::var("WECOM_CORP_ID").is_ok() || has_unified_wecom_config(cfg)))
-        || (cfg!(feature = "googlechat")
-            && cfg
-                .googlechat
-                .clone()
-                .unwrap_or_default()
-                .resolve()
-                .enabled)
         // ACP is a first-class embedded endpoint: an ACP-only deploy (no discord/slack/
         // gateway/telegram) must not trip the "no adapter configured" preflight bail and
         // must start the embedded HTTP server that hosts /acp.
@@ -264,7 +254,7 @@ fn gateway_section_trust(gw: &config::GatewayConfig) -> openab_core::trust::Trus
 /// Apply a platform's first-class trust section to the registry, or — when the
 /// platform is active but still trust-driven by the deprecated uniform
 /// `GATEWAY_ALLOW_ALL_USERS`/`GATEWAY_ALLOWED_USERS` env — log the Phase 1
-/// deprecation warning (#1356). Shared by the `[wecom]`/`[googlechat]`/
+/// deprecation warning (#1356). Shared by the `[wecom]`/
 /// `[feishu]`/`[lineworks]` overrides; same override shape as the bespoke
 /// `[telegram]`/`[line]` blocks.
 ///
@@ -437,7 +427,7 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|e| anyhow::anyhow!("OAB MCP facade exited: {e:#}"));
         }
         anyhow::bail!(
-            "no adapter configured — add [discord], [slack], [telegram], [wecom], [googlechat], or [gateway] to config (or [mcp] for facade-only mode), or set platform env vars (TELEGRAM_BOT_TOKEN, etc.)"
+            "no adapter configured — add [discord], [slack], [telegram], [wecom], or [gateway] to config (or [mcp] for facade-only mode), or set platform env vars (TELEGRAM_BOT_TOKEN, etc.)"
         );
     }
 
@@ -478,7 +468,6 @@ async fn main() -> anyhow::Result<()> {
         feature = "telegram",
         feature = "line",
         feature = "feishu",
-        feature = "googlechat",
         feature = "wecom",
         feature = "acp",
         feature = "lineworks",
@@ -633,7 +622,6 @@ async fn main() -> anyhow::Result<()> {
             "line",
             "feishu",
             "wecom",
-            "googlechat",
             "acp",
             "lineworks",
         ] {
@@ -751,7 +739,7 @@ async fn main() -> anyhow::Result<()> {
         // NOTE: deliberately NOT routed through platform_trust_override —
         // LineConfig is a bespoke type that grows group-policy fields next
         // (#1355 follow-up), unlike the shared PlatformTrustConfig used by
-        // wecom/googlechat below.
+        // wecom below.
         //
         // Also resolves when running env-only (no [line] section but
         // LINE_ALLOW_ALL_USERS / LINE_ALLOWED_USERS set), matching the
@@ -797,8 +785,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        // WeCom / Google Chat: same first-class override shape as
-        // LINE above, via the shared [wecom]/[googlechat] trust
+        // WeCom: same first-class override shape as
+        // LINE above, via the shared [wecom] trust
         // sections (#1358, #1359, #1360). L2 stays on the shared GATEWAY_*
         // channel values; L3 mirrors the resolved per-platform section.
         platform_trust_override(
@@ -807,18 +795,6 @@ async fn main() -> anyhow::Result<()> {
             &cfg.wecom.as_ref().map(|w| w.trust_config()),
             "WECOM",
             cfg!(feature = "wecom") && std::env::var("WECOM_CORP_ID").is_ok(),
-            allow_all_channels,
-            &allowed_channels,
-        );
-        platform_trust_override(
-            &mut reg,
-            "googlechat",
-            &cfg.googlechat.as_ref().map(|g| g.trust_config()),
-            "GOOGLE_CHAT",
-            cfg!(feature = "googlechat")
-                && std::env::var("GOOGLE_CHAT_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false),
             allow_all_channels,
             &allowed_channels,
         );
@@ -985,16 +961,6 @@ async fn main() -> anyhow::Result<()> {
     if cfg.telegram.is_some() || std::env::var("TELEGRAM_BOT_TOKEN").is_ok() {
         configured_platforms.push("telegram");
     }
-    #[cfg(feature = "googlechat")]
-    if cfg
-        .googlechat
-        .clone()
-        .unwrap_or_default()
-        .resolve()
-        .enabled
-    {
-        configured_platforms.push("googlechat");
-    }
     #[cfg(feature = "lineworks")]
     if lineworks_activated(cfg.lineworks.as_ref()) {
         configured_platforms.push("lineworks");
@@ -1137,7 +1103,6 @@ async fn main() -> anyhow::Result<()> {
         feature = "telegram",
         feature = "line",
         feature = "feishu",
-        feature = "googlechat",
         feature = "wecom",
         feature = "acp",
         feature = "lineworks",
@@ -1267,24 +1232,6 @@ async fn main() -> anyhow::Result<()> {
                     debounce_secs: r.debounce_secs,
                 });
             }
-            // First-class `[googlechat]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + GOOGLE_CHAT_* env
-            // fallback, #1379). Applied before warn_unenforceable_l1 so a
-            // config-supplied audience (JWT verifier) is not falsely flagged.
-            #[cfg(feature = "googlechat")]
-            if let Some(ref g) = cfg.googlechat {
-                let r = g.resolve();
-                gw_state_inner.apply_googlechat_config(openab_gateway::GatewayGoogleChatConfig {
-                    enabled: r.enabled,
-                    sa_key_json: r.sa_key_json,
-                    sa_key_file: r.sa_key_file,
-                    access_token: r.access_token,
-                    use_adc: r.use_adc,
-                    adc_target_service_account: r.adc_target_service_account,
-                    audience: r.audience,
-                    webhook_path: r.webhook_path,
-                });
-            }
             // First-class `[feishu]` config overrides env-derived values
             // (config-authoritative + ${} expansion + FEISHU_* env fallback,
             // #1377). Applied before warn_unenforceable_l1 so a
@@ -1409,15 +1356,6 @@ async fn main() -> anyhow::Result<()> {
                         &w.config.webhook_path,
                         axum::routing::post(openab_gateway::adapters::wecom::webhook),
                     );
-            }
-
-            #[cfg(feature = "googlechat")]
-            if gw_state.google_chat.is_some() {
-                info!(path = %gw_state.googlechat_webhook_path, "unified: googlechat adapter enabled");
-                app = app.route(
-                    &gw_state.googlechat_webhook_path,
-                    axum::routing::post(openab_gateway::adapters::googlechat::webhook),
-                );
             }
 
             // ACP server endpoint — mount on the embedded gateway so `openab run`
@@ -1566,10 +1504,6 @@ async fn main() -> anyhow::Result<()> {
         #[cfg(feature = "telegram")]
         if let Some(ref a) = shared_unified_adapter {
             cron_adapters.insert("telegram".into(), a.clone());
-        }
-        #[cfg(feature = "googlechat")]
-        if let Some(ref a) = shared_unified_adapter {
-            cron_adapters.insert("googlechat".into(), a.clone());
         }
         #[cfg(feature = "lineworks")]
         if let Some(ref a) = shared_unified_adapter {
@@ -1900,7 +1834,6 @@ mod tests {
             std::env::remove_var("LINE_CHANNEL_SECRET");
             std::env::remove_var("FEISHU_APP_ID");
             std::env::remove_var("WECOM_CORP_ID");
-            std::env::remove_var("GOOGLE_CHAT_ENABLED");
         }
 
         let no_platform_cfg = config::parse_config_str("", "test").unwrap();
@@ -1909,45 +1842,13 @@ mod tests {
         clear_all();
         assert!(!has_unified_platform(&no_platform_cfg));
 
-        // Case 2: GOOGLE_CHAT_ENABLED=true → true only if feature compiled
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "true");
-        assert_eq!(
-            has_unified_platform(&no_platform_cfg),
-            cfg!(feature = "googlechat")
-        );
-
-        // Case 3: GOOGLE_CHAT_ENABLED=yes (invalid) → false
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "yes");
-        assert!(!has_unified_platform(&no_platform_cfg));
-
-        // Case 4: TELEGRAM_BOT_TOKEN → true only if feature compiled
+        // Case 2: TELEGRAM_BOT_TOKEN → true only if feature compiled
         clear_all();
         std::env::set_var("TELEGRAM_BOT_TOKEN", "test-token");
         assert_eq!(
             has_unified_platform(&no_platform_cfg),
             cfg!(feature = "telegram")
         );
-
-        // Case 5: config-only Google Chat activation → true without env
-        clear_all();
-        let googlechat_enabled = config::parse_config_str(
-            "[googlechat]\nenabled = true\naccess_token = \"test-token\"\n",
-            "test",
-        )
-        .unwrap();
-        assert_eq!(
-            has_unified_platform(&googlechat_enabled),
-            cfg!(feature = "googlechat")
-        );
-
-        // Case 6: config-authoritative false beats GOOGLE_CHAT_ENABLED=true
-        clear_all();
-        std::env::set_var("GOOGLE_CHAT_ENABLED", "true");
-        let googlechat_disabled =
-            config::parse_config_str("[googlechat]\nenabled = false\n", "test").unwrap();
-        assert!(!has_unified_platform(&googlechat_disabled));
 
         // Cleanup
         clear_all();

@@ -42,7 +42,7 @@ fn reply_message_limit(platform: &str, adapter_limit: usize) -> usize {
 /// `platform`, given the adapter's own preference. Forces send-once for:
 ///   - `acp`: streams append-only `agent_message_chunk` deltas, not edits.
 ///   - platforms in `NON_STREAMING_PLATFORMS` — no message-edit API, or an edit
-///     API that cannot be driven per-token (e.g. `googlechat`) — see
+///     API that cannot be driven per-token (e.g. `line`) — see
 ///     `NON_STREAMING_PLATFORMS` for the per-platform rationale and
 ///     `platform_supports_streaming`.
 ///
@@ -778,7 +778,7 @@ impl AdapterRouter {
         let message_limit = reply_message_limit(&thread_channel.platform, adapter.message_limit());
         // Decide streaming explicitly by platform, not by whatever the unified
         // adapter's Telegram flag happens to be. ACP streams append-only deltas
-        // (not cosmetic edits); Google Chat / LINE can't sustain in-place edits.
+        // (not cosmetic edits); LINE can't sustain in-place edits.
         // See `resolve_streaming`.
         let streaming = resolve_streaming(
             &thread_channel.platform,
@@ -1952,15 +1952,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_streaming_forces_send_once_for_acp_and_googlechat() {
+    fn resolve_streaming_forces_send_once_for_acp_and_line() {
         // Editable platforms honor the adapter's own streaming preference.
         assert!(resolve_streaming("discord", true));
         assert!(!resolve_streaming("discord", false));
         assert!(resolve_streaming("telegram", true));
         // ACP streams append-only deltas, not cosmetic edits → always send-once.
         assert!(!resolve_streaming("acp", true));
-        // Google Chat: synthetic id can't be patched (400 INVALID_ARGUMENT) → send-once regardless of pref.
-        assert!(!resolve_streaming("googlechat", true));
         // LINE: no edit API → send-once.
         assert!(!resolve_streaming("line", true));
     }
@@ -2999,10 +2997,6 @@ mod cosmetic_edit_tests {
         assert_eq!(
             session_pool_key("feishu", "oc_1", Some("om_root")),
             "feishu:om_root"
-        );
-        assert_eq!(
-            session_pool_key("googlechat", "spaces/S1", Some("spaces/S1/threads/T1")),
-            "googlechat:spaces/S1/threads/T1"
         );
         assert_eq!(session_pool_key("discord", "999", None), "discord:999");
     }

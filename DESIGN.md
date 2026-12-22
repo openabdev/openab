@@ -1,6 +1,6 @@
 # The Design of OpenAB
 
-OpenAB (Open Agent Broker) is a lightweight, secure, cloud-native harness that bridges messaging platforms and any [ACP](https://github.com/anthropics/agent-protocol)-compatible coding CLI over stdio JSON-RPC. It connects Discord, Slack, Telegram, LINE, Feishu/Lark, Google Chat — and any future platform — to Kiro CLI, Claude Code, Codex, Gemini, OpenCode, Copilot CLI, and any future agent.
+OpenAB (Open Agent Broker) is a lightweight, secure, cloud-native harness that bridges messaging platforms and any [ACP](https://github.com/anthropics/agent-protocol)-compatible coding CLI over stdio JSON-RPC. It connects Discord, Slack, Telegram, LINE, Feishu/Lark — and any future platform — to Kiro CLI, Claude Code, Codex, Gemini, OpenCode, Copilot CLI, and any future agent.
 
 This document describes the design philosophy behind OpenAB — the decisions we made, the decisions we deliberately did not make, and why.
 
@@ -84,8 +84,6 @@ This is a fundamental architectural difference. OpenClaw, for example, was origi
 │   LINE       │◄──webhook──┌──────────────────┐
 ├──────────────┤            │  Custom Gateway  │
 │  Feishu/Lark │◄───WS──────│  (standalone)    │
-├──────────────┤            │                  │
-│ Google Chat  │◄──webhook──│                  │
 └──────────────┘            └──────────────────┘
 ```
 
@@ -93,7 +91,7 @@ This is a fundamental architectural difference. OpenClaw, for example, was origi
 
 **Native adapters** (Discord, Slack) connect directly from the OpenAB binary. Both use outbound connections only — Discord via WebSocket Gateway, Slack via Socket Mode — so OpenAB never needs an inbound port.
 
-**Gateway adapters** (Telegram, LINE, Feishu/Lark, Google Chat) run through the standalone Custom Gateway service. The gateway handles inbound webhooks and platform credentials; OpenAB connects to it via outbound WebSocket. This separation keeps webhook complexity and platform secrets out of the core binary.
+**Gateway adapters** (Telegram, LINE, Feishu/Lark) run through the standalone Custom Gateway service. The gateway handles inbound webhooks and platform credentials; OpenAB connects to it via outbound WebSocket. This separation keeps webhook complexity and platform secrets out of the core binary.
 
 The preferred future direction is for all platforms — including Discord and Slack — to go through the gateway, making OpenAB purely outbound. This is tracked in [ADR: Custom Gateway](adr/custom-gateway.md).
 

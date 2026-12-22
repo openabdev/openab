@@ -2077,7 +2077,6 @@ mod telegram_upgrade_cleanup_tests {
         assert!(!is_legacy_telegram_thread_candidate("discord:42"));
         assert!(!is_legacy_telegram_thread_candidate("slack:1700000000.123456"));
         assert!(!is_legacy_telegram_thread_candidate("feishu:om_root"));
-        assert!(!is_legacy_telegram_thread_candidate("googlechat:spaces/A/threads/B"));
         assert!(!is_legacy_telegram_thread_candidate("telegram:"));
         assert!(!is_legacy_telegram_thread_candidate("telegram:0"));
         assert!(!is_legacy_telegram_thread_candidate("telegram:+42"));
@@ -2115,10 +2114,6 @@ mod telegram_upgrade_cleanup_tests {
                 "sess_slack".to_string(),
             ),
             ("feishu:om_root123".to_string(), "sess_feishu".to_string()),
-            (
-                "googlechat:spaces/S1/threads/T1".to_string(),
-                "sess_gchat".to_string(),
-            ),
             (
                 "acp:acp_00000000-0000-0000-0000-000000000000".to_string(),
                 "sess_00000000-0000-0000-0000-000000000000".to_string(),
@@ -2191,10 +2186,6 @@ mod telegram_upgrade_cleanup_tests {
             assert_eq!(
                 state.persisted.get("feishu:om_root123").map(String::as_str),
                 Some("sess_feishu")
-            );
-            assert_eq!(
-                state.persisted.get("googlechat:spaces/S1/threads/T1").map(String::as_str),
-                Some("sess_gchat")
             );
             assert_eq!(
                 state

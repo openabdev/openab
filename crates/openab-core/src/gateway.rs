@@ -47,9 +47,9 @@ fn platform_acks_writes(platform: &str) -> bool {
 
 /// Platforms whose gateway adapters acknowledge normal send replies with a
 /// `GatewayResponse`. This capability is independent of cosmetic streaming:
-/// Google Chat is send-once, but its adapter reports API/auth failures and core
-/// must retain the request id to observe them.
-const REPLY_RESPONSE_PLATFORMS: &[&str] = &["googlechat"];
+/// a send-once adapter that reports API/auth failures needs core to retain the
+/// request id to observe them.
+const REPLY_RESPONSE_PLATFORMS: &[&str] = &[];
 
 fn platform_acks_replies(platform: &str) -> bool {
     REPLY_RESPONSE_PLATFORMS.contains(&platform)
@@ -68,14 +68,11 @@ fn reply_requires_ack(platform: &str, streaming: bool) -> bool {
 /// text. Without a usable edit path, those updates become duplicate messages:
 ///
 /// - `line` / `lineworks`: no message-edit API.
-/// - `googlechat`: editing requires a real message resource name, but unified
-///   fallback IDs are synthetic; its per-space quota also makes rapid edits
-///   unsuitable. See <https://developers.google.com/workspace/chat/limits>.
 ///
 /// NOTE: like `EDIT_RESPONSE_PLATFORMS`, this is platform identity standing in
 /// for a capability. Replace it with a negotiated capability when available;
 /// until then, add every platform that cannot support cosmetic edits here.
-const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks", "googlechat"];
+const NON_STREAMING_PLATFORMS: &[&str] = &["line", "lineworks"];
 
 /// Whether cosmetic streaming (placeholder + in-place edits) is possible on
 /// `platform`. See `NON_STREAMING_PLATFORMS`. `pub(crate)` so the shared
@@ -1714,18 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn googlechat_rate_limit_forces_send_once() {
-        // Google Chat has an edit API, but the unified adapter's synthetic
-        // message id is not a valid resource name, so patch returns 400
-        // INVALID_ARGUMENT; the documented 1 write/sec-per-space quota further
-        // constrains high-frequency editing. Force send-once.
-        assert!(!platform_supports_streaming("googlechat"));
-    }
-
-    #[test]
-    fn googlechat_send_once_still_requires_delivery_ack() {
-        assert!(platform_acks_replies("googlechat"));
-        assert!(reply_requires_ack("googlechat", false));
+    fn send_once_non_ack_platform_and_streaming_ack_behavior() {
         assert!(!reply_requires_ack("line", false));
         // Preserve legacy behavior: streaming adapters still carry request IDs.
         assert!(reply_requires_ack("discord", true));
@@ -1739,10 +1725,10 @@ mod tests {
             success: false,
             thread_id: None,
             message_id: None,
-            error: Some("googlechat API returned 403".into()),
+            error: Some("gateway API returned 403".into()),
         })
         .expect_err("success=false must reach core as Err");
-        assert!(err.to_string().contains("googlechat API returned 403"));
+        assert!(err.to_string().contains("gateway API returned 403"));
     }
 
     #[test]
