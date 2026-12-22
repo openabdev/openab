@@ -37,7 +37,6 @@ Each `schema/<platform>.toml` has three schema-driven parts:
 | telegram | [schema/telegram.toml](./schema/telegram.toml) |
 | discord | [schema/discord.toml](./schema/discord.toml) |
 | feishu | [schema/feishu.toml](./schema/feishu.toml) (deprecated — removed in 0.11.0, #1797) |
-| wecom | [schema/wecom.toml](./schema/wecom.toml) (deprecated — removed in 0.11.0, #1797) |
 | lineworks | [schema/lineworks.toml](./schema/lineworks.toml) |
 
 ---

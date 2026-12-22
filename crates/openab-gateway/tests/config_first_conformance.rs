@@ -25,7 +25,6 @@ use std::path::Path;
 ///
 /// - `[telegram]` → `TelegramConfig` (#1297)
 /// - `[line]`     → `LineConfig` (#1381)
-/// - `[wecom]`    → `WecomConfig` (#1382)
 /// - `[feishu]`   → `FeishuConfig` (#1385)
 /// - `[lineworks]` → `LineWorksConfig`
 ///
@@ -74,17 +73,6 @@ const COVERED: &[&str] = &[
     "FEISHU_CARD_PROMOTE_BYTES",
     "FEISHU_CARD_IDLE_FINALIZE_MS",
     "FEISHU_ALLOW_ALL_USERS",
-    // wecom
-    "WECOM_CORP_ID",
-    "WECOM_SECRET",
-    "WECOM_TOKEN",
-    "WECOM_ENCODING_AES_KEY",
-    "WECOM_AGENT_ID",
-    "WECOM_WEBHOOK_PATH",
-    "WECOM_STREAMING_ENABLED",
-    "WECOM_DEBOUNCE_SECS",
-    "WECOM_ALLOW_ALL_USERS",
-    "WECOM_ALLOWED_USERS",
     // lineworks
     "LINEWORKS_BOT_ID",
     "LINEWORKS_BOT_SECRET",
@@ -107,7 +95,6 @@ const PLATFORM_PREFIXES: &[&str] = &[
     "LINE_",
     "LINEWORKS_",
     "FEISHU_",
-    "WECOM_",
 ];
 
 /// Extract platform-prefixed env-var string literals from Rust source text.

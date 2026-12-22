@@ -100,25 +100,6 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_all_users = false               # L3 identity trust; default deny-all. env fallback: LINEWORKS_ALLOW_ALL_USERS
 # allowed_users = ["userId-uuid"]       # userIds admitted when allow_all_users=false. env fallback: LINEWORKS_ALLOWED_USERS
 
-# --- WeCom (first-class trust section) ---
-# Same shape as [line]: L3 identity trust per platform, replacing the uniform
-# GATEWAY_ALLOW_ALL_USERS / GATEWAY_ALLOWED_USERS env for that platform
-# (deprecated: warns at startup; becomes an error in Phase 2). Platform
-# credentials stay on their gateway env vars (WECOM_CORP_ID/WECOM_SECRET).
-# DEPRECATED (#1797): The WeCom adapter is deprecated and will be removed in 0.11.0.
-# It continues to work unchanged through the final 0.10.x patch release.
-# [wecom]
-# corp_id          = "${WECOM_CORP_ID}"          # env fallback: WECOM_CORP_ID
-# secret           = "${WECOM_SECRET}"           # env fallback: WECOM_SECRET
-# token            = "${WECOM_TOKEN}"            # callback token (L1); env fallback: WECOM_TOKEN
-# encoding_aes_key = "${WECOM_ENCODING_AES_KEY}" # 43 chars (L1); env fallback: WECOM_ENCODING_AES_KEY
-# agent_id         = "1000002"                   # numeric; env fallback: WECOM_AGENT_ID
-# webhook_path = "/webhook/wecom"       # env fallback: WECOM_WEBHOOK_PATH
-# streaming_enabled = false             # env fallback: WECOM_STREAMING_ENABLED
-# debounce_secs = 3                     # env fallback: WECOM_DEBOUNCE_SECS
-# allow_all_users = false               # env fallback: WECOM_ALLOW_ALL_USERS
-# allowed_users = ["zhangsan", "lisi"]  # WeCom UserIDs (tenant-assigned, freeform strings)
-#                                       # env fallback: WECOM_ALLOWED_USERS (comma-separated)
 
 # --- Feishu/Lark (first-class section; config-first with FEISHU_* env fallback) ---
 # app_id + app_secret are mandatory (after env fallback); incomplete = adapter disabled.

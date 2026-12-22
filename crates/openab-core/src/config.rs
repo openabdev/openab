@@ -240,7 +240,6 @@ pub struct Config {
     pub telegram: Option<TelegramConfig>,
     pub line: Option<LineConfig>,
     pub lineworks: Option<LineWorksConfig>,
-    pub wecom: Option<WecomConfig>,
     pub feishu: Option<FeishuConfig>,
     pub agentcore: Option<AgentCoreConfig>,
     /// OAB MCP Facade (`[mcp]` — OAB MCP Adapter ADR §6.2/§6.3). Presence is
@@ -1079,116 +1078,6 @@ impl LineWorksConfig {
     }
 }
 
-/// First-class `[wecom]` section — credentials, connection, and L3 identity
-/// trust for the WeCom adapter. Config-first invariant (#1375): each field
-/// resolves `[wecom].field` (with `${}` expansion) → `WECOM_*` env var →
-/// default. Graduates from the shared [`PlatformTrustConfig`] (#1378).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct WecomConfig {
-    /// Corp ID. Env fallback: `WECOM_CORP_ID`.
-    pub corp_id: Option<String>,
-    /// App secret (access-token exchange). Env fallback: `WECOM_SECRET`.
-    pub secret: Option<String>,
-    /// Callback token (signature verification, L1). Env fallback: `WECOM_TOKEN`.
-    pub token: Option<String>,
-    /// Callback AES key (43 chars, message decryption, L1). Env fallback:
-    /// `WECOM_ENCODING_AES_KEY`.
-    pub encoding_aes_key: Option<String>,
-    /// Agent ID (numeric). Env fallback: `WECOM_AGENT_ID`.
-    pub agent_id: Option<String>,
-    /// Webhook mount path. Env fallback: `WECOM_WEBHOOK_PATH`
-    /// (default `/webhook/wecom`).
-    pub webhook_path: Option<String>,
-    /// Streaming (recall + resend) opt-in. Env fallback:
-    /// `WECOM_STREAMING_ENABLED` (default false).
-    pub streaming_enabled: Option<bool>,
-    /// Debounce window in seconds. Env fallback: `WECOM_DEBOUNCE_SECS`
-    /// (default 3).
-    pub debounce_secs: Option<u64>,
-    /// Explicit flag: true = allow all users, false = check `allowed_users`.
-    /// When not set, defaults to `false` (deny-all, per identity-trust-none
-    /// ADR). Env fallback: `WECOM_ALLOW_ALL_USERS` (empty string = unset).
-    pub allow_all_users: Option<bool>,
-    /// WeCom UserIDs (tenant-assigned, freeform strings) allowed to interact.
-    /// Only checked when `allow_all_users` resolves to `false`. Env fallback:
-    /// `WECOM_ALLOWED_USERS` (comma-separated).
-    pub allowed_users: Option<Vec<String>>,
-}
-
-/// Fully resolved WeCom settings (config → env → default applied).
-#[derive(Debug, Clone)]
-pub struct ResolvedWecom {
-    pub corp_id: Option<String>,
-    pub secret: Option<String>,
-    pub token: Option<String>,
-    pub encoding_aes_key: Option<String>,
-    pub agent_id: Option<String>,
-    pub webhook_path: String,
-    pub streaming_enabled: bool,
-    pub debounce_secs: u64,
-    pub allow_all_users: bool,
-    pub allowed_users: Vec<String>,
-}
-
-impl WecomConfig {
-    /// Resolve every field: config value (if set) → `WECOM_*` env → default.
-    /// String fields filter empty strings from `${}` expansion of unset vars.
-    pub fn resolve(&self) -> ResolvedWecom {
-        let opt_str = |cfg: &Option<String>, env: &str| -> Option<String> {
-            cfg.as_ref()
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .or_else(|| std::env::var(env).ok())
-        };
-        ResolvedWecom {
-            corp_id: opt_str(&self.corp_id, "WECOM_CORP_ID"),
-            secret: opt_str(&self.secret, "WECOM_SECRET"),
-            token: opt_str(&self.token, "WECOM_TOKEN"),
-            encoding_aes_key: opt_str(&self.encoding_aes_key, "WECOM_ENCODING_AES_KEY"),
-            agent_id: opt_str(&self.agent_id, "WECOM_AGENT_ID"),
-            webhook_path: opt_str(&self.webhook_path, "WECOM_WEBHOOK_PATH")
-                .unwrap_or_else(|| "/webhook/wecom".into()),
-            streaming_enabled: self.streaming_enabled.unwrap_or_else(|| {
-                std::env::var("WECOM_STREAMING_ENABLED")
-                    .map(|v| v == "true" || v == "1")
-                    .unwrap_or(false)
-            }),
-            debounce_secs: self.debounce_secs.unwrap_or_else(|| {
-                std::env::var("WECOM_DEBOUNCE_SECS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(3)
-            }),
-            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
-                std::env::var("WECOM_ALLOW_ALL_USERS")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(false)
-            }),
-            allowed_users: match &self.allowed_users {
-                Some(list) => list.clone(),
-                None => std::env::var("WECOM_ALLOWED_USERS")
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            },
-        }
-    }
-
-    /// Trust-fields view for the shared registry override path, preserving
-    /// the semantics the section had as a [`PlatformTrustConfig`].
-    pub fn trust_config(&self) -> PlatformTrustConfig {
-        PlatformTrustConfig {
-            allow_all_users: self.allow_all_users,
-            allowed_users: self.allowed_users.clone(),
-        }
-    }
-}
-
 /// First-class `[feishu]` section — credentials, connection, behavior, and
 /// L3 identity trust for the Feishu/Lark adapter. Config-first invariant
 /// (#1375, #1377): each field resolves `[feishu].field` (with `${}`
@@ -1408,8 +1297,7 @@ pub struct ResolvedPlatformTrust {
 
 impl PlatformTrustConfig {
     /// Resolve both fields against `{prefix}_ALLOW_ALL_USERS` /
-    /// `{prefix}_ALLOWED_USERS` env fallbacks (e.g. prefix `"WECOM"`,
-    /// etc.).
+    /// `{prefix}_ALLOWED_USERS` env fallbacks (e.g. prefix `"LINEWORKS"`).
     pub fn resolve_with_env(&self, prefix: &str) -> ResolvedPlatformTrust {
         let allowed_users: Vec<String> = match &self.allowed_users {
             Some(list) => list.clone(),
@@ -2823,68 +2711,6 @@ allowed_users = ["U1234567890abcdef0123456789abcdef"]
         std::env::remove_var("LINE_ALLOWED_USERS");
     }
 
-    /// All `WECOM_*` env scenarios in ONE test — env is process-global (same
-    /// pattern as `line_resolve_all_scenarios`). Only credential/connection
-    /// fields here; the trust fields share `PlatformTrustConfig` semantics
-    /// via `trust_config()` and are covered by `platform_trust_resolve_all_scenarios`.
-    #[test]
-    fn wecom_resolve_all_scenarios() {
-        for k in [
-            "WECOM_CORP_ID",
-            "WECOM_SECRET",
-            "WECOM_TOKEN",
-            "WECOM_ENCODING_AES_KEY",
-            "WECOM_AGENT_ID",
-            "WECOM_WEBHOOK_PATH",
-            "WECOM_STREAMING_ENABLED",
-            "WECOM_DEBOUNCE_SECS",
-        ] {
-            std::env::remove_var(k);
-        }
-        // --- defaults ---
-        let r = WecomConfig::default().resolve();
-        assert!(r.corp_id.is_none());
-        assert_eq!(r.webhook_path, "/webhook/wecom");
-        assert!(!r.streaming_enabled);
-        assert_eq!(r.debounce_secs, 3);
-
-        // --- config wins over env ---
-        std::env::set_var("WECOM_CORP_ID", "env-corp");
-        std::env::set_var("WECOM_DEBOUNCE_SECS", "9");
-        let cfg = WecomConfig {
-            corp_id: Some("cfg-corp".into()),
-            debounce_secs: Some(5),
-            ..Default::default()
-        };
-        let r = cfg.resolve();
-        assert_eq!(r.corp_id.as_deref(), Some("cfg-corp"));
-        assert_eq!(r.debounce_secs, 5);
-
-        // --- empty-string ${} expansion falls through to env ---
-        let cfg = WecomConfig {
-            corp_id: Some("".into()),
-            ..Default::default()
-        };
-        assert_eq!(cfg.resolve().corp_id.as_deref(), Some("env-corp"));
-        assert_eq!(cfg.resolve().debounce_secs, 9); // env fallback
-
-        // --- trust_config() preserves trust semantics ---
-        let cfg = WecomConfig {
-            allow_all_users: Some(true),
-            allowed_users: Some(vec!["zhangsan".into()]),
-            ..Default::default()
-        };
-        let t = cfg.trust_config();
-        assert_eq!(t.allow_all_users, Some(true));
-        assert_eq!(
-            t.allowed_users.as_deref(),
-            Some(&["zhangsan".to_string()][..])
-        );
-
-        std::env::remove_var("WECOM_CORP_ID");
-        std::env::remove_var("WECOM_DEBOUNCE_SECS");
-    }
-
     /// All `FEISHU_*` env scenarios in ONE test (env is process-global).
     #[test]
     fn feishu_resolve_pairs_scenarios() {
@@ -3003,24 +2829,11 @@ card_streaming_mode = "post"
 [discord]
 bot_token = "x"
 
-[wecom]
-corp_id = "corp1"
-token = "tok"
-allowed_users = ["zhangsan", "lisi"]
-
 [lineworks]
 bot_id = "123"
 allowed_users = ["uuid-a", "uuid-b"]
 "#;
         let cfg = parse_config_str(toml_str, "test").unwrap();
-        let wecom = cfg.wecom.expect("wecom section");
-        assert_eq!(wecom.corp_id.as_deref(), Some("corp1"));
-        assert_eq!(wecom.token.as_deref(), Some("tok"));
-        assert_eq!(
-            wecom.allowed_users.as_deref(),
-            Some(&["zhangsan".to_string(), "lisi".to_string()][..])
-        );
-        assert_eq!(wecom.allow_all_users, None);
         let lw = cfg.lineworks.expect("lineworks section");
         assert_eq!(lw.bot_id.as_deref(), Some("123"));
         assert_eq!(lw.allow_all_users, None);
@@ -3039,39 +2852,38 @@ allowed_users = ["uuid-a", "uuid-b"]
 
         // Absent sections → None (trust falls back to legacy GATEWAY_* seed).
         let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
-        assert!(cfg.wecom.is_none());
         assert!(cfg.lineworks.is_none());
     }
 
-    /// All `WECOM_*` env scenarios in ONE test — std::env is process-global and
+    /// All `TESTPLAT_*` env scenarios in ONE test — std::env is process-global and
     /// cargo runs tests in parallel (same pattern as
-    /// `line_resolve_all_scenarios`). The WECOM prefix stands in for all
+    /// `line_resolve_all_scenarios`). The TESTPLAT prefix stands in for all
     /// `PlatformTrustConfig` users; the prefix is a plain format argument, so
     #[test]
     fn platform_trust_resolve_all_scenarios() {
         // --- Scenario 1: defaults — deny-all per identity-trust-none ADR ---
-        std::env::remove_var("WECOM_ALLOW_ALL_USERS");
-        std::env::remove_var("WECOM_ALLOWED_USERS");
-        let r = PlatformTrustConfig::default().resolve_with_env("WECOM");
+        std::env::remove_var("TESTPLAT_ALLOW_ALL_USERS");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
+        let r = PlatformTrustConfig::default().resolve_with_env("TESTPLAT");
         assert!(!r.allow_all_users);
         assert!(r.allowed_users.is_empty());
-        assert!(!PlatformTrustConfig::env_trust_present("WECOM"));
+        assert!(!PlatformTrustConfig::env_trust_present("TESTPLAT"));
 
         // --- Scenario 2: config wins over env ---
-        std::env::set_var("WECOM_ALLOW_ALL_USERS", "true");
-        std::env::set_var("WECOM_ALLOWED_USERS", "mallory"); // ignored — config list wins
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "true");
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", "mallory"); // ignored — config list wins
         let cfg = PlatformTrustConfig {
             allow_all_users: Some(false),
             allowed_users: Some(vec!["zhangsan".into()]),
         };
-        let r = cfg.resolve_with_env("WECOM");
+        let r = cfg.resolve_with_env("TESTPLAT");
         assert!(!r.allow_all_users);
         assert_eq!(r.allowed_users, vec!["zhangsan".to_string()]);
 
         // --- Scenario 3: env fallback (comma-separated, trimmed, empties dropped) ---
-        std::env::set_var("WECOM_ALLOWED_USERS", " zhangsan , lisi,,wangwu ");
-        let r = PlatformTrustConfig::default().resolve_with_env("WECOM");
-        assert!(r.allow_all_users); // from WECOM_ALLOW_ALL_USERS=true
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", " zhangsan , lisi,,wangwu ");
+        let r = PlatformTrustConfig::default().resolve_with_env("TESTPLAT");
+        assert!(r.allow_all_users); // from TESTPLAT_ALLOW_ALL_USERS=true
         assert_eq!(
             r.allowed_users,
             vec![
@@ -3080,40 +2892,40 @@ allowed_users = ["uuid-a", "uuid-b"]
                 "wangwu".to_string()
             ]
         );
-        assert!(PlatformTrustConfig::env_trust_present("WECOM"));
+        assert!(PlatformTrustConfig::env_trust_present("TESTPLAT"));
 
         // --- Scenario 4: empty-string env flag treated as unset → deny-all ---
-        std::env::set_var("WECOM_ALLOW_ALL_USERS", "");
-        std::env::remove_var("WECOM_ALLOWED_USERS");
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
         assert!(
             !PlatformTrustConfig::default()
-                .resolve_with_env("WECOM")
+                .resolve_with_env("TESTPLAT")
                 .allow_all_users
         );
 
         // --- Scenario 5: "0"/"false" env values resolve false ---
-        std::env::set_var("WECOM_ALLOW_ALL_USERS", "0");
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "0");
         assert!(
             !PlatformTrustConfig::default()
-                .resolve_with_env("WECOM")
+                .resolve_with_env("TESTPLAT")
                 .allow_all_users
         );
-        std::env::set_var("WECOM_ALLOW_ALL_USERS", "false");
+        std::env::set_var("TESTPLAT_ALLOW_ALL_USERS", "false");
         assert!(
             !PlatformTrustConfig::default()
-                .resolve_with_env("WECOM")
+                .resolve_with_env("TESTPLAT")
                 .allow_all_users
         );
 
         // --- Scenario 6: explicit empty config list = deny-all, ignores env ---
-        std::env::set_var("WECOM_ALLOWED_USERS", "mallory");
+        std::env::set_var("TESTPLAT_ALLOWED_USERS", "mallory");
         let cfg = PlatformTrustConfig {
             allow_all_users: None,
             allowed_users: Some(vec![]),
         };
-        assert!(cfg.resolve_with_env("WECOM").allowed_users.is_empty());
+        assert!(cfg.resolve_with_env("TESTPLAT").allowed_users.is_empty());
 
-        // --- Scenario 7: prefixes are independent — WECOM env must not bleed
+        // --- Scenario 7: prefixes are independent — TESTPLAT env must not bleed
         //     into another prefix ---
         assert!(!PlatformTrustConfig::env_trust_present("GOOGLE_CHAT"));
         assert!(PlatformTrustConfig::default()
@@ -3121,8 +2933,8 @@ allowed_users = ["uuid-a", "uuid-b"]
             .allowed_users
             .is_empty());
 
-        std::env::remove_var("WECOM_ALLOW_ALL_USERS");
-        std::env::remove_var("WECOM_ALLOWED_USERS");
+        std::env::remove_var("TESTPLAT_ALLOW_ALL_USERS");
+        std::env::remove_var("TESTPLAT_ALLOWED_USERS");
     }
 
     #[test]

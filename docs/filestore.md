@@ -7,8 +7,8 @@ because it's too large (text > 512 KB) or because it's an unsupported format
 (PDF, ZIP, binary, etc.) — the file was previously **silently dropped**.
 The agent never knew the file existed.
 
-This affected all 6 platforms: Discord, Slack, Telegram, Feishu,
-WeCom, and LINE.
+This affected all 5 platforms: Discord, Slack, Telegram, Feishu,
+and LINE.
 
 PR #1346 proposed returning the platform's raw URL as a hint, but this has
 fundamental limitations:
@@ -136,7 +136,7 @@ The streaming approach means a 500 MB file uses the same ~16 MB of memory as a 1
 |----------|----------------|---------------|------------|
 | Discord | Streaming download | Streaming multipart (~16 MB chunks) | Text > 512KB + PDF/ZIP/binary (videos excluded — see Behavior) |
 | Slack | Streaming download | Streaming multipart (~16 MB chunks) | Text > 512KB + PDF/ZIP/binary (videos excluded — see Behavior) |
-| Gateway (Telegram, Feishu, WeCom, LINE) | File on local disk | Single PUT | Text files delivered by adapter pipeline; binary limited by adapter validation |
+| Gateway (Telegram, Feishu, LINE) | File on local disk | Single PUT | Text files delivered by adapter pipeline; binary limited by adapter validation |
 
 Gateway adapters use their existing text-file pipeline (extension whitelist).
 When filestore is configured, large text files (>512 KB) that pass through
@@ -187,7 +187,7 @@ after 24 hours (no configuration needed).
 > **Platform scope:**
 > - **Discord / Slack:** All file types supported — text > 512KB, PDF, ZIP, binary,
 >   and any unsupported format are uploaded to filestore via streaming multipart.
-> - **Gateway (Telegram, Feishu, WeCom, LINE):** Filestore is wired for
+> - **Gateway (Telegram, Feishu, LINE):** Filestore is wired for
 >   files delivered by existing adapter pipelines. Large text files (>512KB) that pass
 >   through the adapter are uploaded. Binary/generic-file support remains limited by
 >   current gateway adapter validation (UTF-8 checks, platform-specific size limits).

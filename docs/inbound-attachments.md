@@ -23,7 +23,6 @@ User sends media (photo/voice/file)
 | **Discord** | ✅ | ✅ (STT) | ✅ | metadata only | skipped |
 | **Telegram** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **Feishu** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
-| **WeCom** | ✅ | — | ✅ (whitelist) | skipped | skipped |
 | **LINE** | ✅ (LINE-hosted only) | ✅ (STT, 1:1 only, LINE-hosted only) | — | — | — |
 | **LINE WORKS** | ✅ | ✅ (STT) | ✅ (whitelist) | skipped | skipped |
 | **Slack** | ✅ | ✅ (STT) | ✅ | — | skipped |
