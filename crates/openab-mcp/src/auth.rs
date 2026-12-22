@@ -585,6 +585,10 @@ impl Drop for AuthFileLock {
     }
 }
 
+/// Non-unix placeholder so `lock_global` keeps the same signature everywhere.
+#[cfg(not(unix))]
+pub(crate) struct AuthFileLock;
+
 #[cfg(unix)]
 fn open_lock_file(lock: &Path) -> Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
