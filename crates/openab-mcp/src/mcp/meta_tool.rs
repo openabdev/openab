@@ -205,7 +205,7 @@ async fn call_tool(
     // task execution to `CallToolResponse::Task`).
     let tools = fetch_tools(manager, server).await?;
     let tool_def = tools.iter().find(|t| t.name.as_ref() == tool);
-    // Guard 2 — validate arguments against the tool's declared `inputSchema`
+    // Pre-flight guard — validate arguments against the tool's declared `inputSchema`
     // using the schema's own JSON Schema dialect (MCP rows 19-20). A dialect the
     // validator cannot compile, or arguments that violate a compilable schema,
     // are refused here rather than relayed — the model gets the precise reason
@@ -245,6 +245,22 @@ async fn call_tool(
         Ok(ServerResult::CallToolResult(r)) => {
             manager.record_tool_call_outcome(server, true);
             r
+        }
+        Ok(ServerResult::CreateTaskResult(_)) => {
+            // Do not trip the circuit breaker: the server accepted the call
+            // and materialized a task (SEP-2663), which openab-agent does not
+            // implement. Refuse cleanly like the old TaskSupport::Required guard.
+            tracing::info!(
+                target: "mcp.audit",
+                server,
+                tool,
+                args_sha256 = %args_sha256,
+                duration_ms = started.elapsed().as_millis() as u64,
+                outcome = "refused",
+                is_error = true,
+                "mcp call_tool exit"
+            );
+            return Err(anyhow!(task_response_refusal_message(server, tool)));
         }
         Ok(_) => {
             manager.record_tool_call_outcome(server, false);
@@ -483,6 +499,19 @@ fn tool_summary(t: &rmcp::model::Tool) -> Value {
     Value::Object(map)
 }
 
+fn task_response_refusal_message(server: &str, tool: &str) -> String {
+    format!(
+        "tool {tool:?} on {server:?} returned a task response (SEP-2663); openab-agent does not implement MCP task polling"
+    )
+}
+
+/// Classify a `ServerResult` returned by `tools/call` for the pre-flight/task
+/// rejection unit test.
+#[cfg(test)]
+fn is_task_response(result: &ServerResult) -> bool {
+    matches!(result, ServerResult::CreateTaskResult(_))
+}
+
 /// Validate a `call`'s `arguments` against the tool's declared `inputSchema`
 /// before dispatching `tools/call` (MCP rows 19-20). `validator_for`
 /// auto-selects the JSON Schema draft from the schema's `$schema` keyword
@@ -709,6 +738,25 @@ mod tests {
         assert_eq!(v2["task_support"], Value::String("forbidden".into()));
         assert!(v2.get("available").is_none());
         assert!(v2.get("unavailable_reason").is_none());
+    }
+
+    #[test]
+    fn create_task_result_is_refused_with_actionable_error() {
+        let task_result: ServerResult = ServerResult::CreateTaskResult(
+            serde_json::from_value(json!({
+                "resultType": "task",
+                "taskId": "task-123",
+                "status": "working",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "lastUpdatedAt": "2026-01-01T00:00:00Z",
+                "ttl": 60000
+            }))
+            .expect("valid CreateTaskResult JSON"),
+        );
+        assert!(is_task_response(&task_result));
+        let msg = task_response_refusal_message("planner-srv", "long_op");
+        assert!(msg.contains("planner-srv") && msg.contains("long_op"));
+        assert!(msg.contains("task response") && msg.contains("SEP-2663"));
     }
 
     #[test]
