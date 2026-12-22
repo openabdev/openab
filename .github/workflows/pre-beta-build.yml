@@ -307,7 +307,7 @@ jobs:
         target: [linux-x86_64, linux-aarch64, macos-arm64]
     runs-on: ${{ matrix.target == 'macos-arm64' && 'macos-latest' || 'ubuntu-latest' }}
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
