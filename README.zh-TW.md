@@ -35,7 +35,6 @@
 │ User         │              │                               │  └─ AWS AgentCore       │
 └──────────────┘              │                               │ custom ACP agent        │
                               ┘                               └─────────────────────────┘
-└──────────────┘
 ```
 
 OpenAB 仍是 thin broker：所有 platform adapters 都會進入同一套

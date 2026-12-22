@@ -35,7 +35,6 @@ A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**,
 │ User         │              │                               │  └─ AWS AgentCore       │
 └──────────────┘              │                               │ custom ACP agent        │
                               ┘                               └─────────────────────────┘
-└──────────────┘
 ```
 
 OpenAB remains a thin broker: platform adapters converge on the same
