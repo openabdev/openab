@@ -183,6 +183,17 @@ entries:
     version: 0.1.1
   openab:
   - apiVersion: v2
+    appVersion: 0.11.0
+    created: "2026-12-22T22:41:31.580124981Z"
+    description: A lightweight, secure, cloud-native ACP harness that bridges Discord
+      and any ACP-compatible coding CLI.
+    digest: 63179c187f59f350ec86c5c29cc34dd9bae099eb201cc1bbc5e0ff2d3867e19b
+    name: openab
+    type: application
+    urls:
+    - https://github.com/openabdev/openab/releases/download/openab-0.11.0/openab-0.11.0.tgz
+    version: 0.11.0
+  - apiVersion: v2
     appVersion: 0.10.5
     created: "2026-12-22T17:02:36.525268726Z"
     description: A lightweight, secure, cloud-native ACP harness that bridges Discord
@@ -1765,4 +1776,4 @@ entries:
     urls:
     - https://github.com/openabdev/openab/releases/download/openab-telegram-0.1.0/openab-telegram-0.1.0.tgz
     version: 0.1.0
-generated: "2026-12-22T17:02:36.815267001Z"
+generated: "2026-12-22T22:41:31.580794872Z"
