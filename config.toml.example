@@ -106,6 +106,8 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # (deprecated: warns at startup; becomes an error in Phase 2). Platform
 # credentials stay on their gateway env vars (WECOM_CORP_ID/WECOM_SECRET,
 # GOOGLE_CHAT_*, TEAMS_APP_ID/TEAMS_APP_SECRET).
+# DEPRECATED (#1797): The WeCom adapter is deprecated and will be removed in 0.11.0.
+# It continues to work unchanged through the final 0.10.x patch release.
 # [wecom]
 # corp_id          = "${WECOM_CORP_ID}"          # env fallback: WECOM_CORP_ID
 # secret           = "${WECOM_SECRET}"           # env fallback: WECOM_SECRET
@@ -118,6 +120,8 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_all_users = false               # env fallback: WECOM_ALLOW_ALL_USERS
 # allowed_users = ["zhangsan", "lisi"]  # WeCom UserIDs (tenant-assigned, freeform strings)
 #                                       # env fallback: WECOM_ALLOWED_USERS (comma-separated)
+# DEPRECATED (#1797): The Google Chat adapter is deprecated and will be removed in 0.11.0.
+# It continues to work unchanged through the final 0.10.x patch release.
 # [googlechat]
 # enabled = true                        # env fallback: GOOGLE_CHAT_ENABLED
 # sa_key_json = "${GOOGLE_CHAT_SA_KEY_JSON}"   # inline SA key; wins over sa_key_file
@@ -131,6 +135,8 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_all_users = false               # env fallback: GOOGLE_CHAT_ALLOW_ALL_USERS
 # allowed_users = ["users/123456789"]   # Chat user resource names (users/<id>)
 #                                       # env fallback: GOOGLE_CHAT_ALLOWED_USERS (comma-separated)
+# DEPRECATED (#1797): The MS Teams adapter is deprecated and will be removed in 0.11.0.
+# It continues to work unchanged through the final 0.10.x patch release.
 # [teams]
 # app_id     = "${TEAMS_APP_ID}"        # env fallback: TEAMS_APP_ID
 # app_secret = "${TEAMS_APP_SECRET}"    # env fallback: TEAMS_APP_SECRET
@@ -142,6 +148,8 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 
 # --- Feishu/Lark (first-class section; config-first with FEISHU_* env fallback) ---
 # app_id + app_secret are mandatory (after env fallback); incomplete = adapter disabled.
+# DEPRECATED (#1797): The Feishu/Lark adapter is deprecated and will be removed in 0.11.0.
+# It continues to work unchanged through the final 0.10.x patch release.
 # [feishu]
 # app_id     = "${FEISHU_APP_ID}"       # env fallback: FEISHU_APP_ID
 # app_secret = "${FEISHU_APP_SECRET}"   # env fallback: FEISHU_APP_SECRET

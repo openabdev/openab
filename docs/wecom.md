@@ -1,5 +1,7 @@
 # WeCom (企业微信) Setup
 
+> **⚠️ Deprecated:** The WeCom adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
+
 
 > **Unified Mode (v0.9.0+):** The OAB binary now embeds the wecom adapter directly. Set `WECOM_CORP_ID` as an env var — no separate gateway container or `[gateway]` config needed. See [Telegram docs](telegram.md#unified-mode-recommended) for the pattern.
 

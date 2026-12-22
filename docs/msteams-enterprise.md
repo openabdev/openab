@@ -1,5 +1,7 @@
 # Microsoft Teams Enterprise Deployment
 
+> **⚠️ Deprecated:** The Microsoft Teams adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
+
 Deploy OpenAB with MS Teams in an enterprise Kubernetes environment. This guide covers Azure Entra ID configuration, Azure Bot Service setup, Teams app packaging, and Kubernetes deployment.
 
 > **Unified Mode (available since v0.9.0-beta.4; validated with v0.9.0-beta.10):**

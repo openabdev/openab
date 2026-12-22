@@ -1333,6 +1333,7 @@ async fn main() -> anyhow::Result<()> {
             // route unconditionally (see NOTE at the mount below), so feishu
             // exposure is `true` whenever the adapter is configured.
             gw_state.warn_unenforceable_l1(true);
+            gw_state.warn_deprecated_adapters();
 
             // Build axum router with platform webhook routes
             let mut app =
