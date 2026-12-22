@@ -42,10 +42,19 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
       chart_version: ${{ steps.resolve.outputs.chart_version }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      has_prerelease: ${{ steps.resolve.outputs.has_prerelease }}
+      prerelease_version: ${{ steps.resolve.outputs.prerelease_version }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      should_promote: ${{ steps.resolve.outputs.should_promote }}
       agents: ${{ steps.resolve.outputs.agents }}
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
       - name: Resolve and validate tag
         id: resolve
         env:
@@ -57,19 +66,45 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
 
-          # Validate tag format
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+          # Validate tag format (strict anchored SemVer subset)
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "::error::Invalid tag format '${TAG}'. Expected v{major}.{minor}.{patch}[-prerelease]"
             exit 1
           fi
 
+          # Resolve the exact commit SHA for refs/tags/${TAG} so workflow_dispatch
+          # builds and packages the tagged commit rather than the trigger ref.
+          SOURCE_SHA=$(git rev-parse --verify "refs/tags/${TAG}^{commit}" 2>/dev/null) || {
+            echo "::error::Tag '${TAG}' does not exist in this repository."
+            exit 1
+          }
+
           CHART_VERSION="${TAG#v}"
 
-          # Pre-release if version contains '-' (e.g. 0.7.0-beta.1)
+          # Policy: when a matching v{version}-* pre-release tag exists, promote-stable
+          # reuses and promotes the pre-release digest without rebuilding. When no
+          # pre-release tag exists, building stable images directly is the accepted
+          # fallback (matching v0.10.3–v0.10.5 release practice).
+          HAS_PRERELEASE="false"
+          PRERELEASE_VERSION=""
           if [[ "$CHART_VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
+            SHOULD_BUILD="true"
+            SHOULD_PROMOTE="false"
           else
             IS_PRERELEASE="false"
+            PRERELEASE_TAG=$(git tag -l "v${CHART_VERSION}-*" --sort=-v:refname | head -1)
+            if [ -n "$PRERELEASE_TAG" ]; then
+              HAS_PRERELEASE="true"
+              PRERELEASE_VERSION="${PRERELEASE_TAG#v}"
+              SHOULD_BUILD="false"
+              SHOULD_PROMOTE="true"
+              echo "Found pre-release tag: ${PRERELEASE_TAG} (${PRERELEASE_VERSION}) — will promote"
+            else
+              SHOULD_BUILD="true"
+              SHOULD_PROMOTE="false"
+              echo "No pre-release tag found for v${CHART_VERSION}-* — will build stable images directly from ${SOURCE_SHA}"
+            fi
           fi
 
           # Build agent matrix as JSON array + validate against allowlist
@@ -77,15 +112,20 @@ jobs:
           AGENTS_JSON=$(echo "$ALLOWED" | tr ',' '\n' | sed 's/^ *//;s/ *$//' | jq -R . | jq -sc .)
 
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "chart_version=${CHART_VERSION}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "has_prerelease=${HAS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "prerelease_version=${PRERELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "should_promote=${SHOULD_PROMOTE}" >> "$GITHUB_OUTPUT"
           echo "agents=${AGENTS_JSON}" >> "$GITHUB_OUTPUT"
 
-  # ── Pre-release path: unified build ──────────────────────────────
+  # ── Build path: pre-release, or direct stable without pre-release tag ──
 
   build-core:
     needs: resolve-tag
-    if: ${{ needs.resolve-tag.outputs.is_prerelease == 'true' }}
+    if: ${{ needs.resolve-tag.outputs.should_build == 'true' }}
     strategy:
       fail-fast: true
       matrix:
@@ -98,6 +138,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -124,7 +166,7 @@ jobs:
 
   build-agents:
     needs: [resolve-tag, build-core]
-    if: ${{ needs.resolve-tag.outputs.is_prerelease == 'true' }}
+    if: ${{ needs.resolve-tag.outputs.should_build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -140,6 +182,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
@@ -191,7 +235,7 @@ jobs:
 
   merge-manifests:
     needs: [resolve-tag, build-agents]
-    if: ${{ inputs.dry_run != true && needs.resolve-tag.outputs.is_prerelease == 'true' }}
+    if: ${{ inputs.dry_run != true && needs.resolve-tag.outputs.should_build == 'true' }}
     strategy:
       matrix:
         agent: ${{ fromJson(needs.resolve-tag.outputs.agents) }}
@@ -236,20 +280,31 @@ jobs:
         id: merge
         env:
           VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
+          SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}
+          IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
           AGENT: ${{ matrix.agent }}
         run: |
           IMAGE="${REGISTRY}/${IMAGE_NAME}"
-          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SHORT_SHA="${SOURCE_SHA:0:7}"
 
           DIGESTS=$(printf "${IMAGE}@sha256:%s " $(ls /tmp/digests/))
 
-          # All agents use the same tag format: <version>-<agent>, beta-<agent>
-          # No bare tags, no "latest", no default agent.
-          docker buildx imagetools create \
-            -t "${IMAGE}:${VERSION}-${AGENT}" \
-            -t "${IMAGE}:beta-${AGENT}" \
-            -t "${IMAGE}:${SHORT_SHA}-${AGENT}" \
-            ${DIGESTS}
+          # All agents use the same tag format — no bare tags, no "latest", no default agent.
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            docker buildx imagetools create \
+              -t "${IMAGE}:${VERSION}-${AGENT}" \
+              -t "${IMAGE}:beta-${AGENT}" \
+              -t "${IMAGE}:${SHORT_SHA}-${AGENT}" \
+              ${DIGESTS}
+          else
+            MAJOR_MINOR="${VERSION%.*}"
+            docker buildx imagetools create \
+              -t "${IMAGE}:${VERSION}-${AGENT}" \
+              -t "${IMAGE}:${MAJOR_MINOR}-${AGENT}" \
+              -t "${IMAGE}:stable-${AGENT}" \
+              -t "${IMAGE}:${SHORT_SHA}-${AGENT}" \
+              ${DIGESTS}
+          fi
 
           INDEX_DIGEST=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:${VERSION}-${AGENT}")
           if [[ ! "$INDEX_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
@@ -269,17 +324,24 @@ jobs:
       - name: Summary
         env:
           VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
+          IS_PRERELEASE: ${{ needs.resolve-tag.outputs.is_prerelease }}
           AGENT: ${{ matrix.agent }}
         run: |
           IMAGE="${REGISTRY}/${IMAGE_NAME}"
           echo "### 📦 \`${IMAGE}:${VERSION}-${AGENT}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "### 📦 \`${IMAGE}:beta-${AGENT}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "### 📦 \`${IMAGE}:beta-${AGENT}\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            MAJOR_MINOR="${VERSION%.*}"
+            echo "### 📦 \`${IMAGE}:${MAJOR_MINOR}-${AGENT}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "### 📦 \`${IMAGE}:stable-${AGENT}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-  # ── Stable path: promote pre-release image (no rebuild) ──────
+  # ── Stable promote path: promote pre-release image (no rebuild) ──
 
   promote-stable:
     needs: resolve-tag
-    if: ${{ inputs.dry_run != true && needs.resolve-tag.outputs.is_prerelease == 'false' }}
+    if: ${{ inputs.dry_run != true && needs.resolve-tag.outputs.should_promote == 'true' }}
     strategy:
       matrix:
         agent: ${{ fromJson(needs.resolve-tag.outputs.agents) }}
@@ -290,10 +352,6 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
@@ -302,26 +360,16 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Find pre-release image
-        id: find-prerelease
-        env:
-          CHART_VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
-        run: |
-          PRERELEASE_TAG=$(git tag -l "v${CHART_VERSION}-*" --sort=-v:refname | head -1)
-          if [ -z "$PRERELEASE_TAG" ]; then
-            echo "::error::No pre-release tag found for v${CHART_VERSION}-*. Run a pre-release build first."
-            exit 1
-          fi
-          PRERELEASE_VERSION="${PRERELEASE_TAG#v}"
-          echo "Found pre-release: ${PRERELEASE_TAG} (${PRERELEASE_VERSION})"
-          echo "prerelease_version=${PRERELEASE_VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Verify and promote to stable tags
         id: promote
         env:
-          PRERELEASE_VERSION: ${{ steps.find-prerelease.outputs.prerelease_version }}
+          PRERELEASE_VERSION: ${{ needs.resolve-tag.outputs.prerelease_version }}
           CHART_VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
         run: |
+          if [ -z "$PRERELEASE_VERSION" ]; then
+            echo "::error::Missing pre-release version for v${CHART_VERSION}."
+            exit 1
+          fi
           IMAGE="${REGISTRY}/${IMAGE_NAME}"
           MAJOR_MINOR="${CHART_VERSION%.*}"
           AGENT="${{ matrix.agent }}"
@@ -376,6 +424,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve-tag.outputs.source_sha }}
 
       - name: Install Helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
