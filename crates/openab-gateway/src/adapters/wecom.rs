@@ -676,40 +676,34 @@ fn parse_envelope_xml(xml: &str) -> Result<CallbackEnvelope> {
     let mut to_user_name = String::new();
     let mut encrypt = String::new();
     let mut current_tag = String::new();
+    let mut elem_buf = String::new();
     let mut saw_cdata = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                elem_buf.clear();
                 saw_cdata = false;
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if !current_tag.is_empty() => {
                 saw_cdata = true;
-                let text = String::from_utf8_lossy(&e).to_string();
-                match current_tag.as_str() {
-                    "ToUserName" => to_user_name = text,
-                    "Encrypt" => encrypt = text,
-                    _ => {}
-                }
+                elem_buf = String::from_utf8_lossy(&e).to_string();
             }
-            Ok(Event::Text(e)) if !saw_cdata => {
+            Ok(Event::Text(e)) if !current_tag.is_empty() && !saw_cdata => {
                 let text = e.xml10_content().unwrap_or_default();
-                match current_tag.as_str() {
-                    "ToUserName" => to_user_name.push_str(&text),
-                    "Encrypt" => encrypt.push_str(&text),
-                    _ => {}
-                }
+                elem_buf.push_str(&text);
             }
-            Ok(Event::GeneralRef(e)) if !saw_cdata => {
-                let text = resolve_general_ref(&e);
-                match current_tag.as_str() {
-                    "ToUserName" => to_user_name.push_str(&text),
-                    "Encrypt" => encrypt.push_str(&text),
-                    _ => {}
-                }
+            Ok(Event::GeneralRef(e)) if !current_tag.is_empty() && !saw_cdata => {
+                elem_buf.push_str(&resolve_general_ref(&e));
             }
             Ok(Event::End(_)) => {
+                let val = std::mem::take(&mut elem_buf);
+                match current_tag.as_str() {
+                    "ToUserName" if to_user_name.is_empty() => to_user_name = val,
+                    "Encrypt" if encrypt.is_empty() => encrypt = val,
+                    _ => {}
+                }
                 current_tag.clear();
                 saw_cdata = false;
             }
@@ -741,55 +735,39 @@ fn parse_message_xml(xml: &str) -> Result<WecomMessage> {
     let mut media_id = String::new();
     let mut file_name = String::new();
     let mut current_tag = String::new();
+    let mut elem_buf = String::new();
     let mut saw_cdata = false;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 current_tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                elem_buf.clear();
                 saw_cdata = false;
             }
-            Ok(Event::CData(e)) => {
+            Ok(Event::CData(e)) if !current_tag.is_empty() => {
                 saw_cdata = true;
-                let text = String::from_utf8_lossy(&e).to_string();
-                match current_tag.as_str() {
-                    "FromUserName" => from_user = text,
-                    "MsgType" => msg_type = text,
-                    "Content" => content = text,
-                    "MsgId" => msg_id = text,
-                    "PicUrl" => pic_url = text,
-                    "MediaId" => media_id = text,
-                    "FileName" => file_name = text,
-                    _ => {}
-                }
+                elem_buf = String::from_utf8_lossy(&e).to_string();
             }
-            Ok(Event::Text(e)) if !saw_cdata => {
+            Ok(Event::Text(e)) if !current_tag.is_empty() && !saw_cdata => {
                 let text = e.xml10_content().unwrap_or_default();
-                match current_tag.as_str() {
-                    "FromUserName" => from_user.push_str(&text),
-                    "MsgType" => msg_type.push_str(&text),
-                    "Content" => content.push_str(&text),
-                    "MsgId" => msg_id.push_str(&text),
-                    "PicUrl" => pic_url.push_str(&text),
-                    "MediaId" => media_id.push_str(&text),
-                    "FileName" => file_name.push_str(&text),
-                    _ => {}
-                }
+                elem_buf.push_str(&text);
             }
-            Ok(Event::GeneralRef(e)) if !saw_cdata => {
-                let text = resolve_general_ref(&e);
-                match current_tag.as_str() {
-                    "FromUserName" => from_user.push_str(&text),
-                    "MsgType" => msg_type.push_str(&text),
-                    "Content" => content.push_str(&text),
-                    "MsgId" => msg_id.push_str(&text),
-                    "PicUrl" => pic_url.push_str(&text),
-                    "MediaId" => media_id.push_str(&text),
-                    "FileName" => file_name.push_str(&text),
-                    _ => {}
-                }
+            Ok(Event::GeneralRef(e)) if !current_tag.is_empty() && !saw_cdata => {
+                elem_buf.push_str(&resolve_general_ref(&e));
             }
             Ok(Event::End(_)) => {
+                let val = std::mem::take(&mut elem_buf);
+                match current_tag.as_str() {
+                    "FromUserName" if from_user.is_empty() => from_user = val,
+                    "MsgType" if msg_type.is_empty() => msg_type = val,
+                    "Content" if content.is_empty() => content = val,
+                    "MsgId" if msg_id.is_empty() => msg_id = val,
+                    "PicUrl" if pic_url.is_empty() => pic_url = val,
+                    "MediaId" if media_id.is_empty() => media_id = val,
+                    "FileName" if file_name.is_empty() => file_name = val,
+                    _ => {}
+                }
                 current_tag.clear();
                 saw_cdata = false;
             }
@@ -1623,6 +1601,51 @@ mod tests {
         let envelope = parse_envelope_xml(xml).unwrap();
         assert_eq!(envelope.to_user_name, "ww_test_corp");
         assert_eq!(envelope.encrypt, "some_encrypted_base64");
+    }
+
+    #[test]
+    fn parse_text_message_xml_predefined_entities() {
+        let xml = r#"<xml><FromUserName>u1</FromUserName><MsgType>text</MsgType><Content>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;</Content><MsgId>42</MsgId></xml>"#;
+        let msg = parse_message_xml(xml).unwrap();
+        assert_eq!(msg.content, r#"a & b <c> "d" 'e'"#);
+    }
+
+    #[test]
+    fn parse_text_message_xml_numeric_char_refs() {
+        let xml = r#"<xml><FromUserName>u1</FromUserName><MsgType>text</MsgType><Content>&#65; &#x42; ok</Content><MsgId>43</MsgId></xml>"#;
+        let msg = parse_message_xml(xml).unwrap();
+        assert_eq!(msg.content, "A B ok");
+    }
+
+    #[test]
+    fn parse_text_message_xml_mixed_cdata_and_text() {
+        let xml = r#"<xml><FromUserName>u1</FromUserName><MsgType>text</MsgType><Content>prefix <![CDATA[cdata_value]]> suffix</Content><MsgId>44</MsgId></xml>"#;
+        let msg = parse_message_xml(xml).unwrap();
+        assert_eq!(msg.content, "cdata_value");
+    }
+
+    #[test]
+    fn parse_text_message_xml_unknown_entity() {
+        let xml = r#"<xml><FromUserName>u1</FromUserName><MsgType>text</MsgType><Content>before &nosuchentity; after</Content><MsgId>45</MsgId></xml>"#;
+        let msg = parse_message_xml(xml).unwrap();
+        assert_eq!(msg.content, "before  after");
+    }
+
+    #[test]
+    fn parse_message_xml_duplicate_tags_first_wins() {
+        let xml = r#"<xml><FromUserName>u1</FromUserName><FromUserName>u2</FromUserName><MsgType>text</MsgType><Content>first</Content><Content>second</Content><MsgId>1</MsgId><MsgId>2</MsgId></xml>"#;
+        let msg = parse_message_xml(xml).unwrap();
+        assert_eq!(msg.from_user, "u1");
+        assert_eq!(msg.content, "first");
+        assert_eq!(msg.msg_id, "1");
+    }
+
+    #[test]
+    fn parse_envelope_xml_duplicate_tags_and_entities() {
+        let xml = r#"<xml><ToUserName>corp &amp; co</ToUserName><ToUserName>other</ToUserName><Encrypt>enc1</Encrypt><Encrypt>enc2</Encrypt></xml>"#;
+        let envelope = parse_envelope_xml(xml).unwrap();
+        assert_eq!(envelope.to_user_name, "corp & co");
+        assert_eq!(envelope.encrypt, "enc1");
     }
 
     #[test]

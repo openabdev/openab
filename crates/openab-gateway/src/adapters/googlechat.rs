@@ -4225,4 +4225,39 @@ mod tests {
         let auth = sign_test_googlechat_jwt(claims);
         assert!(verifier.verify(&auth).await.is_err());
     }
+
+    #[tokio::test]
+    async fn jwt_rejects_expired_exp() {
+        let verifier = verifier_with_test_jwks().await;
+        let expired = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3600);
+        let claims = serde_json::json!({
+            "iss": GOOGLE_CHAT_ISSUER,
+            "aud": TEST_JWT_AUDIENCE,
+            "exp": expired,
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        assert!(verifier.verify(&auth).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_tampered_signature() {
+        let verifier = verifier_with_test_jwks().await;
+        let claims = serde_json::json!({
+            "iss": GOOGLE_CHAT_ISSUER,
+            "aud": TEST_JWT_AUDIENCE,
+            "exp": test_future_exp(),
+            "email": GOOGLE_CHAT_SIGNER_EMAIL,
+        });
+        let auth = sign_test_googlechat_jwt(claims);
+        let mut chars: Vec<char> = auth.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let tampered: String = chars.into_iter().collect();
+        assert!(verifier.verify(&tampered).await.is_err());
+    }
 }

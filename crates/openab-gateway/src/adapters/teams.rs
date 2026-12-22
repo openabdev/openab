@@ -923,6 +923,43 @@ mod tests {
         assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
     }
 
+    #[tokio::test]
+    async fn jwt_rejects_expired_exp() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let expired = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(3600);
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "test-app",
+            "exp": expired,
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        assert!(adapter.validate_jwt(&auth, &activity).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn jwt_rejects_tampered_signature() {
+        let adapter = adapter_with_test_jwks().await;
+        let activity = make_activity_with_tenant(Some("t1"));
+        let claims = serde_json::json!({
+            "iss": "https://api.botframework.com",
+            "aud": "test-app",
+            "exp": future_exp(),
+            "serviceurl": "https://smba.trafficmanager.net/",
+        });
+        let auth = sign_test_teams_jwt(claims);
+        let mut chars: Vec<char> = auth.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let tampered: String = chars.into_iter().collect();
+        assert!(adapter.validate_jwt(&tampered, &activity).await.is_err());
+    }
+
     // --- Activity deserialization ---
 
     #[test]
