@@ -158,9 +158,15 @@ print {$event_handle} encode_json({
     },
 });
 close $event_handle;
-my ($event_body, $exempt) = ReviewContract::load_event($event_path);
+my ($event_body, $exempt, $exempt_reason) = ReviewContract::load_event($event_path);
 is($event_body, '', 'loads an empty event body');
 ok($exempt, 'recognizes the maintainer exemption label');
+is($exempt_reason, 'label: review-contract-exempt', 'reports label exemption reason');
+is(
+    system($^X, "$Bin/review_contract.pl", '--event', $event_path),
+    0,
+    'CLI succeeds for label-exempt PR without a Review Contract',
+);
 
 my ($bot_event_handle, $bot_event_path) = tempfile();
 print {$bot_event_handle} encode_json({
@@ -175,10 +181,32 @@ my ($bot_body, $bot_exempt, $bot_reason) = ReviewContract::load_event($bot_event
 is($bot_body, 'Bump foo from 1.0.0 to 1.0.1', 'loads dependabot event body');
 ok($bot_exempt, 'exempts dependabot[bot] pull requests');
 is($bot_reason, 'bot author: dependabot[bot]', 'reports dependabot exemption reason');
+open my $bot_cli, '-|', $^X, "$Bin/review_contract.pl", '--event', $bot_event_path
+    or die "Cannot run review_contract.pl: $!";
+my $bot_stdout = do { local $/; <$bot_cli> };
+close $bot_cli;
+is($?, 0, 'CLI succeeds for dependabot[bot] PR without a Review Contract');
+like(
+    $bot_stdout,
+    qr/Review Contract validation exempted by bot author: dependabot\[bot\]/,
+    'CLI stdout reports dependabot exemption reason',
+);
+
+my ($both_event_handle, $both_event_path) = tempfile();
+print {$both_event_handle} encode_json({
+    pull_request => {
+        body => '',
+        user => {login => 'dependabot[bot]'},
+        labels => [{name => 'review-contract-exempt'}],
+    },
+});
+close $both_event_handle;
+my (undef, $both_exempt, $both_reason) = ReviewContract::load_event($both_event_path);
+ok($both_exempt, 'exempts PR with both exempt label and dependabot[bot] author');
 is(
-    system($^X, "$Bin/review_contract.pl", '--event', $bot_event_path),
-    0,
-    'CLI succeeds for dependabot[bot] PR without a Review Contract',
+    $both_reason,
+    'label: review-contract-exempt',
+    'label exemption takes precedence over bot author exemption',
 );
 
 my ($human_event_handle, $human_event_path) = tempfile();
@@ -190,12 +218,31 @@ print {$human_event_handle} encode_json({
     },
 });
 close $human_event_handle;
-my (undef, $human_exempt) = ReviewContract::load_event($human_event_path);
+my (undef, $human_exempt, $human_reason) = ReviewContract::load_event($human_event_path);
 ok(!$human_exempt, 'does not exempt regular contributor pull requests');
+is($human_reason, '', 'returns empty exemption reason for regular contributor PRs');
 isnt(
     system($^X, "$Bin/review_contract.pl", '--event', $human_event_path),
     0,
     'CLI fails for regular contributor PR without a Review Contract',
 );
+
+my @fail_closed_cases = (
+    ['missing user', {body => '', labels => []}],
+    ['non-hash user string', {body => '', user => 'dependabot[bot]', labels => []}],
+    ['non-hash user array', {body => '', user => ['dependabot[bot]'], labels => []}],
+    ['undef login', {body => '', user => {login => undef}, labels => []}],
+    ['case-mismatch login Dependabot[bot]', {body => '', user => {login => 'Dependabot[bot]'}, labels => []}],
+    ['trailing-space login "dependabot[bot] "', {body => '', user => {login => 'dependabot[bot] '}, labels => []}],
+);
+for my $case (@fail_closed_cases) {
+    my ($name, $pr_payload) = @$case;
+    my ($fh, $path) = tempfile();
+    print {$fh} encode_json({pull_request => $pr_payload});
+    close $fh;
+    my (undef, $case_exempt, $case_reason) = ReviewContract::load_event($path);
+    ok(!$case_exempt, "does not exempt fail-closed edge: $name");
+    is($case_reason, '', "returns empty reason for fail-closed edge: $name");
+}
 
 done_testing();
