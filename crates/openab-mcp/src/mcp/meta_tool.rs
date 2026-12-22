@@ -814,6 +814,18 @@ mod tests {
         .expect("valid test config");
         let manager = McpRuntimeManager::from_config(cfg);
 
+        // Connect AND warm the tools cache FIRST so neither connect()'s nor
+        // fetch_tools()'s breaker reset happens after we seed failures.
+        // call_tool then hits the connected fast path and warm cache, so only
+        // the CreateTaskResult refusal arm can reset the breaker.
+        manager
+            .connect("task-srv")
+            .await
+            .expect("initial connect must succeed");
+        fetch_tools(&manager, "task-srv")
+            .await
+            .expect("warm tools cache");
+
         // Seed FAIL_THRESHOLD - 1 consecutive transport failures so that
         // any single extra failure trips the breaker, whereas a valid server
         // response (CreateTaskResult) resets the streak to 0.
