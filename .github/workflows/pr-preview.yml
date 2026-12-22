@@ -82,7 +82,7 @@ jobs:
             echo "target=" >> "$GITHUB_OUTPUT"
           elif [ "$VARIANT" = "unified" ]; then
             # Same base Dockerfile as "default", but built with BUILD_MODE=unified
-            # so the telegram/line/feishu/wecom/googlechat/teams gateway adapters
+            # so the telegram/line/feishu/wecom/googlechat gateway adapters
             # (Cargo feature `unified`) are actually compiled in. The "default"
             # variant builds with openab's default Cargo features only
             # (discord/slack/...), which does NOT include telegram — a PR

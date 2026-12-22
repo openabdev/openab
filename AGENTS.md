@@ -31,7 +31,7 @@ src/
 ```
 
 **Helm chart:** `charts/openab/` — Go templates, values.yaml, NOTES.txt
-**Gateway:** `gateway/` — standalone Rust binary for Telegram/LINE/Teams
+**Gateway:** `gateway/` — standalone Rust binary for Telegram/LINE
 **Docs:** `docs/` — user-facing guides, ADRs, config reference
 
 ## Message Flow

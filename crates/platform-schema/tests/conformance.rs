@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// The 9 platforms that must have a schema file.
+/// The 8 platforms that must have a schema file.
 const EXPECTED_PLATFORMS: &[&str] = &[
     "line",
     "slack",
@@ -19,7 +19,6 @@ const EXPECTED_PLATFORMS: &[&str] = &[
     "feishu",
     "wecom",
     "googlechat",
-    "teams",
     "lineworks",
 ];
 

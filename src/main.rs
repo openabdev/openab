@@ -5,7 +5,6 @@ mod ctl;
     feature = "feishu",
     feature = "googlechat",
     feature = "wecom",
-    feature = "teams",
     feature = "acp",
     feature = "lineworks",
 ))]
@@ -177,7 +176,6 @@ fn has_unified_platform(cfg: &config::Config) -> bool {
         || (cfg!(feature = "feishu") && std::env::var("FEISHU_APP_ID").is_ok())
         || (cfg!(feature = "wecom")
             && (std::env::var("WECOM_CORP_ID").is_ok() || has_unified_wecom_config(cfg)))
-        || (cfg!(feature = "teams") && std::env::var("TEAMS_APP_ID").is_ok())
         || (cfg!(feature = "googlechat")
             && cfg
                 .googlechat
@@ -266,7 +264,7 @@ fn gateway_section_trust(gw: &config::GatewayConfig) -> openab_core::trust::Trus
 /// Apply a platform's first-class trust section to the registry, or — when the
 /// platform is active but still trust-driven by the deprecated uniform
 /// `GATEWAY_ALLOW_ALL_USERS`/`GATEWAY_ALLOWED_USERS` env — log the Phase 1
-/// deprecation warning (#1356). Shared by the `[wecom]`/`[googlechat]`/`[teams]`/
+/// deprecation warning (#1356). Shared by the `[wecom]`/`[googlechat]`/
 /// `[feishu]`/`[lineworks]` overrides; same override shape as the bespoke
 /// `[telegram]`/`[line]` blocks.
 ///
@@ -482,7 +480,6 @@ async fn main() -> anyhow::Result<()> {
         feature = "feishu",
         feature = "googlechat",
         feature = "wecom",
-        feature = "teams",
         feature = "acp",
         feature = "lineworks",
     ))]
@@ -637,7 +634,6 @@ async fn main() -> anyhow::Result<()> {
             "feishu",
             "wecom",
             "googlechat",
-            "teams",
             "acp",
             "lineworks",
         ] {
@@ -755,7 +751,7 @@ async fn main() -> anyhow::Result<()> {
         // NOTE: deliberately NOT routed through platform_trust_override —
         // LineConfig is a bespoke type that grows group-policy fields next
         // (#1355 follow-up), unlike the shared PlatformTrustConfig used by
-        // wecom/googlechat/teams below.
+        // wecom/googlechat below.
         //
         // Also resolves when running env-only (no [line] section but
         // LINE_ALLOW_ALL_USERS / LINE_ALLOWED_USERS set), matching the
@@ -801,8 +797,8 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        // WeCom / Google Chat / MS Teams: same first-class override shape as
-        // LINE above, via the shared [wecom]/[googlechat]/[teams] trust
+        // WeCom / Google Chat: same first-class override shape as
+        // LINE above, via the shared [wecom]/[googlechat] trust
         // sections (#1358, #1359, #1360). L2 stays on the shared GATEWAY_*
         // channel values; L3 mirrors the resolved per-platform section.
         platform_trust_override(
@@ -823,15 +819,6 @@ async fn main() -> anyhow::Result<()> {
                 && std::env::var("GOOGLE_CHAT_ENABLED")
                     .map(|v| v == "true" || v == "1")
                     .unwrap_or(false),
-            allow_all_channels,
-            &allowed_channels,
-        );
-        platform_trust_override(
-            &mut reg,
-            "teams",
-            &cfg.teams.as_ref().map(|t| t.trust_config()),
-            "TEAMS",
-            cfg!(feature = "teams") && std::env::var("TEAMS_APP_ID").is_ok(),
             allow_all_channels,
             &allowed_channels,
         );
@@ -1152,7 +1139,6 @@ async fn main() -> anyhow::Result<()> {
         feature = "feishu",
         feature = "googlechat",
         feature = "wecom",
-        feature = "teams",
         feature = "acp",
         feature = "lineworks",
     ))]
@@ -1299,21 +1285,6 @@ async fn main() -> anyhow::Result<()> {
                     webhook_path: r.webhook_path,
                 });
             }
-            // First-class `[teams]` config overrides env-derived values
-            // (config-authoritative + ${} expansion + TEAMS_* env fallback,
-            // #1380).
-            #[cfg(feature = "teams")]
-            if let Some(ref t) = cfg.teams {
-                let r = t.resolve();
-                gw_state_inner.apply_teams_config(openab_gateway::GatewayTeamsConfig {
-                    app_id: r.app_id,
-                    app_secret: r.app_secret,
-                    allowed_tenants: r.allowed_tenants,
-                    oauth_endpoint: r.oauth_endpoint,
-                    openid_metadata: r.openid_metadata,
-                    webhook_path: r.webhook_path,
-                });
-            }
             // First-class `[feishu]` config overrides env-derived values
             // (config-authoritative + ${} expansion + FEISHU_* env fallback,
             // #1377). Applied before warn_unenforceable_l1 so a
@@ -1438,15 +1409,6 @@ async fn main() -> anyhow::Result<()> {
                         &w.config.webhook_path,
                         axum::routing::post(openab_gateway::adapters::wecom::webhook),
                     );
-            }
-
-            #[cfg(feature = "teams")]
-            if gw_state.teams.is_some() {
-                info!(path = %gw_state.teams_webhook_path, "unified: teams adapter enabled");
-                app = app.route(
-                    &gw_state.teams_webhook_path,
-                    axum::routing::post(openab_gateway::adapters::teams::webhook),
-                );
             }
 
             #[cfg(feature = "googlechat")]
@@ -1938,7 +1900,6 @@ mod tests {
             std::env::remove_var("LINE_CHANNEL_SECRET");
             std::env::remove_var("FEISHU_APP_ID");
             std::env::remove_var("WECOM_CORP_ID");
-            std::env::remove_var("TEAMS_APP_ID");
             std::env::remove_var("GOOGLE_CHAT_ENABLED");
         }
 

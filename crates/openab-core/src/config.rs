@@ -242,7 +242,6 @@ pub struct Config {
     pub lineworks: Option<LineWorksConfig>,
     pub wecom: Option<WecomConfig>,
     pub googlechat: Option<GoogleChatConfig>,
-    pub teams: Option<TeamsConfig>,
     pub feishu: Option<FeishuConfig>,
     pub agentcore: Option<AgentCoreConfig>,
     /// OAB MCP Facade (`[mcp]` — OAB MCP Adapter ADR §6.2/§6.3). Presence is
@@ -1310,103 +1309,6 @@ impl GoogleChatConfig {
     }
 }
 
-/// First-class `[teams]` section — credentials, connection, and L3 identity
-/// trust for the MS Teams adapter. Config-first invariant (#1375): each field
-/// resolves `[teams].field` (with `${}` expansion) → `TEAMS_*` env var →
-/// default. Graduates from the shared [`PlatformTrustConfig`] (#1380).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct TeamsConfig {
-    /// Azure AD app (bot) ID. Env fallback: `TEAMS_APP_ID`.
-    pub app_id: Option<String>,
-    /// App client secret. Env fallback: `TEAMS_APP_SECRET`.
-    pub app_secret: Option<String>,
-    /// Restrict to tenant IDs. Env fallback: `TEAMS_ALLOWED_TENANTS`
-    /// (comma-separated). Empty = all tenants.
-    pub allowed_tenants: Option<Vec<String>>,
-    /// OAuth token endpoint. Env fallback: `TEAMS_OAUTH_ENDPOINT`
-    /// (default: Bot Framework endpoint).
-    pub oauth_endpoint: Option<String>,
-    /// OpenID metadata URL for JWT validation. Env fallback:
-    /// `TEAMS_OPENID_METADATA` (default: Bot Framework metadata).
-    pub openid_metadata: Option<String>,
-    /// Webhook mount path. Env fallback: `TEAMS_WEBHOOK_PATH`
-    /// (default `/webhook/teams`).
-    pub webhook_path: Option<String>,
-    /// Explicit flag: true = allow all users, false = check `allowed_users`.
-    /// Defaults to `false` (deny-all). Env fallback: `TEAMS_ALLOW_ALL_USERS`.
-    pub allow_all_users: Option<bool>,
-    /// Bot Framework `activity.from.id` values (`29:…`) allowed to interact.
-    /// Env fallback: `TEAMS_ALLOWED_USERS` (comma-separated).
-    pub allowed_users: Option<Vec<String>>,
-}
-
-/// Fully resolved Teams settings (config → env → default applied).
-#[derive(Debug, Clone)]
-pub struct ResolvedTeams {
-    pub app_id: Option<String>,
-    pub app_secret: Option<String>,
-    pub allowed_tenants: Vec<String>,
-    pub oauth_endpoint: String,
-    pub openid_metadata: String,
-    pub webhook_path: String,
-    pub allow_all_users: bool,
-    pub allowed_users: Vec<String>,
-}
-
-impl TeamsConfig {
-    /// Resolve every field: config value (if set) → `TEAMS_*` env → default.
-    pub fn resolve(&self) -> ResolvedTeams {
-        let opt_str = |cfg: &Option<String>, env: &str| -> Option<String> {
-            cfg.as_ref()
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .or_else(|| std::env::var(env).ok())
-        };
-        let csv = |cfg: &Option<Vec<String>>, env: &str| -> Vec<String> {
-            match cfg {
-                Some(list) => list.clone(),
-                None => std::env::var(env)
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            }
-        };
-        ResolvedTeams {
-            app_id: opt_str(&self.app_id, "TEAMS_APP_ID"),
-            app_secret: opt_str(&self.app_secret, "TEAMS_APP_SECRET"),
-            allowed_tenants: csv(&self.allowed_tenants, "TEAMS_ALLOWED_TENANTS"),
-            oauth_endpoint: opt_str(&self.oauth_endpoint, "TEAMS_OAUTH_ENDPOINT").unwrap_or_else(
-                || "https://login.microsoftonline.com/botframework.com/oauth2/v2.0/token".into(),
-            ),
-            openid_metadata: opt_str(&self.openid_metadata, "TEAMS_OPENID_METADATA")
-                .unwrap_or_else(|| {
-                    "https://login.botframework.com/v1/.well-known/openidconfiguration".into()
-                }),
-            webhook_path: opt_str(&self.webhook_path, "TEAMS_WEBHOOK_PATH")
-                .unwrap_or_else(|| "/webhook/teams".into()),
-            allow_all_users: self.allow_all_users.unwrap_or_else(|| {
-                std::env::var("TEAMS_ALLOW_ALL_USERS")
-                    .ok()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                    .unwrap_or(false)
-            }),
-            allowed_users: csv(&self.allowed_users, "TEAMS_ALLOWED_USERS"),
-        }
-    }
-
-    /// Trust-fields view for the shared registry override path.
-    pub fn trust_config(&self) -> PlatformTrustConfig {
-        PlatformTrustConfig {
-            allow_all_users: self.allow_all_users,
-            allowed_users: self.allowed_users.clone(),
-        }
-    }
-}
-
 /// First-class `[feishu]` section — credentials, connection, behavior, and
 /// L3 identity trust for the Feishu/Lark adapter. Config-first invariant
 /// (#1375, #1377): each field resolves `[feishu].field` (with `${}`
@@ -1627,7 +1529,7 @@ pub struct ResolvedPlatformTrust {
 impl PlatformTrustConfig {
     /// Resolve both fields against `{prefix}_ALLOW_ALL_USERS` /
     /// `{prefix}_ALLOWED_USERS` env fallbacks (e.g. prefix `"WECOM"`,
-    /// `"GOOGLE_CHAT"`, `"TEAMS"`).
+    /// `"GOOGLE_CHAT"`).
     pub fn resolve_with_env(&self, prefix: &str) -> ResolvedPlatformTrust {
         let allowed_users: Vec<String> = match &self.allowed_users {
             Some(list) => list.clone(),
@@ -3192,64 +3094,6 @@ allowed_users = ["U1234567890abcdef0123456789abcdef"]
         std::env::remove_var("GOOGLE_CHAT_AUDIENCE");
     }
 
-    /// All `TEAMS_*` env scenarios in ONE test (env is process-global).
-    /// NOTE: uses only TEAMS_APP_ID/TEAMS_OAUTH_ENDPOINT to avoid racing
-    /// `platform_trust_resolve_all_scenarios` (TEAMS_ALLOW_ALL_USERS/USERS)
-    /// and main.rs's env tests (which touch TEAMS_APP_ID in the bin crate —
-    /// separate process, safe).
-    #[test]
-    fn teams_resolve_all_scenarios() {
-        for k in ["TEAMS_APP_ID", "TEAMS_OAUTH_ENDPOINT"] {
-            std::env::remove_var(k);
-        }
-        // --- defaults ---
-        let r = TeamsConfig::default().resolve();
-        assert!(r.app_id.is_none());
-        assert_eq!(r.webhook_path, "/webhook/teams");
-        assert!(r.oauth_endpoint.contains("botframework.com"));
-        assert!(r.openid_metadata.contains("openidconfiguration"));
-        assert!(r.allowed_tenants.is_empty());
-
-        // --- config wins over env ---
-        std::env::set_var("TEAMS_APP_ID", "env-app");
-        std::env::set_var("TEAMS_OAUTH_ENDPOINT", "https://env.example/token");
-        let cfg = TeamsConfig {
-            app_id: Some("cfg-app".into()),
-            oauth_endpoint: Some("https://cfg.example/token".into()),
-            allowed_tenants: Some(vec!["t1".into(), "t2".into()]),
-            ..Default::default()
-        };
-        let r = cfg.resolve();
-        assert_eq!(r.app_id.as_deref(), Some("cfg-app"));
-        assert_eq!(r.oauth_endpoint, "https://cfg.example/token");
-        assert_eq!(r.allowed_tenants, vec!["t1".to_string(), "t2".to_string()]);
-
-        // --- empty-string ${} expansion falls through to env ---
-        let cfg = TeamsConfig {
-            app_id: Some("".into()),
-            ..Default::default()
-        };
-        let r = cfg.resolve();
-        assert_eq!(r.app_id.as_deref(), Some("env-app"));
-        assert_eq!(r.oauth_endpoint, "https://env.example/token");
-
-        // --- trust_config() view ---
-        let cfg = TeamsConfig {
-            allow_all_users: Some(true),
-            allowed_users: Some(vec!["29:abc".into()]),
-            ..Default::default()
-        };
-        let t = cfg.trust_config();
-        assert_eq!(t.allow_all_users, Some(true));
-        assert_eq!(
-            t.allowed_users.as_deref(),
-            Some(&["29:abc".to_string()][..])
-        );
-
-        std::env::remove_var("TEAMS_APP_ID");
-        std::env::remove_var("TEAMS_OAUTH_ENDPOINT");
-    }
-
     /// All `FEISHU_*` env scenarios in ONE test (env is process-global).
     #[test]
     fn feishu_resolve_pairs_scenarios() {
@@ -3377,9 +3221,6 @@ allowed_users = ["zhangsan", "lisi"]
 audience = "projects/p/..."
 allowed_users = ["users/123456789"]
 
-[teams]
-app_id = "app-1"
-allow_all_users = true
 
 [lineworks]
 bot_id = "123"
@@ -3400,9 +3241,6 @@ allowed_users = ["uuid-a", "uuid-b"]
             gc.allowed_users.as_deref(),
             Some(&["users/123456789".to_string()][..])
         );
-        let teams = cfg.teams.expect("teams section");
-        assert_eq!(teams.app_id.as_deref(), Some("app-1"));
-        assert_eq!(teams.allow_all_users, Some(true));
         let lw = cfg.lineworks.expect("lineworks section");
         assert_eq!(lw.bot_id.as_deref(), Some("123"));
         assert_eq!(lw.allow_all_users, None);
@@ -3423,7 +3261,6 @@ allowed_users = ["uuid-a", "uuid-b"]
         let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
         assert!(cfg.wecom.is_none());
         assert!(cfg.googlechat.is_none());
-        assert!(cfg.teams.is_none());
         assert!(cfg.lineworks.is_none());
     }
 
@@ -3431,7 +3268,7 @@ allowed_users = ["uuid-a", "uuid-b"]
     /// cargo runs tests in parallel (same pattern as
     /// `line_resolve_all_scenarios`). The WECOM prefix stands in for all
     /// `PlatformTrustConfig` users; the prefix is a plain format argument, so
-    /// GOOGLE_CHAT/TEAMS behave identically by construction.
+    /// GOOGLE_CHAT behaves identically by construction.
     #[test]
     fn platform_trust_resolve_all_scenarios() {
         // --- Scenario 1: defaults — deny-all per identity-trust-none ADR ---
@@ -3500,9 +3337,9 @@ allowed_users = ["uuid-a", "uuid-b"]
 
         // --- Scenario 7: prefixes are independent — WECOM env must not bleed
         //     into another prefix ---
-        assert!(!PlatformTrustConfig::env_trust_present("TEAMS"));
+        assert!(!PlatformTrustConfig::env_trust_present("GOOGLE_CHAT"));
         assert!(PlatformTrustConfig::default()
-            .resolve_with_env("TEAMS")
+            .resolve_with_env("GOOGLE_CHAT")
             .allowed_users
             .is_empty());
 

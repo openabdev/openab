@@ -704,7 +704,7 @@ impl ChatAdapter for GatewayAdapter {
         // edit fallback to send_message could not trigger.
         //
         // Scope intentionally limited to platforms that ack writes (see
-        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Teams, Slack, Discord,
+        // EDIT_RESPONSE_PLATFORMS). Other adapters (LINE, Slack, Discord,
         // …) keep the original fire-and-forget path so cosmetic streaming on
         // those platforms does not pay a response-wait penalty per flush.
         const EDIT_RESPONSE_TIMEOUT_MS: u64 = 800;
@@ -1747,7 +1747,7 @@ mod tests {
 
     #[test]
     fn editable_platforms_still_allow_streaming() {
-        for platform in ["telegram", "slack", "discord", "feishu", "teams", "wecom"] {
+        for platform in ["telegram", "slack", "discord", "feishu", "wecom"] {
             assert!(
                 platform_supports_streaming(platform),
                 "{platform} should still support streaming",

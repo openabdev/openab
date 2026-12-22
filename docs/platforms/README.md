@@ -39,7 +39,6 @@ Each `schema/<platform>.toml` has three schema-driven parts:
 | feishu | [schema/feishu.toml](./schema/feishu.toml) (deprecated — removed in 0.11.0, #1797) |
 | wecom | [schema/wecom.toml](./schema/wecom.toml) (deprecated — removed in 0.11.0, #1797) |
 | googlechat | [schema/googlechat.toml](./schema/googlechat.toml) (deprecated — removed in 0.11.0, #1797) |
-| teams | [schema/teams.toml](./schema/teams.toml) (deprecated — removed in 0.11.0, #1797) |
 | lineworks | [schema/lineworks.toml](./schema/lineworks.toml) |
 
 ---

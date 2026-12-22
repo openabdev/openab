@@ -188,7 +188,7 @@ jobs:
           cat > /tmp/release-notes.md << EOF
           ## OpenAB Gateway v${VERSION}
 
-          Unified binary with all gateway adapters (Telegram, LINE, Feishu, Google Chat, WeCom, Teams) compiled in via \`BUILD_MODE=unified\`.
+          Unified binary with all gateway adapters (Telegram, LINE, Feishu, Google Chat, WeCom) compiled in via \`BUILD_MODE=unified\`.
 
           > **Note**: This image contains the full openab binary with all adapters enabled, not a standalone gateway process. It replaces the previous standalone gateway binary.
 

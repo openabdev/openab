@@ -120,17 +120,6 @@ impl UnifiedGatewayAdapter {
                     }
                 }
             }
-            #[cfg(feature = "teams")]
-            "teams" => {
-                if let Some(ref teams) = self.gw_state.teams {
-                    openab_gateway::adapters::teams::handle_reply(
-                        reply,
-                        teams,
-                        &self.gw_state.teams_service_urls,
-                    )
-                    .await;
-                }
-            }
             #[cfg(feature = "acp")]
             "acp" => {
                 if let Some(ref registry) = self.gw_state.acp_reply_registry {

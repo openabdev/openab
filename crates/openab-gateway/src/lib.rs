@@ -60,12 +60,6 @@ pub struct AppState {
     /// Webhook mount path for LINE (env: `LINE_WEBHOOK_PATH`; config-first via
     /// `apply_line_config`, default `/webhook/line`).
     pub line_webhook_path: String,
-    #[cfg(feature = "teams")]
-    pub teams: Option<adapters::teams::TeamsAdapter>,
-    /// Webhook mount path for Teams (env: `TEAMS_WEBHOOK_PATH`; config-first
-    /// via `apply_teams_config`, default `/webhook/teams`).
-    pub teams_webhook_path: String,
-    pub teams_service_urls: Mutex<HashMap<String, (String, Instant)>>,
     #[cfg(feature = "feishu")]
     pub feishu: Option<adapters::feishu::FeishuAdapter>,
     #[cfg(feature = "googlechat")]
@@ -118,10 +112,6 @@ impl AppState {
             line_channel_secret: None,
             line_access_token: None,
             line_webhook_path: "/webhook/line".into(),
-            #[cfg(feature = "teams")]
-            teams: None,
-            teams_webhook_path: "/webhook/teams".into(),
-            teams_service_urls: Mutex::new(HashMap::new()),
             #[cfg(feature = "feishu")]
             feishu: None,
             #[cfg(feature = "googlechat")]
@@ -172,15 +162,6 @@ impl AppState {
         let line_access_token = std::env::var("LINE_CHANNEL_ACCESS_TOKEN").ok();
         let line_webhook_path =
             std::env::var("LINE_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/line".into());
-
-        // Teams
-        #[cfg(feature = "teams")]
-        let teams = adapters::teams::TeamsConfig::from_env().map(|config| {
-            info!("teams adapter configured");
-            adapters::teams::TeamsAdapter::new(config)
-        });
-        let teams_webhook_path =
-            std::env::var("TEAMS_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/teams".into());
 
         // Feishu
         #[cfg(feature = "feishu")]
@@ -237,10 +218,6 @@ impl AppState {
             line_channel_secret,
             line_access_token,
             line_webhook_path,
-            #[cfg(feature = "teams")]
-            teams,
-            teams_webhook_path,
-            teams_service_urls: Mutex::new(HashMap::new()),
             #[cfg(feature = "feishu")]
             feishu,
             #[cfg(feature = "googlechat")]
@@ -284,7 +261,7 @@ impl AppState {
     ///
     /// Call this once at startup **after** all config overrides are applied
     /// (e.g. after `apply_telegram_config`), so a config-supplied secret is not
-    /// falsely reported as missing. WeCom and MS Teams are intentionally
+    /// falsely reported as missing. WeCom is intentionally
     /// omitted: their adapters treat the L1 secret as a construction
     /// precondition (`from_env` returns `None` without it) and verify every
     /// request, so they cannot be active-but-unconfigured.
@@ -376,10 +353,6 @@ impl AppState {
     pub fn deprecated_adapters_enabled(&self) -> Vec<&'static str> {
         #[allow(unused_mut)]
         let mut enabled = Vec::new();
-        #[cfg(feature = "teams")]
-        if self.teams.is_some() {
-            enabled.push("teams");
-        }
         #[cfg(feature = "googlechat")]
         if self.google_chat.is_some() {
             enabled.push("googlechat");
@@ -509,25 +482,6 @@ impl AppState {
         };
     }
 
-    /// Apply resolved `[teams]` config values (#1380), rebuilding the adapter
-    /// through the same `from_reader` construction as env-only startup
-    /// (app_id + app_secret mandatory; incomplete section disables the
-    /// adapter, matching env-only semantics).
-    #[cfg(feature = "teams")]
-    pub fn apply_teams_config(&mut self, cfg: GatewayTeamsConfig) {
-        self.teams_webhook_path = cfg.webhook_path;
-        let tenants = cfg.allowed_tenants.join(",");
-        self.teams = adapters::teams::TeamsConfig::from_reader(|k| match k {
-            "TEAMS_APP_ID" => cfg.app_id.clone(),
-            "TEAMS_APP_SECRET" => cfg.app_secret.clone(),
-            "TEAMS_OAUTH_ENDPOINT" => Some(cfg.oauth_endpoint.clone()),
-            "TEAMS_OPENID_METADATA" => Some(cfg.openid_metadata.clone()),
-            "TEAMS_ALLOWED_TENANTS" => Some(tenants.clone()),
-            _ => None,
-        })
-        .map(adapters::teams::TeamsAdapter::new);
-    }
-
     /// Apply resolved `[feishu]` config values (#1377), rebuilding the
     /// adapter through the same `from_reader` construction as env-only
     /// startup (app_id + app_secret mandatory; incomplete section disables
@@ -605,18 +559,6 @@ pub struct GatewayGoogleChatConfig {
     pub audience: Option<String>,
     pub use_adc: bool,
     pub adc_target_service_account: Option<String>,
-    pub webhook_path: String,
-}
-
-/// Parameter object for passing resolved Teams config across the crate
-/// boundary without introducing a dependency on `openab-core` (#1380).
-#[derive(Debug, Clone)]
-pub struct GatewayTeamsConfig {
-    pub app_id: Option<String>,
-    pub app_secret: Option<String>,
-    pub allowed_tenants: Vec<String>,
-    pub oauth_endpoint: String,
-    pub openid_metadata: String,
     pub webhook_path: String,
 }
 
@@ -723,23 +665,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     let line_access_token: Option<String> = None;
     #[cfg(not(feature = "line"))]
     let line_webhook_path = "/webhook/line".to_string();
-
-    // Teams adapter
-    #[cfg(feature = "teams")]
-    let teams = adapters::teams::TeamsConfig::from_env().map(|config| {
-        info!("teams adapter enabled");
-        adapters::teams::TeamsAdapter::new(config)
-    });
-    #[cfg(not(feature = "teams"))]
-    let teams: Option<()> = None;
-
-    let teams_webhook_path =
-        std::env::var("TEAMS_WEBHOOK_PATH").unwrap_or_else(|_| "/webhook/teams".into());
-    #[cfg(feature = "teams")]
-    if teams.is_some() {
-        info!(path = %teams_webhook_path, "teams webhook registered");
-        app = app.route(&teams_webhook_path, post(adapters::teams::webhook));
-    }
 
     // Feishu adapter
     #[cfg(feature = "feishu")]
@@ -870,10 +795,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         line_channel_secret,
         line_access_token,
         line_webhook_path,
-        #[cfg(feature = "teams")]
-        teams,
-        teams_webhook_path,
-        teams_service_urls: Mutex::new(HashMap::new()),
         #[cfg(feature = "feishu")]
         feishu,
         #[cfg(feature = "googlechat")]
@@ -931,23 +852,6 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
                 let after = cache.len();
                 if before != after {
                     info!(removed = before - after, remaining = after, "reply token cache sweep");
-                }
-            }
-        });
-    }
-
-    // Background: cleanup stale Teams service_url entries (TTL: 4h)
-    {
-        let state_for_cleanup = state.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
-                let mut urls = state_for_cleanup.teams_service_urls.lock().await;
-                let before = urls.len();
-                urls.retain(|_, (_, t)| t.elapsed().as_secs() < 4 * 3600);
-                let after = urls.len();
-                if before != after {
-                    info!(removed = before - after, remaining = after, "teams service_url cache cleanup");
                 }
             }
         });
@@ -1091,19 +995,6 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     .await;
                                 } else {
                                     warn!("reply for line but adapter not configured");
-                                }
-                            }
-                            #[cfg(feature = "teams")]
-                            "teams" => {
-                                if let Some(ref teams) = state_for_recv.teams {
-                                    adapters::teams::handle_reply(
-                                        &reply,
-                                        teams,
-                                        &state_for_recv.teams_service_urls,
-                                    )
-                                    .await;
-                                } else {
-                                    warn!("reply for teams but adapter not configured");
                                 }
                             }
                             #[cfg(feature = "feishu")]
@@ -1326,35 +1217,6 @@ mod l1_audit_tests {
         assert!(s.feishu.is_none());
     }
 
-    #[cfg(feature = "teams")]
-    #[test]
-    fn apply_teams_config_requires_credentials() {
-        use super::GatewayTeamsConfig;
-        let mut s = state();
-        // Complete credentials → adapter built, path set.
-        s.apply_teams_config(GatewayTeamsConfig {
-            app_id: Some("app".into()),
-            app_secret: Some("sec".into()),
-            allowed_tenants: vec!["t1".into()],
-            oauth_endpoint: "https://x/token".into(),
-            openid_metadata: "https://x/oidc".into(),
-            webhook_path: "/hook/teams".into(),
-        });
-        assert!(s.teams.is_some());
-        assert_eq!(s.teams_webhook_path, "/hook/teams");
-
-        // Missing secret → adapter disabled (same as env-only semantics).
-        s.apply_teams_config(GatewayTeamsConfig {
-            app_id: Some("app".into()),
-            app_secret: None,
-            allowed_tenants: vec![],
-            oauth_endpoint: "https://x/token".into(),
-            openid_metadata: "https://x/oidc".into(),
-            webhook_path: "/hook/teams".into(),
-        });
-        assert!(s.teams.is_none());
-    }
-
     #[cfg(feature = "googlechat")]
     #[test]
     fn apply_googlechat_config_builds_adapter_and_feeds_l1_warning() {
@@ -1574,30 +1436,6 @@ mod deprecation_warning_tests {
         AppState::test_default(tx)
     }
 
-    #[cfg(feature = "teams")]
-    fn enable_teams(s: &mut AppState) {
-        s.apply_teams_config(super::GatewayTeamsConfig {
-            app_id: Some("app".into()),
-            app_secret: Some("sec".into()),
-            allowed_tenants: vec![],
-            oauth_endpoint: "https://example.invalid/token".into(),
-            openid_metadata: "https://example.invalid/oidc".into(),
-            webhook_path: "/webhook/teams".into(),
-        });
-    }
-
-    #[cfg(feature = "teams")]
-    fn disable_teams(s: &mut AppState) {
-        s.apply_teams_config(super::GatewayTeamsConfig {
-            app_id: None,
-            app_secret: None,
-            allowed_tenants: vec![],
-            oauth_endpoint: "https://example.invalid/token".into(),
-            openid_metadata: "https://example.invalid/oidc".into(),
-            webhook_path: "/webhook/teams".into(),
-        });
-    }
-
     #[cfg(feature = "googlechat")]
     fn enable_googlechat(s: &mut AppState) {
         s.apply_googlechat_config(super::GatewayGoogleChatConfig {
@@ -1682,23 +1520,13 @@ mod deprecation_warning_tests {
 
     #[test]
     fn warning_message_matches_1797_spec() {
-        for adapter in ["teams", "googlechat", "wecom", "feishu"] {
+        for adapter in ["googlechat", "wecom", "feishu"] {
             assert_eq!(
                 AppState::deprecated_adapter_warning(adapter),
                 expected_deprecation_warning(adapter),
                 "deprecated_adapter_warning diverged from #1797 spec string for {adapter}"
             );
         }
-    }
-
-    #[cfg(feature = "teams")]
-    #[test]
-    fn teams_emits_deprecation_warning_only_when_enabled() {
-        let mut s = state();
-        enable_teams(&mut s);
-        assert_eq!(s.deprecated_adapters_enabled(), vec!["teams"]);
-        let events = capture_deprecation_warnings(&s);
-        assert_exact_deprecation_warnings(&events, &["teams"]);
     }
 
     #[cfg(feature = "googlechat")]
@@ -1732,7 +1560,6 @@ mod deprecation_warning_tests {
     }
 
     #[cfg(any(
-        feature = "teams",
         feature = "googlechat",
         feature = "wecom",
         feature = "feishu"
@@ -1740,11 +1567,6 @@ mod deprecation_warning_tests {
     #[test]
     fn config_override_disabling_adapter_suppresses_warning() {
         let mut s = state();
-        #[cfg(feature = "teams")]
-        {
-            enable_teams(&mut s);
-            disable_teams(&mut s);
-        }
         #[cfg(feature = "googlechat")]
         {
             enable_googlechat(&mut s);
@@ -1773,7 +1595,6 @@ mod deprecation_warning_tests {
     }
 
     #[cfg(all(
-        feature = "teams",
         feature = "googlechat",
         feature = "wecom",
         feature = "feishu"
@@ -1781,16 +1602,15 @@ mod deprecation_warning_tests {
     #[test]
     fn multiple_enabled_adapters_each_emit_warning() {
         let mut s = state();
-        enable_teams(&mut s);
         enable_googlechat(&mut s);
         enable_wecom(&mut s);
         enable_feishu(&mut s);
         assert_eq!(
             s.deprecated_adapters_enabled(),
-            vec!["teams", "googlechat", "wecom", "feishu"]
+            vec!["googlechat", "wecom", "feishu"]
         );
         let events = capture_deprecation_warnings(&s);
-        assert_exact_deprecation_warnings(&events, &["teams", "googlechat", "wecom", "feishu"]);
+        assert_exact_deprecation_warnings(&events, &["googlechat", "wecom", "feishu"]);
     }
 }
 
