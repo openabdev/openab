@@ -59,6 +59,8 @@ jobs:
     runs-on: ${{ matrix.target == 'macos-arm64' && 'macos-latest' || 'ubuntu-latest' }}
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
 
@@ -88,6 +90,13 @@ jobs:
       - name: Package
         working-directory: operator
         run: tar czf oabctl-${{ needs.resolve.outputs.version }}-${{ matrix.target }}.tar.gz oabctl
+
+      - name: Attest build provenance
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: operator/oabctl-${{ needs.resolve.outputs.version }}-${{ matrix.target }}.tar.gz
+          create-storage-record: false
 
       - name: Upload to release
         if: github.event_name == 'push'
