@@ -135,40 +135,6 @@ spec:
               value: "false"
             {{- end }}
             {{- end }}
-            {{- $hasWecom := and (($cfg.gateway).wecom).corpId (($cfg.gateway).wecom).agentId (($cfg.gateway).wecom).secret (($cfg.gateway).wecom).token (($cfg.gateway).wecom).encodingAesKey }}
-            {{- if $hasWecom }}
-            - name: WECOM_CORP_ID
-              value: {{ ($cfg.gateway).wecom.corpId | quote }}
-            - name: WECOM_AGENT_ID
-              value: {{ ($cfg.gateway).wecom.agentId | quote }}
-            - name: WECOM_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-secret
-            - name: WECOM_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-token
-            - name: WECOM_ENCODING_AES_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "openab.agentFullname" $d }}
-                  key: wecom-encoding-aes-key
-            {{- if (($cfg.gateway).wecom).webhookPath }}
-            - name: WECOM_WEBHOOK_PATH
-              value: {{ ($cfg.gateway).wecom.webhookPath | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).wecom).streamingEnabled }}
-            - name: WECOM_STREAMING_ENABLED
-              value: {{ ($cfg.gateway).wecom.streamingEnabled | quote }}
-            {{- end }}
-            {{- if (($cfg.gateway).wecom).debounceSecs }}
-            - name: WECOM_DEBOUNCE_SECS
-              value: {{ ($cfg.gateway).wecom.debounceSecs | quote }}
-            {{- end }}
-            {{- end }}
             - name: RUST_LOG
               value: {{ ($cfg.gateway).rustLog | default "info" | quote }}
           livenessProbe:

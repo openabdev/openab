@@ -139,7 +139,6 @@ Custom Gateway adapter for platforms like Telegram, LINE, and Feishu/Lark. Conne
 
 First-class LINE section — credentials, connection, and L3 identity trust (config-first parity, #1376). Replaces the uniform `GATEWAY_ALLOW_ALL_USERS` / `GATEWAY_ALLOWED_USERS` env vars for LINE trust — relying on those for LINE is deprecated and warns at startup.
 
-> **Trust resolution:** applies in **both** deployment modes (see the note under `[wecom]` below — the same applies here).
 
 Each field resolves: config value → `LINE_*` env var → default (deny-all).
 
@@ -193,27 +192,6 @@ client_secret    = "${LINEWORKS_CLIENT_SECRET}"
 service_account  = "bot@example.serviceaccount"
 private_key_file = "/etc/openab/lineworks_private_key.pem"
 ```
-
----
-
-## `[wecom]`
-
-> **⚠️ Deprecated:** The WeCom adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
-
-Full first-class WeCom section (config-first parity, #1378) — credentials, connection, and L3 identity trust. Each field resolves: config → `WECOM_*` env → default. The adapter requires all five credentials (`corp_id`, `secret`, `token`, `encoding_aes_key`, `agent_id`); an incomplete section (after env fallback) disables the adapter, matching env-only semantics.
-
-| Key | Type | Default | Description |
-|-----|------|---------|-------------|
-| `corp_id` | string | — | Corp ID. Env: `WECOM_CORP_ID`. |
-| `secret` | string | — | App secret. Env: `WECOM_SECRET`. |
-| `token` | string | — | Callback token (L1 signature). Env: `WECOM_TOKEN`. |
-| `encoding_aes_key` | string | — | 43-char callback AES key (L1). Env: `WECOM_ENCODING_AES_KEY`. |
-| `agent_id` | string | — | Numeric agent id. Env: `WECOM_AGENT_ID`. |
-| `webhook_path` | string | `/webhook/wecom` | Env: `WECOM_WEBHOOK_PATH`. |
-| `streaming_enabled` | bool | `false` | Recall+resend streaming opt-in. Env: `WECOM_STREAMING_ENABLED`. |
-| `debounce_secs` | u64 | `3` | Debounce window. Env: `WECOM_DEBOUNCE_SECS`. |
-| `allow_all_users` | bool \| omit | `false` (deny-all) | Env: `WECOM_ALLOW_ALL_USERS`. |
-| `allowed_users` | string[] | `[]` | WeCom UserIDs. Env: `WECOM_ALLOWED_USERS` (comma-separated). |
 
 ---
 
@@ -941,7 +919,6 @@ Each platform is auto-enabled when its env vars are present:
 | Telegram | `TELEGRAM_BOT_TOKEN` | `TELEGRAM_SECRET_TOKEN`, `TELEGRAM_WEBHOOK_PATH`, `TELEGRAM_RICH_MESSAGES` |
 | LINE | `LINE_CHANNEL_SECRET` | `LINE_CHANNEL_ACCESS_TOKEN` |
 | Feishu | `FEISHU_APP_ID` | `FEISHU_WEBHOOK_PATH` |
-| WeCom | `WECOM_CORP_ID` | _(see wecom config)_ |
 
 > ⚠️ **Production checklist**: Set `GATEWAY_ALLOW_ALL_CHANNELS=false` and `GATEWAY_ALLOW_ALL_USERS=false` with explicit allowlists. The defaults are permissive for development convenience.
 >

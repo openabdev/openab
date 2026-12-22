@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn editable_platforms_still_allow_streaming() {
-        for platform in ["telegram", "slack", "discord", "feishu", "wecom"] {
+        for platform in ["telegram", "slack", "discord", "feishu"] {
             assert!(
                 platform_supports_streaming(platform),
                 "{platform} should still support streaming",

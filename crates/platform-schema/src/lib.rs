@@ -215,7 +215,7 @@ pub enum DeleteScope {
 pub struct DeleteMessage {
     pub supported: bool,
     pub scope: DeleteScope,
-    /// Deletion time window in seconds, if bounded (e.g. WeCom recall = 86400).
+    /// Deletion time window in seconds, if bounded (e.g. 86400 for 24h recall).
     #[serde(default)]
     pub window_sec: Option<u32>,
     pub note: String,

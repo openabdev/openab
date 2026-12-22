@@ -78,12 +78,6 @@ impl UnifiedGatewayAdapter {
                     .await;
                 }
             }
-            #[cfg(feature = "wecom")]
-            "wecom" => {
-                if let Some(ref wecom) = self.gw_state.wecom {
-                    wecom.handle_reply(reply, &self.gw_state.event_tx).await;
-                }
-            }
             #[cfg(feature = "lineworks")]
             "lineworks" => {
                 if let Some(ref lineworks) = self.gw_state.lineworks {
