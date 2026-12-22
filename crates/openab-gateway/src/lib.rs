@@ -368,6 +368,54 @@ impl AppState {
             .collect()
     }
 
+    /// Sunset deprecation notice (#1797): return the deprecated adapter names
+    /// that are currently enabled so startup callers can emit a clear warning.
+    ///
+    /// Separated from [`AppState::warn_deprecated_adapters`] so the check is
+    /// directly unit-testable.
+    pub fn deprecated_adapters_enabled(&self) -> Vec<&'static str> {
+        #[allow(unused_mut)]
+        let mut enabled = Vec::new();
+        #[cfg(feature = "teams")]
+        if self.teams.is_some() {
+            enabled.push("teams");
+        }
+        #[cfg(feature = "googlechat")]
+        if self.google_chat.is_some() {
+            enabled.push("googlechat");
+        }
+        #[cfg(feature = "wecom")]
+        if self.wecom.is_some() {
+            enabled.push("wecom");
+        }
+        #[cfg(feature = "feishu")]
+        if self.feishu.is_some() {
+            enabled.push("feishu");
+        }
+        enabled
+    }
+
+    /// Format the startup deprecation warning message for an adapter slated for
+    /// removal in 0.11.0 (#1797).
+    pub fn deprecated_adapter_warning(adapter: &str) -> String {
+        format!(
+            "{adapter} adapter is deprecated and will be removed in 0.11.0. \
+             It continues to work unchanged through the final 0.10.x patch release. \
+             See https://github.com/openabdev/openab/issues/1797."
+        )
+    }
+
+    /// Log a startup `tracing::warn!` for each deprecated adapter that is
+    /// currently enabled (#1797). Call once at startup **after** all config
+    /// overrides are applied so disabled adapters do not trigger warnings.
+    pub fn warn_deprecated_adapters(&self) {
+        use tracing::warn;
+        for adapter in self.deprecated_adapters_enabled() {
+            let msg = Self::deprecated_adapter_warning(adapter);
+            warn!(adapter, "{msg}");
+        }
+    }
+
     /// Apply resolved `[telegram]` config values, overriding the env-derived
     /// fields. Accepts a `GatewayTelegramConfig` to keep this crate free of an
     /// `openab-core` dependency (the binary crate resolves config → this struct).
@@ -864,6 +912,7 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     #[cfg(not(feature = "feishu"))]
     let feishu_webhook_route_mounted = false;
     state.warn_unenforceable_l1(feishu_webhook_route_mounted);
+    state.warn_deprecated_adapters();
 
     // Background: sweep expired reply tokens
     {
@@ -1370,6 +1419,202 @@ mod l1_audit_tests {
         assert_eq!(s.line_webhook_path, "/hook/line");
         // Config-supplied secret satisfies the L1 startup check.
         assert!(flagged(&s).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod deprecation_warning_tests {
+    use super::AppState;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+        type Writer = SharedBufWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            SharedBufWriter(self.0.clone())
+        }
+    }
+
+    struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn capture_deprecation_warnings(state: &AppState) -> String {
+        let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(SharedBuf(buf.clone()))
+            .finish();
+        let _sub_guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        state.warn_deprecated_adapters();
+        let bytes = buf.lock().unwrap().clone();
+        String::from_utf8(bytes).expect("captured logs must be utf-8")
+    }
+
+    fn state() -> AppState {
+        let (tx, _rx) = broadcast::channel(4);
+        AppState::test_default(tx)
+    }
+
+    #[cfg(feature = "teams")]
+    fn enable_teams(s: &mut AppState) {
+        s.apply_teams_config(super::GatewayTeamsConfig {
+            app_id: Some("app".into()),
+            app_secret: Some("sec".into()),
+            allowed_tenants: vec![],
+            oauth_endpoint: "https://example.invalid/token".into(),
+            openid_metadata: "https://example.invalid/oidc".into(),
+            webhook_path: "/webhook/teams".into(),
+        });
+    }
+
+    #[cfg(feature = "googlechat")]
+    fn enable_googlechat(s: &mut AppState) {
+        s.apply_googlechat_config(super::GatewayGoogleChatConfig {
+            enabled: true,
+            sa_key_json: None,
+            sa_key_file: None,
+            access_token: Some("tok".into()),
+            audience: None,
+            use_adc: false,
+            adc_target_service_account: None,
+            webhook_path: "/webhook/googlechat".into(),
+        });
+    }
+
+    #[cfg(feature = "wecom")]
+    fn enable_wecom(s: &mut AppState) {
+        s.apply_wecom_config(super::GatewayWecomConfig {
+            corp_id: Some("corp".into()),
+            secret: Some("sec".into()),
+            token: Some("tok".into()),
+            encoding_aes_key: Some("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".into()),
+            agent_id: Some("1000002".into()),
+            webhook_path: "/webhook/wecom".into(),
+            streaming_enabled: false,
+            debounce_secs: 3,
+        });
+    }
+
+    #[cfg(feature = "feishu")]
+    fn enable_feishu(s: &mut AppState) {
+        let mut pairs = std::collections::HashMap::new();
+        pairs.insert("FEISHU_APP_ID".to_string(), "cli_x".to_string());
+        pairs.insert("FEISHU_APP_SECRET".to_string(), "sec".to_string());
+        s.apply_feishu_config(super::GatewayFeishuConfig { pairs });
+    }
+
+    #[test]
+    fn no_warning_when_no_deprecated_adapters_enabled() {
+        let s = state();
+        assert!(s.deprecated_adapters_enabled().is_empty());
+        let logs = capture_deprecation_warnings(&s);
+        assert!(
+            logs.is_empty(),
+            "expected no deprecation warnings when all adapters are disabled, got: {logs}"
+        );
+    }
+
+    #[test]
+    fn warning_message_contains_adapter_deprecated_and_0_11_0() {
+        for adapter in ["teams", "googlechat", "wecom", "feishu"] {
+            let msg = AppState::deprecated_adapter_warning(adapter);
+            assert!(msg.contains(adapter), "missing adapter name in: {msg}");
+            assert!(msg.contains("deprecated"), "missing 'deprecated' in: {msg}");
+            assert!(msg.contains("0.11.0"), "missing '0.11.0' in: {msg}");
+        }
+    }
+
+    #[cfg(feature = "teams")]
+    #[test]
+    fn teams_emits_deprecation_warning_only_when_enabled() {
+        let mut s = state();
+        enable_teams(&mut s);
+        assert_eq!(s.deprecated_adapters_enabled(), vec!["teams"]);
+        let logs = capture_deprecation_warnings(&s);
+        assert!(logs.contains("teams"), "got: {logs}");
+        assert!(logs.contains("deprecated"), "got: {logs}");
+        assert!(logs.contains("0.11.0"), "got: {logs}");
+    }
+
+    #[cfg(feature = "googlechat")]
+    #[test]
+    fn googlechat_emits_deprecation_warning_only_when_enabled() {
+        let mut s = state();
+        enable_googlechat(&mut s);
+        assert_eq!(s.deprecated_adapters_enabled(), vec!["googlechat"]);
+        let logs = capture_deprecation_warnings(&s);
+        assert!(logs.contains("googlechat"), "got: {logs}");
+        assert!(logs.contains("deprecated"), "got: {logs}");
+        assert!(logs.contains("0.11.0"), "got: {logs}");
+    }
+
+    #[cfg(feature = "wecom")]
+    #[test]
+    fn wecom_emits_deprecation_warning_only_when_enabled() {
+        let mut s = state();
+        enable_wecom(&mut s);
+        assert_eq!(s.deprecated_adapters_enabled(), vec!["wecom"]);
+        let logs = capture_deprecation_warnings(&s);
+        assert!(logs.contains("wecom"), "got: {logs}");
+        assert!(logs.contains("deprecated"), "got: {logs}");
+        assert!(logs.contains("0.11.0"), "got: {logs}");
+    }
+
+    #[cfg(feature = "feishu")]
+    #[test]
+    fn feishu_emits_deprecation_warning_only_when_enabled() {
+        let mut s = state();
+        enable_feishu(&mut s);
+        assert_eq!(s.deprecated_adapters_enabled(), vec!["feishu"]);
+        let logs = capture_deprecation_warnings(&s);
+        assert!(logs.contains("feishu"), "got: {logs}");
+        assert!(logs.contains("deprecated"), "got: {logs}");
+        assert!(logs.contains("0.11.0"), "got: {logs}");
+    }
+
+    #[cfg(all(
+        feature = "teams",
+        feature = "googlechat",
+        feature = "wecom",
+        feature = "feishu"
+    ))]
+    #[test]
+    fn multiple_enabled_adapters_each_emit_warning() {
+        let mut s = state();
+        enable_teams(&mut s);
+        enable_googlechat(&mut s);
+        enable_wecom(&mut s);
+        enable_feishu(&mut s);
+        assert_eq!(
+            s.deprecated_adapters_enabled(),
+            vec!["teams", "googlechat", "wecom", "feishu"]
+        );
+        let logs = capture_deprecation_warnings(&s);
+        for adapter in ["teams", "googlechat", "wecom", "feishu"] {
+            let expected = AppState::deprecated_adapter_warning(adapter);
+            assert!(
+                logs.contains(&expected),
+                "missing warning for {adapter} in: {logs}"
+            );
+        }
     }
 }
 

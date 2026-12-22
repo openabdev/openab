@@ -1,5 +1,7 @@
 # openab-feishu
 
+> **⚠️ Deprecated:** The Feishu/Lark adapter is **deprecated** and will be removed in **0.11.0**. It continues to work unchanged through the final 0.10.x patch release, and emits a startup warning when enabled. See [openabdev/openab#1797](https://github.com/openabdev/openab/issues/1797).
+
 OpenAB + Feishu/Lark — single-pod Helm chart for deploying an AI agent on Feishu (飛書) or Lark.
 
 ## Architecture
