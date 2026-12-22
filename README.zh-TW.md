@@ -24,17 +24,17 @@
 │ LINE         │◄webhook/API─►┤        │ or in-process        │ cursor-agent acp        │
 │ User         │              │        │ (unified)            │                         │
 ├──────────────┤              │ ┌──────┴───────────┐          │ opencode acp            │
-│ Feishu/Lark  │◄─WS/webhook─►┼►│ gateway adapters │          │ mimo acp                │
-│ User         │              │ │ standalone or    │          │ kimi acp                │
-│              │              │ │                  │          │ grok agent stdio        │
-│              │              │ │ embedded unified │          │ devin acp               │
-│              │              │ └──────────────────┘          │ agy acp                 │
-│              │              │                               │ pi-acp                  │
-└──────────────┘              │                               │ openab-agent            │
-                              │                               │ agentcore-acp           │
-                              │                               │  └─ AWS AgentCore       │
-                              │                               │ custom ACP agent        │
-                              ┘                               └─────────────────────────┘
+│ Feishu/Lark  │◄─WS/webhook─►┴►│ gateway adapters │          │ mimo acp                │
+│ User         │                │ standalone or    │          │ kimi acp                │
+└──────────────┘                │                  │          │ grok agent stdio        │
+                                │ embedded unified │          │ devin acp               │
+                                └──────────────────┘          │ agy acp                 │
+                                                              │ pi-acp                  │
+                                                              │ openab-agent            │
+                                                              │ agentcore-acp           │
+                                                              │  └─ AWS AgentCore       │
+                                                              │ custom ACP agent        │
+                                                              └─────────────────────────┘
 ```
 
 OpenAB 仍是 thin broker：所有 platform adapters 都會進入同一套

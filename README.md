@@ -24,17 +24,17 @@ A lightweight, secure, cloud-native ACP harness that bridges **Discord, Slack**,
 │ LINE         │◄webhook/API─►┤        │ or in-process        │ cursor-agent acp        │
 │ User         │              │        │ (unified)            │                         │
 ├──────────────┤              │ ┌──────┴───────────┐          │ opencode acp            │
-│ Feishu/Lark  │◄─WS/webhook─►┼►│ gateway adapters │          │ mimo acp                │
-│ User         │              │ │ standalone or    │          │ kimi acp                │
-│              │              │ │                  │          │ grok agent stdio        │
-│              │              │ │ embedded unified │          │ devin acp               │
-│              │              │ └──────────────────┘          │ agy acp                 │
-│              │              │                               │ pi-acp                  │
-└──────────────┘              │                               │ openab-agent            │
-                              │                               │ agentcore-acp           │
-                              │                               │  └─ AWS AgentCore       │
-                              │                               │ custom ACP agent        │
-                              ┘                               └─────────────────────────┘
+│ Feishu/Lark  │◄─WS/webhook─►┴►│ gateway adapters │          │ mimo acp                │
+│ User         │                │ standalone or    │          │ kimi acp                │
+└──────────────┘                │                  │          │ grok agent stdio        │
+                                │ embedded unified │          │ devin acp               │
+                                └──────────────────┘          │ agy acp                 │
+                                                              │ pi-acp                  │
+                                                              │ openab-agent            │
+                                                              │ agentcore-acp           │
+                                                              │  └─ AWS AgentCore       │
+                                                              │ custom ACP agent        │
+                                                              └─────────────────────────┘
 ```
 
 OpenAB remains a thin broker: platform adapters converge on the same
