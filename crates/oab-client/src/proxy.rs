@@ -981,12 +981,24 @@ mod tests {
         assert_eq!(auth_err.proxy_endpoint, proxy.endpoint());
         assert_eq!(auth_err.target, "gateway.discord.gg:443");
         let msg = format!("{err}");
+        let dbg = format!("{err:?}");
+        let b64_auth = base64_encode(b"stale:cred");
         assert!(msg.contains("407"), "{msg}");
         assert!(msg.contains("Proxy Authentication Required"), "{msg}");
-        assert!(
-            !msg.contains("cred"),
-            "must never leak proxy credential: {msg}"
-        );
+        for rendered in [msg.as_str(), dbg.as_str()] {
+            assert!(
+                !rendered.contains("stale"),
+                "must never leak proxy username: {rendered}"
+            );
+            assert!(
+                !rendered.contains("cred"),
+                "must never leak proxy password: {rendered}"
+            );
+            assert!(
+                !rendered.contains(&b64_auth),
+                "must never leak base64 Proxy-Authorization material: {rendered}"
+            );
+        }
     }
 
     #[tokio::test]
