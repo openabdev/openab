@@ -15,7 +15,7 @@ ghcr.io/openabdev/openab:<version>-<agent>
 |-----|---------|-----------|--------------|
 | `<version>-<agent>` | `0.9.0-beta.1-kiro` | Exact pre-release build | Pre-release tag pushed |
 | `beta-<agent>` | `beta-claude` | Latest pre-release | Every pre-release build |
-| `<version>-<agent>` | `0.9.0-codex` | Promoted stable build | Stable tag pushed |
+| `<version>-<agent>` | `0.9.0-codex` | Promoted stable build (or direct-build fallback if no matching pre-release tag exists; see `RELEASING.md`) | Stable tag pushed |
 | `<major.minor>-<agent>` | `0.9-gemini` | Latest patch in minor | Stable promotion |
 | `stable-<agent>` | `stable-grok` | Latest stable | Stable promotion |
 
@@ -75,7 +75,8 @@ release PR merged → tag-on-merge → v0.9.0-beta.1
                               ┌──────────────────────┘
                               │ is_prerelease=false (stable)
                               ▼
-                    promote most recent beta images →
+                    promote most recent beta images (or direct-build
+                    fallback per RELEASING.md when no beta tag exists) →
                     openab:0.9.0-kiro
                     openab:0.9.0-claude
                     openab:0.9-kiro

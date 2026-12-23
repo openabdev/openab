@@ -1,5 +1,7 @@
 # Releasing
 
+> **Audience & Prerequisites:** This manual is for maintainers / release owners. Running releases requires GitHub Actions write and repository merge permissions, plus an authenticated GitHub CLI (`gh auth login`) for manual checks, re-runs, and release asset inspection.
+
 ## Version Scheme
 
 Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflow_dispatch`:
@@ -16,7 +18,7 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 ## Release Flow (Tag-Driven)
 
 > **核心原則：測過什麼就發什麼 (what you tested is what you ship)**
-> stable release 不重新 build，直接 promote pre-release 驗證過的 image。
+> stable release 原則上不重新 build，直接 promote pre-release 驗證過的 image（若無對應 pre-release tag，則走 direct-build fallback）。
 
 ##### Step 1 — 建立 Release PR
 
@@ -79,6 +81,8 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
   │   3. 每個 agent re-tag 0.7.0-beta.2-<agent> →                   │
   │      0.7.0-<agent>, 0.7-<agent>, stable-<agent>                 │
   │   ⚠️ 不 rebuild，跟 pre-release 是同一個 artifact                 │
+  │   （若找不到對應的 v{version}-* pre-release tag，                 │
+  │     則走 direct-build fallback 直接從該 tag 建置並發布 stable tags）│
   │ → release-chart: helm chart → OCI registry                       │
   └─────────────────────────────────────────────────────────────────┘
 ```
@@ -115,6 +119,10 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 # --ref 讓 workflow checkout tag 的 commit。不加的話會 build main 的 HEAD。
 gh workflow run build-operator.yml --ref v0.7.0-beta.1 -f tag=v0.7.0-beta.1
 gh workflow run build-operator.yml --ref v0.7.0 -f tag=v0.7.0
+
+# ── oabctl 單平台補件（例如 macOS hosted runner 排隊取消時）──
+# 從 main dispatch 並指定 release tag（upload_to_release=true 時 tag 必填，且會驗證與 Chart.yaml 一致）
+gh workflow run build-oabctl.yml --ref main -f tag=v0.11.0 -f target=macos-arm64 -f upload_to_release=true
 ```
 
 ## Base Image Security Release
@@ -295,7 +303,7 @@ release-pr.yml 和 tag-on-merge.yml 使用 GitHub App token 來建立 PR 和推�
 
 ## 限制與注意事項
 
-- **Stable release 必須先有 pre-release**：promote-stable 會查找 `v{version}-*` 的 pre-release tag，找不到就失敗
+- **Stable release 優先 promote pre-release（支援 direct-build fallback）**：`promote-stable` 會先查找 `v{version}-*` 的 pre-release tag 並直接 re-tag；若沒有對應的 pre-release tag，則走 direct-build fallback 從該 stable tag 直接建置並發布 stable tags。
 - **promote 用 version tag 找 image**：不依賴 commit SHA，pre-release 和 stable 可以在不同 commit 上
 - **外部用戶不會裝到 pre-release**：`helm install` 預設只拿 stable 版本，pre-release 需明確指定 `--version`
 
