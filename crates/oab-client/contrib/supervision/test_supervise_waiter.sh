@@ -273,4 +273,50 @@ lag_ms=$((t_off2 - t_off1_ack))
 [ "$lag_ms" -lt 1000 ] || fail "case6 offset 2 lag too high (${lag_ms}ms), backoff did not reset"
 pass "case6: watermark-advance resets backoff immediately (offset2 lag=${lag_ms}ms)"
 
+# 7. Callback grandchild must not inherit lock FD 9
+d7="$TMP_ROOT/case7-fd9"
+mkdir -p "$d7"
+printf '0\n' >"$d7/watermark"
+printf '{"offset":1,"content":"spawn"}\n' >"$d7/inbox.jsonl"
+LOG7="$d7/second.err"
+run_for 0.6 env STATE_DIR="$d7" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=2 MAX_RETRY_DELAY_SECS=8 \
+  OAB_WAKE_CMD="cat >/dev/null; sleep 3 </dev/null >/dev/null 2>&1 & exit 0" \
+  bash "$SUPERVISOR"
+run_for 0.4 env STATE_DIR="$d7" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=2 MAX_RETRY_DELAY_SECS=8 \
+  OAB_WAKE_CMD="cat >/dev/null; exit 0" \
+  bash "$SUPERVISOR" 2>"$LOG7"
+if grep -q "already running" "$LOG7"; then
+  fail "case7 grandchild inherited lock FD 9 and blocked next supervisor: $(cat "$LOG7")"
+fi
+pass "case7: callback grandchild does not inherit lock FD 9"
+
+# 8. Invalid RETRY_DELAY_SECS / MAX_RETRY_DELAY_SECS fail fast with clear error
+d8="$TMP_ROOT/case8-validate"
+mkdir -p "$d8"
+for bad in 0 0.5 -1 abc; do
+  if STATE_DIR="$d8" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS="$bad" MAX_RETRY_DELAY_SECS=4 bash "$SUPERVISOR" 2>"$d8/err.txt"; then
+    fail "case8 expected failure for RETRY_DELAY_SECS=$bad"
+  fi
+  grep -q "RETRY_DELAY_SECS must be a positive integer" "$d8/err.txt" || fail "case8 missing clear error for $bad: $(cat "$d8/err.txt")"
+done
+if STATE_DIR="$d8" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=1 MAX_RETRY_DELAY_SECS=0 bash "$SUPERVISOR" 2>"$d8/err.txt"; then
+  fail "case8 expected failure for MAX_RETRY_DELAY_SECS=0"
+fi
+grep -q "MAX_RETRY_DELAY_SECS must be a positive integer" "$d8/err.txt" || fail "case8 missing clear error for MAX_RETRY_DELAY_SECS=0"
+pass "case8: invalid delay values rejected with clear error"
+
+# 9. SIGTERM during active callback exits promptly
+d9="$TMP_ROOT/case9-term-callback"
+mkdir -p "$d9"
+printf '0\n' >"$d9/watermark"
+printf '{"offset":1,"content":"slow-cb"}\n' >"$d9/inbox.jsonl"
+t9_start=$(now_ms)
+run_for 0.3 env STATE_DIR="$d9" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=2 MAX_RETRY_DELAY_SECS=8 \
+  OAB_WAKE_CMD="cat >/dev/null; sleep 10" \
+  bash "$SUPERVISOR"
+t9_end=$(now_ms)
+elapsed9=$((t9_end - t9_start))
+[ "$elapsed9" -lt 2000 ] || fail "case9 supervisor did not exit promptly on SIGTERM during callback (${elapsed9}ms)"
+pass "case9: SIGTERM during callback exits promptly (${elapsed9}ms)"
+
 echo "ALL TESTS PASSED"

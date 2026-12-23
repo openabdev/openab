@@ -20,6 +20,24 @@ OAB_WAKE_CMD="${OAB_WAKE_CMD:-}"
 RETRY_DELAY_SECS="${RETRY_DELAY_SECS:-2}"
 MAX_RETRY_DELAY_SECS="${MAX_RETRY_DELAY_SECS:-60}"
 
+validate_positive_int() {
+  local name="$1"
+  local val="$2"
+  case "$val" in
+    ''|*[!0-9]*)
+      echo "$name must be a positive integer (got: '$val')" >&2
+      exit 2
+      ;;
+  esac
+  if [ "$val" -lt 1 ]; then
+    echo "$name must be a positive integer >= 1 (got: '$val')" >&2
+    exit 2
+  fi
+}
+
+validate_positive_int "RETRY_DELAY_SECS" "$RETRY_DELAY_SECS"
+validate_positive_int "MAX_RETRY_DELAY_SECS" "$MAX_RETRY_DELAY_SECS"
+
 base_delay="$RETRY_DELAY_SECS"
 if [ "$base_delay" -gt "$MAX_RETRY_DELAY_SECS" ]; then
   base_delay="$MAX_RETRY_DELAY_SECS"
@@ -77,7 +95,7 @@ sleep_with_stop() {
   local secs="$1"
   [ "$secs" -le 0 ] && return 0
   [ "$stop" -ne 0 ] && return 0
-  sleep "$secs" &
+  sleep "$secs" 9>&- &
   child_pid=$!
   wait "$child_pid" 2>/dev/null || true
   child_pid=""
@@ -87,7 +105,7 @@ wait_for_payload() {
   local tmp_file
   tmp_file=$(mktemp "${STATE_DIR}/wait-payload.XXXXXX")
   set +e
-  "$OAB_CLIENT_BIN" wait --state-dir "$STATE_DIR" >"$tmp_file" &
+  "$OAB_CLIENT_BIN" wait --state-dir "$STATE_DIR" >"$tmp_file" 9>&- &
   child_pid=$!
   wait "$child_pid"
   local rc=$?
@@ -100,6 +118,19 @@ wait_for_payload() {
   fi
   rm -f "$tmp_file"
   return "$rc"
+}
+
+run_wake_callback() {
+  local cb_input
+  cb_input=$(mktemp "${STATE_DIR}/wake-input.XXXXXX")
+  printf '%s\n' "$payload" >"$cb_input"
+  set +e
+  bash -c "$OAB_WAKE_CMD" <"$cb_input" 9>&- &
+  child_pid=$!
+  wait "$child_pid" 2>/dev/null || true
+  child_pid=""
+  set -e
+  rm -f "$cb_input"
 }
 
 last_unacked_offset=""
@@ -140,7 +171,7 @@ while [ "$stop" -eq 0 ]; do
   fi
 
   if [ -n "$OAB_WAKE_CMD" ]; then
-    printf '%s\n' "$payload" | bash -c "$OAB_WAKE_CMD" || true
+    run_wake_callback
   else
     printf '%s\n' "$payload"
   fi
