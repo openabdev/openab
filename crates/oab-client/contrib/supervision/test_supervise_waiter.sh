@@ -319,4 +319,21 @@ elapsed9=$((t9_end - t9_start))
 [ "$elapsed9" -lt 2000 ] || fail "case9 supervisor did not exit promptly on SIGTERM during callback (${elapsed9}ms)"
 pass "case9: SIGTERM during callback exits promptly (${elapsed9}ms)"
 
+# 10. Leading-zero delay values (e.g. 08) are normalized as base-10 (no octal error)
+d10="$TMP_ROOT/case10-leading-zero"
+mkdir -p "$d10"
+printf '0\n' >"$d10/watermark"
+printf '{"offset":1,"content":"octal-check"}\n' >"$d10/inbox.jsonl"
+LOG10="$d10/calls.log"
+ERR10="$d10/err.txt"
+run_for 0.8 env STATE_DIR="$d10" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=08 MAX_RETRY_DELAY_SECS=09 \
+  OAB_WAKE_CMD="cat >> '$LOG10'; echo '' >> '$LOG10'; exit 0" \
+  bash "$SUPERVISOR" 2>"$ERR10"
+if grep -qiE "value too great for base|octal|invalid" "$ERR10"; then
+  fail "case10 leading-zero delay triggered base/octal error: $(cat "$ERR10")"
+fi
+count10=$(grep -c '"from_offset":1' "$LOG10" || true)
+[ "$count10" -eq 1 ] || fail "case10 expected 1 delivery with RETRY_DELAY_SECS=08, got $count10 (err: $(cat "$ERR10"))"
+pass "case10: leading-zero delays (08/09) normalized as base-10 ($count10 delivery)"
+
 echo "ALL TESTS PASSED"

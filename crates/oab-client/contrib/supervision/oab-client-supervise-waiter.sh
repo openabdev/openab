@@ -29,10 +29,13 @@ validate_positive_int() {
       exit 2
       ;;
   esac
-  if [ "$val" -lt 1 ]; then
+  # Force base-10 arithmetic so leading zeros (e.g. 08, 09) are never parsed as octal.
+  local normalized=$((10#$val))
+  if [ "$normalized" -lt 1 ]; then
     echo "$name must be a positive integer >= 1 (got: '$val')" >&2
     exit 2
   fi
+  printf -v "$name" '%d' "$normalized"
 }
 
 validate_positive_int "RETRY_DELAY_SECS" "$RETRY_DELAY_SECS"
