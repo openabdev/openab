@@ -439,6 +439,33 @@ jobs:
       - name: Build and push chart to OCI
         env:
           CHART_VERSION: ${{ needs.resolve-tag.outputs.chart_version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
         run: |
+          set -euo pipefail
           helm package charts/openab
-          helm push openab-${CHART_VERSION}.tgz oci://ghcr.io/${{ github.repository_owner }}/charts
+          # Helm v4 requires the bare registry host (no oci:// scheme).
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io -u "$OWNER" --password-stdin
+
+          # GHCR can briefly return "not found" on Helm v4's immediate OCI Tag call
+          # right after manifest upload (#1832); retry with short backoff.
+          pushed=false
+          for attempt in 1 2 3; do
+            if helm push "openab-${CHART_VERSION}.tgz" "oci://ghcr.io/${OWNER}/charts"; then
+              pushed=true
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep_secs=$((attempt * 5))
+              echo "::warning::helm push attempt ${attempt} failed; retrying in ${sleep_secs}s..."
+              sleep "$sleep_secs"
+            fi
+          done
+          if [ "$pushed" != "true" ]; then
+            echo "::error::helm push failed after 3 attempts for openab:${CHART_VERSION}"
+            exit 1
+          fi
+
+          # Confirm the pushed tag is actually visible in GHCR.
+          helm show chart "oci://ghcr.io/${OWNER}/charts/openab" --version "${CHART_VERSION}" > /dev/null
+          echo "Verified oci://ghcr.io/${OWNER}/charts/openab:${CHART_VERSION} is readable."
