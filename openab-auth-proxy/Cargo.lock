@@ -924,8 +924,6 @@ dependencies = [
  "sha2",
  "tokio",
  "toml",
- "tower",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1654,7 +1652,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
