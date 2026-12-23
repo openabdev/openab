@@ -1,5 +1,7 @@
 # Releasing
 
+> **Audience & Prerequisites:** This manual is for maintainers / release owners. Running releases requires GitHub Actions write and repository merge permissions, plus an authenticated GitHub CLI (`gh auth login`) for manual checks, re-runs, and release asset inspection.
+
 ## Version Scheme
 
 Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflow_dispatch`:
