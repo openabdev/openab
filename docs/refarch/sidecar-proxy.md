@@ -72,18 +72,21 @@ helm install openab openab/openab \
 
 ### Pinning and rollback (immutable digests)
 
-Because mutable tags such as `:latest` can change silently and no GHCR publish workflow exists in this repository yet, always deploy and roll back `openab-auth-proxy` by immutable SHA-256 digest:
+Because mutable tags such as `:latest` can change silently and no GHCR publish workflow exists in this repository yet, always deploy and roll back `openab-auth-proxy` by immutable SHA-256 digest (or the full `<registry>/<repo>@sha256:<digest>` reference if using a self-hosted registry):
 
 ```bash
-# Record the currently deployed digest before upgrading
-kubectl get deployment <release>-openab \
+# Record the currently deployed image reference before upgrading
+# Deployments use <fullname>-<agentKey> (e.g., openab-mybot for the example above)
+kubectl get deployment <fullname>-<agentKey> \
   -o jsonpath='{range .spec.template.spec.containers[*]}{.name}: {.image}{"\n"}{end}' \
   | grep auth-proxy
 
-# Roll back by pinning the previous known-good digest
+# Roll back by pinning the previous known-good image reference/digest
 helm upgrade openab openab/openab --reuse-values \
   --set-json 'agents.mybot.extraContainers=[{"name":"auth-proxy","image":"ghcr.io/openabdev/openab-auth-proxy@sha256:<previous-digest>","args":["serve","--bind","0.0.0.0"],"ports":[{"containerPort":9090}],"volumeMounts":[{"name":"data","mountPath":"/home/agent"}]}]'
 ```
+
+> **Warning:** `--set-json 'agents.<agentKey>.extraContainers=[...]'` replaces the entire `extraContainers` array. If the agent has other sidecar containers, include all of them in the array or manage `extraContainers` in a Helm values file instead.
 
 If you build locally from a specific commit, push with `docker buildx build` and capture the resulting digest (`--metadata-file` or `docker inspect --format '{{index .RepoDigests 0}}'`) so you can record it alongside your deployment config.
 
