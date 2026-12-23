@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# LEGACY: `contrib/supervision/oab-client-supervise-waiter.sh` is kept for
-# compatibility only. As of oab-client v0.3.0+, the supported supervision path
-# is the periodic hook family (`oab-client hook-check --state-dir "$STATE_DIR"`).
+# Layer 1 in-VM supervisor for the `oab-client wait` wake path (invoked by
+# `oab-client-guard.sh` and the waiter systemd unit). Note: oab-client v0.3.0+
+# also provides the periodic hook family (`oab-client hook-check --state-dir "$STATE_DIR"`).
 #
-# Layer 1 in-VM supervisor for the `oab-client wait` wake path.
 # Re-arms `oab-client wait` after every wake and invokes OAB_WAKE_CMD (if set)
 # with the JSON wake payload on stdin.
 #
 # Never auto-ACKs on callback exit 0. When the same offset remains un-ACKed
 # (regardless of OAB_WAKE_CMD exit status), retries are paced with bounded
 # exponential backoff (RETRY_DELAY_SECS up to MAX_RETRY_DELAY_SECS).
+# Watermark re-read before delivery is best-effort and narrows (does not
+# eliminate) the duplicate-delivery race window under at-least-once semantics.
 
 STATE_DIR="${STATE_DIR:-${OAB_CLIENT_STATE_DIR:-$HOME/.local/state/oab-client}}"
 OAB_CLIENT_BIN="${OAB_CLIENT_BIN:-oab-client}"
@@ -113,7 +114,7 @@ while [ "$stop" -eq 0 ]; do
     break
   fi
   if [ "$rc" -ne 0 ] || [ -z "$payload" ]; then
-    sleep_with_stop "$RETRY_DELAY_SECS"
+    sleep_with_stop "$base_delay"
     continue
   fi
 
@@ -131,7 +132,7 @@ while [ "$stop" -eq 0 ]; do
     fi
   fi
 
-  # Re-read watermark before delivery: suppress duplicate delivery on late ACK.
+  # Best-effort watermark re-read before delivery: narrows duplicate delivery on late ACK.
   if [ -n "$from_offset" ] && [ -n "$wm_before" ] && [ "$wm_before" -ge "$from_offset" ]; then
     last_unacked_offset=""
     backoff_secs="$base_delay"

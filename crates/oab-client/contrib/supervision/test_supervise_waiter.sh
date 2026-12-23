@@ -125,9 +125,17 @@ pass() {
   echo "PASS: $*"
 }
 
+# Portable millisecond timestamp helper (no python3 dependency).
+# Uses perl Time::HiRes when available, otherwise falls back to epoch seconds * 1000.
 now_ms() {
-  python3 -c 'import time; print(int(time.time() * 1000))'
+  if command -v perl >/dev/null 2>&1; then
+    perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'
+  else
+    printf '%s000\n' "$(date +%s)"
+  fi
 }
+
+export -f now_ms
 
 # 1. Un-ACKed exit 1 group (tight-loop check)
 d1="$TMP_ROOT/case1-exit1"
@@ -167,11 +175,18 @@ printf '{"offset":1,"content":"hello"}\n' >"$d3/inbox.jsonl"
 LOG3="$d3/calls.log"
 # Timeline with 1s -> 2s -> 2s: t=0s (#1), t=1s (#2), t=3s (#3), t=5s (#4)
 run_for 4.3 env STATE_DIR="$d3" OAB_CLIENT_BIN="$MOCK_CLIENT" RETRY_DELAY_SECS=1 MAX_RETRY_DELAY_SECS=2 \
-  OAB_WAKE_CMD="cat >/dev/null; python3 -c 'import time; print(int(time.time()*1000))' >> '$LOG3'; exit 0" \
+  OAB_WAKE_CMD="cat >/dev/null; now_ms >> '$LOG3'; exit 0" \
   bash "$SUPERVISOR"
 count3=$(wc -l <"$LOG3" | tr -d '[:space:]')
 [ "$count3" -eq 3 ] || fail "case3 backoff expected 3 deliveries in 4.3s (t=0,1,3), got $count3"
-pass "case3: bounded backoff escalation & ceiling ($count3 deliveries in 4.3s)"
+t3_1=$(sed -n '1p' "$LOG3")
+t3_2=$(sed -n '2p' "$LOG3")
+t3_3=$(sed -n '3p' "$LOG3")
+gap12=$((t3_2 - t3_1))
+gap23=$((t3_3 - t3_2))
+[ "$gap12" -ge 800 ] && [ "$gap12" -le 1800 ] || fail "case3 expected 1s backoff interval, got ${gap12}ms"
+[ "$gap23" -ge 1700 ] && [ "$gap23" -le 2800 ] || fail "case3 expected 2s backoff interval, got ${gap23}ms"
+pass "case3: bounded backoff escalation & ceiling ($count3 deliveries in 4.3s, gaps=${gap12}ms,${gap23}ms)"
 
 # 4. Late-ACK suppression (stale payload for offset 1 while watermark is already 1)
 d4="$TMP_ROOT/case4-late-ack"
@@ -233,7 +248,7 @@ cat >"$CB6" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 payload=\$(cat)
-ts=\$(python3 -c 'import time; print(int(time.time() * 1000))')
+ts=\$(now_ms)
 off=\$(printf '%s' "\$payload" | sed -nE 's/.*"from_offset"[[:space:]]*:[[:space:]]*([0-9]+).*/\1/p')
 n=\$(tr -d '[:space:]' < '$COUNT6')
 n=\$((n + 1))
