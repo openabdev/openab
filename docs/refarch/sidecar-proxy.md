@@ -60,14 +60,32 @@ openab-auth-proxy login-device
 kubectl create secret generic auth-proxy-tokens \
   --from-file=tokens.json=$HOME/.openab-auth-proxy/xai/tokens.json
 
-# 3. Deploy with sidecar
+# 3. Deploy with sidecar (replace <digest> with your published image digest;
+#    no in-repo workflow currently publishes openab-auth-proxy to GHCR)
 helm install openab openab/openab \
   --set agents.mybot.command=opencode \
   --set-json 'agents.mybot.args=["acp"]' \
-  --set-json 'agents.mybot.extraContainers=[{"name":"auth-proxy","image":"ghcr.io/openabdev/openab-auth-proxy:latest","args":["serve","--bind","0.0.0.0"],"ports":[{"containerPort":9090}],"volumeMounts":[{"name":"data","mountPath":"/home/agent"}]}]' \
+  --set-json 'agents.mybot.extraContainers=[{"name":"auth-proxy","image":"ghcr.io/openabdev/openab-auth-proxy@sha256:<digest>","args":["serve","--bind","0.0.0.0"],"ports":[{"containerPort":9090}],"volumeMounts":[{"name":"data","mountPath":"/home/agent"}]}]' \
   --set-json 'agents.mybot.extraInitContainers=[{"name":"copy-tokens","image":"busybox","command":["sh","-c","mkdir -p /dest/.openab-auth-proxy/xai && cp /src/tokens.json /dest/.openab-auth-proxy/xai/tokens.json"],"volumeMounts":[{"name":"tokens-src","mountPath":"/src","readOnly":true},{"name":"data","mountPath":"/dest"}]}]' \
   --set-json 'agents.mybot.extraVolumes=[{"name":"tokens-src","secret":{"secretName":"auth-proxy-tokens"}}]'
 ```
+
+### Pinning and rollback (immutable digests)
+
+Because mutable tags such as `:latest` can change silently and no GHCR publish workflow exists in this repository yet, always deploy and roll back `openab-auth-proxy` by immutable SHA-256 digest:
+
+```bash
+# Record the currently deployed digest before upgrading
+kubectl get deployment <release>-openab \
+  -o jsonpath='{range .spec.template.spec.containers[*]}{.name}: {.image}{"\n"}{end}' \
+  | grep auth-proxy
+
+# Roll back by pinning the previous known-good digest
+helm upgrade openab openab/openab --reuse-values \
+  --set-json 'agents.mybot.extraContainers=[{"name":"auth-proxy","image":"ghcr.io/openabdev/openab-auth-proxy@sha256:<previous-digest>","args":["serve","--bind","0.0.0.0"],"ports":[{"containerPort":9090}],"volumeMounts":[{"name":"data","mountPath":"/home/agent"}]}]'
+```
+
+If you build locally from a specific commit, push with `docker buildx build` and capture the resulting digest (`--metadata-file` or `docker inspect --format '{{index .RepoDigests 0}}'`) so you can record it alongside your deployment config.
 
 ## Environment variables
 
