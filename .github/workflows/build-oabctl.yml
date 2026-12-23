@@ -55,25 +55,47 @@ jobs:
       - name: Resolve version, source SHA, and target matrix
         id: version
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_TARGET: ${{ inputs.target }}
+          UPLOAD_TO_RELEASE: ${{ inputs.upload_to_release }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$UPLOAD_TO_RELEASE" = "true" ] && [ -z "$INPUT_TAG" ]; then
+            echo "::error::input 'tag' is required when upload_to_release=true (refusing to fall back to branch HEAD)"
+            exit 1
+          fi
+
           if [ -n "$INPUT_TAG" ]; then
+            if [[ "$INPUT_TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+              TAG_VERSION="${BASH_REMATCH[1]}"
+            elif [[ "$INPUT_TAG" =~ ^openab-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+              TAG_VERSION="${BASH_REMATCH[1]}"
+            else
+              echo "::error::Tag '${INPUT_TAG}' is not a valid openab release tag (expected v<semver> or openab-<semver>)"
+              exit 1
+            fi
             if ! SOURCE_SHA=$(git rev-parse --verify "refs/tags/${INPUT_TAG}^{commit}" 2>/dev/null); then
               echo "::error::Tag '${INPUT_TAG}' not found in repository"
               exit 1
             fi
             CHART_YAML=$(git show "${SOURCE_SHA}:charts/openab/Chart.yaml")
           else
+            TAG_VERSION=""
             SOURCE_SHA="$GITHUB_SHA"
             CHART_YAML=$(cat charts/openab/Chart.yaml)
           fi
+
           VERSION=$(printf '%s\n' "$CHART_YAML" | grep '^version:' | awk '{print $2}')
           if [ -z "$VERSION" ]; then
             echo "::error::Could not determine chart version at ${SOURCE_SHA}"
             exit 1
           fi
+          if [ -n "$TAG_VERSION" ] && [ "$TAG_VERSION" != "$VERSION" ]; then
+            echo "::error::Tag '${INPUT_TAG}' version (${TAG_VERSION}) does not match charts/openab/Chart.yaml version (${VERSION}) at ${SOURCE_SHA}"
+            exit 1
+          fi
+
           echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 

@@ -18,7 +18,7 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 ## Release Flow (Tag-Driven)
 
 > **核心原則：測過什麼就發什麼 (what you tested is what you ship)**
-> stable release 不重新 build，直接 promote pre-release 驗證過的 image。
+> stable release 原則上不重新 build，直接 promote pre-release 驗證過的 image（若無對應 pre-release tag，則走 direct-build fallback）。
 
 ##### Step 1 — 建立 Release PR
 
@@ -119,6 +119,10 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 # --ref 讓 workflow checkout tag 的 commit。不加的話會 build main 的 HEAD。
 gh workflow run build-operator.yml --ref v0.7.0-beta.1 -f tag=v0.7.0-beta.1
 gh workflow run build-operator.yml --ref v0.7.0 -f tag=v0.7.0
+
+# ── oabctl 單平台補件（例如 macOS hosted runner 排隊取消時）──
+# 從 main dispatch 並指定 release tag（upload_to_release=true 時 tag 必填，且會驗證與 Chart.yaml 一致）
+gh workflow run build-oabctl.yml --ref main -f tag=v0.11.0 -f target=macos-arm64 -f upload_to_release=true
 ```
 
 ## Base Image Security Release
