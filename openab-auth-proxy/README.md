@@ -68,10 +68,14 @@ openab-auth-proxy -c auth-proxy.toml serve
 
 ## Docker
 
+No in-repo workflow currently publishes `openab-auth-proxy` to GHCR. Build from this directory with the digest-pinned `Dockerfile`:
+
 ```bash
 docker build -t openab-auth-proxy .
 docker run --rm -v ~/.openab-auth-proxy:/root/.openab-auth-proxy openab-auth-proxy serve --bind 0.0.0.0
 ```
+
+For cluster deployments, pin and roll back by immutable image digest (`ghcr.io/openabdev/openab-auth-proxy@sha256:<digest>`) rather than a mutable tag like `:latest`. See [Pinning and rollback](../docs/refarch/sidecar-proxy.md#pinning-and-rollback-immutable-digests).
 
 ## Presets
 
