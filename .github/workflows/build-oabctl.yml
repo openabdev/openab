@@ -14,6 +14,11 @@ on:
       - "charts/openab/Chart.yaml"
   workflow_dispatch:
     inputs:
+      tag:
+        description: 'Release tag to build from (e.g. openab-0.11.0 or v0.11.0; leave empty for branch HEAD)'
+        required: false
+        default: ''
+        type: string
       target:
         description: 'Build target (leave empty to build all)'
         required: false
@@ -41,15 +46,35 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       targets: ${{ steps.version.outputs.targets }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
 
-      - name: Resolve version and target matrix
+      - name: Resolve version, source SHA, and target matrix
         id: version
         env:
+          INPUT_TAG: ${{ inputs.tag }}
           INPUT_TARGET: ${{ inputs.target }}
         run: |
-          VERSION=$(grep '^version:' charts/openab/Chart.yaml | awk '{print $2}')
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            if ! SOURCE_SHA=$(git rev-parse --verify "refs/tags/${INPUT_TAG}^{commit}" 2>/dev/null); then
+              echo "::error::Tag '${INPUT_TAG}' not found in repository"
+              exit 1
+            fi
+            CHART_YAML=$(git show "${SOURCE_SHA}:charts/openab/Chart.yaml")
+          else
+            SOURCE_SHA="$GITHUB_SHA"
+            CHART_YAML=$(cat charts/openab/Chart.yaml)
+          fi
+          VERSION=$(printf '%s\n' "$CHART_YAML" | grep '^version:' | awk '{print $2}')
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not determine chart version at ${SOURCE_SHA}"
+            exit 1
+          fi
+          echo "source_sha=${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
           if [ -n "$INPUT_TARGET" ]; then
@@ -65,13 +90,14 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.resolve.outputs.targets) }}
     runs-on: ${{ matrix.target == 'macos-arm64' && 'macos-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.resolve.outputs.source_sha }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable (2026-07-13)

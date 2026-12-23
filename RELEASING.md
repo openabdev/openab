@@ -81,6 +81,8 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
   │   3. 每個 agent re-tag 0.7.0-beta.2-<agent> →                   │
   │      0.7.0-<agent>, 0.7-<agent>, stable-<agent>                 │
   │   ⚠️ 不 rebuild，跟 pre-release 是同一個 artifact                 │
+  │   （若找不到對應的 v{version}-* pre-release tag，                 │
+  │     則走 direct-build fallback 直接從該 tag 建置並發布 stable tags）│
   │ → release-chart: helm chart → OCI registry                       │
   └─────────────────────────────────────────────────────────────────┘
 ```
@@ -297,7 +299,7 @@ release-pr.yml 和 tag-on-merge.yml 使用 GitHub App token 來建立 PR 和推�
 
 ## 限制與注意事項
 
-- **Stable release 必須先有 pre-release**：promote-stable 會查找 `v{version}-*` 的 pre-release tag，找不到就失敗
+- **Stable release 優先 promote pre-release（支援 direct-build fallback）**：`promote-stable` 會先查找 `v{version}-*` 的 pre-release tag 並直接 re-tag；若沒有對應的 pre-release tag，則走 direct-build fallback 從該 stable tag 直接建置並發布 stable tags。
 - **promote 用 version tag 找 image**：不依賴 commit SHA，pre-release 和 stable 可以在不同 commit 上
 - **外部用戶不會裝到 pre-release**：`helm install` 預設只拿 stable 版本，pre-release 需明確指定 `--version`
 
