@@ -19,7 +19,7 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
-            const staleDays = 1;
+            const staleDays = 2;
             const cutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000);
 
             const prs = await github.rest.pulls.list({
@@ -47,10 +47,48 @@ jobs:
               const labeledAt = new Date(labelEvent.created_at);
               if (labeledAt > cutoff) continue;
 
+              // Recheck author activity (comments and commits/pushes) since closing-soon was applied
+              const authorLogin = pr.user.login;
+              const { data: comments } = await github.rest.issues.listComments({
+                ...context.repo,
+                issue_number: pr.number,
+                per_page: 100
+              });
+              const authorCommented = comments.some(
+                c => c.user?.login === authorLogin && new Date(c.created_at) > labeledAt
+              );
+              if (authorCommented) {
+                console.log(`Skipping PR #${pr.number} — author @${authorLogin} commented after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              const { data: commits } = await github.rest.pulls.listCommits({
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100
+              });
+              const authorCommitted = commits.some(c => {
+                const ts = c.commit?.committer?.date || c.commit?.author?.date;
+                if (!ts || new Date(ts) <= labeledAt) return false;
+                const login = c.author?.login || c.committer?.login;
+                return !login || login === authorLogin;
+              });
+              if (authorCommitted) {
+                console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              const msg = [
+                `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label for over ${staleDays * 24} hours without an update.`,
+                '',
+                `Closing is not a rejection: you're welcome to reopen this PR, or submit a new one linking back here, whenever you're ready to pick it back up. ` +
+                  `If you get stuck or need a hand, feel free to reach out. Thanks again for contributing!`
+              ].join('\n');
+
               await github.rest.issues.createComment({
                 ...context.repo,
                 issue_number: pr.number,
-                body: `🔒 Auto-closing: this PR has had the \`${label}\` label for more than ${staleDays} days without activity from the author.\n\nIf you'd like to continue working on this, please submit a new PR and link to this one if necessary.`
+                body: msg
               });
 
               await github.rest.pulls.update({

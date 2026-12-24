@@ -20,7 +20,8 @@ jobs:
           script: |
             const CONTRIBUTOR = 'pending-contributor';
             const CLOSING = 'closing-soon';
-            const STALE_DAYS = 2;
+            const STALE_DAYS = 1;
+            const CLOSING_HOURS = 48;
             const cutoff = new Date(Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000);
 
             const prs = await github.rest.pulls.list({
@@ -62,18 +63,24 @@ jobs:
                 issue_number: pr.number,
                 per_page: 100
               });
-              const alreadyCommented = comments.some(c => c.body.includes(marker));
+              const alreadyCommented = comments.some(
+                c => c.body && c.body.includes(marker) && new Date(c.created_at) >= labeledAt
+              );
               if (!alreadyCommented) {
+                const closeAt = new Date(Date.now() + CLOSING_HOURS * 60 * 60 * 1000);
+                const deadlineUtc = `${closeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
                 const msg = [
                   marker,
-                  '> [!CAUTION]',
-                  `> This PR has been waiting on the author for more than ${STALE_DAYS} days ` +
-                    `(labeled \`${CONTRIBUTOR}\` since ${labeledAt.toISOString().slice(0, 10)}).`,
-                  '> It will be **automatically closed in 24 hours** if there is no update.',
+                  `Hi @${pr.user.login} — a friendly heads-up from the maintainer side.`,
                   '',
-                  `@${pr.user.login} — You **must add a new comment** on this PR to remove the \`closing-soon\` label ` +
-                    'and keep it open. Pushing commits alone is not sufficient. ' +
-                    'Feel free to reopen a new PR later if it gets closed and you want to pick it back up.'
+                  `This PR has been waiting on your response (labeled \`${CONTRIBUTOR}\` since ${labeledAt.toISOString().slice(0, 10)}) ` +
+                    `for over 24 hours, so we're marking it \`${CLOSING}\`. ` +
+                    `If we don't hear back within ${CLOSING_HOURS} hours — by **${deadlineUtc}** — we'll close the PR to keep the queue tidy.`,
+                  '',
+                  `Closing would not be a rejection: you're welcome to reopen this PR, or resubmit, whenever you're ready to pick it back up.`,
+                  '',
+                  `Commenting or pushing new commits will clear \`${CLOSING}\` and reset the clock. ` +
+                    `If you're stuck or have questions, say the word — we're happy to help. Thanks again for the contribution!`
                 ].join('\n');
                 await github.rest.issues.createComment({
                   ...context.repo,

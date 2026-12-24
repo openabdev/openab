@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - ".github/workflows/auto-triage.yml"
+      - ".github/workflows/stale-contributor.yml"
+      - ".github/workflows/close-stale-prs.yml"
+      - ".github/workflows/pending-maintainer.yml"
       - "scripts/ci/check-auto-triage-sync.py"
       - ".github/workflows/auto-triage-sync-check.yml"
   schedule:
@@ -33,3 +36,21 @@ jobs:
         run: python3 scripts/ci/check-auto-triage-sync.py --self-test
       - name: Check auto-triage.yml sync across openabdev repos
         run: python3 scripts/ci/check-auto-triage-sync.py
+      - name: Check stale-contributor.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/stale-contributor.yml
+          --workflow-path .github/workflows/stale-contributor.yml
+      - name: Check close-stale-prs.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/close-stale-prs.yml
+          --workflow-path .github/workflows/close-stale-prs.yml
+      - name: Check pending-maintainer.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/pending-maintainer.yml
+          --workflow-path .github/workflows/pending-maintainer.yml
