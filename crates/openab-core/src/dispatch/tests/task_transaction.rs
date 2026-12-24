@@ -1,0 +1,215 @@
+//! Exercise the real dispatcher target, pool, strict setters and stream reader.
+//! The child records only fixed labels, never prompt contents.
+use super::*;
+use crate::acp::SessionPool;
+use crate::config::AgentConfig;
+use serde_json::{json, Value};
+use std::path::Path;
+
+fn report(model: &str, effort: &str) -> Value {
+    let (id, alternate) = if model == "base" {
+        ("old-level", "medium")
+    } else {
+        ("new-level", "high")
+    };
+    json!({"configOptions":[
+        {"id":"model","category":"model","name":"Model","type":"select","currentValue":model,"options":[{"name":"base","value":"base"},{"name":"next","value":"next"}]},
+        {"id":id,"category":"thought_level","name":"Level","type":"select","currentValue":effort,"options":[{"name":"low","value":"low"},{"name":alternate,"value":alternate}]}
+    ]})
+}
+
+fn router(dir: &Path, fault: &str) -> AdapterRouter {
+    let mut baseline = report("base", "medium");
+    baseline["sessionId"] = json!("mock");
+    if fault == "missing" {
+        baseline["configOptions"] = json!([]);
+    }
+    let script = format!(
+        r#"
+fault='{fault}'
+id=2
+while IFS= read -r line; do
+ case "$line" in
+ *'"method":"initialize"'*) echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'; continue;;
+ *'"method":"session/new"'*) echo '{{"jsonrpc":"2.0","id":2,"result":{baseline}}}'; continue;;
+ *'"method":"session/cancel"'*) continue;;
+ *'"method":"session/prompt"'*) op=prompt; result='{{"stopReason":"end_turn"}}';;
+ *'"configId":"model"'*'"value":"next"'*) op=apply; result='{next}';;
+ *'"configId":"new-level"'*'"value":"high"'*) op=effort; result='{high}';;
+ *'"configId":"model"'*'"value":"base"'*) op=restore; result='{reset}';;
+ *'"configId":"old-level"'*'"value":"medium"'*) op=baseline; result='{baseline}';;
+ *) op=unexpected; result='{{}}';;
+ esac
+ echo "$op" >> operations
+ id=$((id + 1))
+ case "$fault:$op" in
+ no_report:baseline) result='{{}}';;
+ mismatch:effort) result='{next}';;
+ drift:effort) result='{baseline}';;
+ failed_restore:restore) result='{next}';;
+ error:prompt) echo '{{"jsonrpc":"2.0","id":6,"error":{{"code":-32000,"message":"failed"}}}}'; continue;;
+ cancelled:prompt) result='{{"stopReason":"cancelled"}}';;
+ lost:prompt) exit 1;;
+ timeout:prompt) continue;;
+ esac
+ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$result"
+done
+"#,
+        next = report("next", "low"),
+        high = report("next", "high"),
+        reset = report("base", "low")
+    );
+    let cfg = AgentConfig {
+        command: "sh".into(),
+        args: vec!["-c".into(), script],
+        working_dir: dir.display().to_string(),
+        env: HashMap::new(),
+        inherit_env: vec![],
+        command_explicit: true,
+        session_new_meta: None,
+    };
+    let pool = SessionPool::new_in(cfg, 1, 60, HashMap::new(), dir.to_owned());
+    AdapterRouter::new(
+        Arc::new(pool),
+        ReactionsConfig::default(),
+        crate::markdown::TableMode::Off,
+        1,
+        1,
+        HashMap::new(),
+        dir.to_owned(),
+    )
+}
+
+async fn turn(router: &AdapterRouter, model: &str, effort: &str) -> Result<()> {
+    let mut msg = make_msg("test", 1);
+    msg.task_options = Some(crate::directives::TaskOptions {
+        model: Some(model.into()),
+        effort: Some(effort.into()),
+    });
+    let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+    router
+        .dispatch_task("mock:T", &make_channel("T"), &adapter, msg)
+        .await
+}
+
+fn operations(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("operations"))
+        .unwrap_or_default()
+        .lines()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[tokio::test]
+async fn strict_preflight_never_prompts_with_an_unverified_baseline() {
+    for fault in ["missing", "unsupported", "no_report", "synthetic"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(dir.path(), fault);
+        if fault == "synthetic" {
+            r.pool().get_or_create("mock:T", None).await.unwrap();
+            r.pool()
+                .with_connection("mock:T", |c| {
+                    Box::pin(async move {
+                        c.reported_config = false;
+                        Ok(())
+                    })
+                })
+                .await
+                .unwrap();
+        }
+        let model = if fault == "unsupported" {
+            "unknown"
+        } else {
+            "next"
+        };
+        assert!(turn(&r, model, "high").await.is_err());
+        assert_eq!(
+            operations(dir.path()),
+            if fault == "no_report" { "baseline" } else { "" },
+            "{fault}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refreshed_effort_and_partial_failure_restore_without_prompt() {
+    for fault in ["unsupported_effort", "mismatch", "drift"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(dir.path(), fault);
+        let invalid = fault == "unsupported_effort";
+        assert!(turn(&r, "next", if invalid { "medium" } else { "high" })
+            .await
+            .is_err());
+        assert_eq!(
+            operations(dir.path()),
+            if invalid {
+                "baseline apply restore baseline"
+            } else {
+                "baseline apply effort restore baseline"
+            },
+            "{fault}"
+        );
+        assert_eq!(
+            r.pool().get_config_options("mock:T").await[1].current_value,
+            "medium"
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_prompt_then_verified_restore_even_on_terminal_error_or_cancel() {
+    for fault in ["success", "error", "cancelled"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(dir.path(), fault);
+        let result = turn(&r, "next", "high").await;
+        assert_eq!(result.is_ok(), fault == "success", "{fault}: {result:?}");
+        assert_eq!(
+            operations(dir.path()),
+            "baseline apply effort prompt restore baseline"
+        );
+        let options = r.pool().get_config_options("mock:T").await;
+        assert_eq!(options[0].current_value, "base");
+        assert_eq!(options[1].current_value, "medium");
+    }
+}
+
+#[tokio::test]
+async fn uncertain_or_failed_restore_blocks_queued_and_restarted_sessions() {
+    for fault in ["lost", "timeout", "failed_restore"] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(dir.path(), fault);
+        assert!(turn(&r, "next", "high").await.is_err(), "{fault}");
+        let before = operations(dir.path());
+        assert_eq!(before.matches("prompt").count(), 1);
+        assert!(r
+            .pool()
+            .with_connection("mock:T", |_| Box::pin(async { Ok(()) }))
+            .await
+            .is_err());
+        assert!(r.pool().get_config_options("mock:T").await.is_empty());
+        drop(r);
+        let r = router(dir.path(), "success");
+        assert!(turn(&r, "next", "high").await.is_err());
+        assert_eq!(operations(dir.path()), before);
+    }
+}
+
+#[tokio::test]
+async fn dropped_turn_fences_an_already_waiting_borrower() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = router(dir.path(), "timeout");
+    let mut active = Box::pin(turn(&r, "next", "high"));
+    tokio::select! {
+        result = &mut active => panic!("unexpected completion {result:?}"),
+        _ = async {
+            while !operations(dir.path()).contains("prompt") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    let pool = r.pool();
+    let mut waiter = Box::pin(pool.with_connection("mock:T", |_| Box::pin(async { Ok(()) })));
+    assert!(futures_util::poll!(&mut waiter).is_pending());
+    drop(active);
+    assert!(waiter.await.is_err());
+}

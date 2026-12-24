@@ -450,6 +450,18 @@ impl SessionPool {
         false
     }
 
+    fn task_marker(&self, key: &str) -> PathBuf {
+        self.mapping_path
+            .with_file_name(format!("task-{}.pending", super::task::tag(key)))
+    }
+
+    fn check_task_fence(&self, key: &str) -> Result<()> {
+        if self.task_marker(key).try_exists()? {
+            return Err(anyhow!("Session quarantined pending operator recovery"));
+        }
+        Ok(())
+    }
+
     pub async fn get_or_create(
         &self,
         thread_id: &str,
@@ -480,6 +492,7 @@ impl SessionPool {
             let Ok(conn) = conn.try_lock() else {
                 return Ok(false);
             };
+            self.check_task_fence(thread_id)?;
             if conn.alive() {
                 return Ok(false);
             }
@@ -487,6 +500,8 @@ impl SessionPool {
                 saved_session_id = conn.acp_session_id.clone();
             }
         }
+
+        self.check_task_fence(thread_id)?;
 
         // Snapshot active handles so we can inspect them outside the state lock.
         let snapshot: Vec<(String, Arc<Mutex<AcpConnection>>)> = {
@@ -820,8 +835,41 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
 
-        let mut conn = conn.lock().await;
-        f(&mut conn).await
+        let mut guard = conn.lock().await;
+        // A waiter may outlive reset or eviction. Never use a detached handle.
+        if !self
+            .state
+            .read()
+            .await
+            .active
+            .get(thread_id)
+            .is_some_and(|c| Arc::ptr_eq(c, &conn))
+        {
+            return Err(anyhow!("session replaced while waiting"));
+        }
+        self.check_task_fence(thread_id)?;
+        f(&mut guard).await
+    }
+
+    pub(crate) async fn with_turn<F>(
+        &self,
+        key: &str,
+        task: Option<super::task::Task>,
+        execute: F,
+    ) -> Result<()>
+    where
+        F: for<'a> FnOnce(
+                &'a mut AcpConnection,
+                &'a mut super::task::Completion,
+            ) -> futures_util::future::BoxFuture<'a, Result<()>>
+            + Send
+            + 'static,
+    {
+        let marker = self.task_marker(key);
+        self.with_connection(key, move |conn| {
+            Box::pin(super::task::run(conn, task, marker, execute))
+        })
+        .await
     }
 
     /// Discord interactions have a short acknowledgement deadline. Never
@@ -839,6 +887,7 @@ impl SessionPool {
             .clone()
             .try_lock_owned()
             .map_err(|_| anyhow!("Session busy. Reopen the menu after this turn."))?;
+        self.check_task_fence(thread_id)?;
         Ok(Some(guard))
     }
 
@@ -881,6 +930,9 @@ impl SessionPool {
         };
         drop(state);
         let conn = conn.lock().await;
+        if self.check_task_fence(thread_id).is_err() {
+            return Vec::new();
+        }
         conn.config_options.clone()
     }
 
@@ -900,6 +952,7 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
         let mut conn = conn.lock().await;
+        self.check_task_fence(thread_id)?;
         conn.set_config_option(config_id, value).await
     }
 

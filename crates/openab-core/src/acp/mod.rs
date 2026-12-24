@@ -3,6 +3,7 @@ pub mod agentcore;
 pub mod connection;
 pub mod pool;
 pub mod protocol;
+pub(crate) mod task;
 
 pub use connection::ContentBlock;
 pub use pool::SessionPool;

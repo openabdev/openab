@@ -773,6 +773,31 @@ impl AdapterRouter {
         other_bot_present: bool,
         recipient: Option<(String, String)>,
     ) -> Result<()> {
+        self.stream_turn(
+            adapter,
+            thread_key,
+            content_blocks,
+            thread_channel,
+            reactions,
+            other_bot_present,
+            recipient,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stream_turn(
+        &self,
+        adapter: &Arc<dyn ChatAdapter>,
+        thread_key: &str,
+        content_blocks: Vec<ContentBlock>,
+        thread_channel: &ChannelRef,
+        reactions: Arc<StatusReactionController>,
+        other_bot_present: bool,
+        recipient: Option<(String, String)>,
+        task: Option<crate::acp::task::Task>,
+    ) -> Result<()> {
         let adapter = adapter.clone();
         let thread_channel = thread_channel.clone();
         let message_limit = reply_message_limit(&thread_channel.platform, adapter.message_limit());
@@ -810,9 +835,9 @@ impl AdapterRouter {
         let liveness_check_interval = self.liveness_check_interval;
         let relay = self.workflow_relay;
 
+        let scoped = task.is_some();
         self.pool
-            .with_connection(thread_key, |conn| {
-                let content_blocks = content_blocks.clone();
+            .with_turn(thread_key, task, move |conn, terminal| {
                 Box::pin(async move {
                     let reset = conn.session_reset;
                     conn.session_reset = false;
@@ -890,6 +915,12 @@ impl AdapterRouter {
                     let mut turn_result = TurnResult::default();
                     let prompt_start = tokio::time::Instant::now();
                     loop {
+                        // A stream of notifications must not restart the task deadline.
+                        if scoped && prompt_start.elapsed() >= prompt_hard_timeout {
+                            conn.abandon_request(request_id).await;
+                            response_error = Some("Task exceeded hard timeout".into());
+                            break;
+                        }
                         let notification = tokio::select! {
                             msg = rx.recv() => match msg {
                                 Some(n) => n,
@@ -951,6 +982,10 @@ impl AdapterRouter {
                             if let Some(ref result) = notification.result {
                                 turn_result = parse_turn_result(result);
                             }
+                            *terminal = crate::acp::task::Completion::response(
+                                notification.error.is_some(),
+                                turn_result.stop_reason.as_deref(),
+                            );
                             break;
                         }
 
@@ -1099,6 +1134,7 @@ impl AdapterRouter {
                                 }
                                 AcpEvent::ConfigUpdate { options } => {
                                     conn.config_options = options;
+                                    conn.reported_config = true;
                                 }
                                 _ => {}
                             }
@@ -1108,7 +1144,7 @@ impl AdapterRouter {
                     // Late workflow output: keep the subscriber and hand the
                     // receiver to a detached tail after the reply is delivered.
                     let tail_cfg = relay.filter(|c| {
-                        !c.tail_max.is_zero()
+                        !scoped && !c.tail_max.is_zero()
                             && response_error.is_none()
                             && !platform_is_acp
                             && wf_state.armed()

@@ -570,7 +570,7 @@ impl EventHandler for Handler {
         let (prompt, task_options) = match self.task_policy.inspect(&msg, bot_id, prompt) {
             Ok(parsed) => parsed,
             Err(reason) => {
-                task_policy::reject(&msg, bot_id, reason);
+                task_policy::audit(&msg, bot_id, None, None, reason);
                 return;
             }
         };
@@ -870,7 +870,7 @@ impl EventHandler for Handler {
                     .task_policy
                     .authorize(&msg, bot_id, structural_parent_id, options)
             {
-                task_policy::reject(&msg, bot_id, "denied_or_replayed");
+                task_policy::audit(&msg, bot_id, None, Some(options), "denied_or_replayed");
                 return;
             }
         }
@@ -1081,11 +1081,18 @@ impl EventHandler for Handler {
             }
         };
 
-        if task_options.is_some()
-            && !task_policy::route_matches(&msg, structural_parent_id, &thread_channel)
-        {
-            task_policy::reject(&msg, bot_id, "route_mismatch");
-            return;
+        if let Some(options) = &task_options {
+            let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
+            task_policy::audit(
+                &msg,
+                bot_id,
+                Some(&thread_channel),
+                Some(options),
+                if allowed { "allowed" } else { "route_denied" },
+            );
+            if !allowed {
+                return;
+            }
         }
 
         // Notify user if any images couldn't be processed.
@@ -1187,7 +1194,7 @@ impl EventHandler for Handler {
             buf_msg.task_options = task_options;
             buf_msg.other_bot_present = other_bot_present_flag;
             if let Err(e) = dispatcher
-                .submit(thread_key, thread_channel, adapter, buf_msg)
+                .enqueue(thread_key, thread_channel, adapter, buf_msg)
                 .await
             {
                 error!("dispatcher submit error: {e}");
@@ -1217,6 +1224,12 @@ impl EventHandler for Handler {
         let prompt = match mapping.get(&emoji_str) {
             Some(text) => text.clone(),
             None => return, // emoji not mapped
+        };
+
+        // Reaction mappings have no direct, authenticated task header.
+        let prompt = match crate::directives::task_ingress(prompt, self.task_policy.enabled()) {
+            Ok((body, None)) => body,
+            _ => return,
         };
 
         let user_id = match reaction.user_id {

@@ -207,6 +207,7 @@ pub struct AcpConnection {
     /// Used to gate agent-specific extension methods.
     pub agent_name: String,
     pub config_options: Vec<ConfigOption>,
+    pub(crate) reported_config: bool,
     pub last_active: Instant,
     pub activity: Arc<SessionActivity>,
     pub session_reset: bool,
@@ -594,6 +595,7 @@ impl AcpConnection {
             supports_load_session: false,
             agent_name: String::new(),
             config_options: Vec::new(),
+            reported_config: false,
             last_active: Instant::now(),
             activity,
             session_reset: false,
@@ -649,7 +651,7 @@ impl AcpConnection {
             .map_err(|_| anyhow!("channel closed waiting for {method}"))?;
 
         if let Some(err) = &resp.error {
-            return Err(anyhow!("{err}"));
+            return Err(anyhow!(RpcRejection(err.to_string())));
         }
         Ok(resp)
     }
@@ -712,6 +714,7 @@ impl AcpConnection {
         self.acp_session_id = Some(session_id.clone());
         if let Some(result) = resp.result.as_ref() {
             self.config_options = parse_config_options(result);
+            self.reported_config = true;
             if !self.config_options.is_empty() {
                 info!(count = self.config_options.len(), "parsed configOptions");
             }
@@ -754,6 +757,7 @@ impl AcpConnection {
             .ok_or_else(|| anyhow!("no session"))?
             .clone();
 
+        self.reported_config = false;
         let resp = self
             .send_request(
                 "session/set_config_option",
@@ -769,11 +773,12 @@ impl AcpConnection {
             Ok(r) => {
                 if let Some(result) = r.result.as_ref() {
                     self.config_options = parse_config_options(result);
+                    self.reported_config = true;
                 } else if !allow_fallback {
                     // Strict path: never compare against pre-switch cached options.
                     self.config_options.clear();
                 }
-                info!(config_id, value, "config option set");
+                info!("config option set");
             }
             Err(e) if !allow_fallback => return Err(e),
             Err(_) => {
@@ -978,6 +983,7 @@ impl AcpConnection {
         self.acp_session_id = Some(session_id.to_string());
         if let Some(result) = resp.result.as_ref() {
             self.config_options = parse_config_options(result);
+            self.reported_config = true;
         }
         Ok(())
     }
@@ -1823,3 +1829,13 @@ done"#
         assert_eq!(texts, vec!["late-4".to_string()]);
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct RpcRejection(String);
+
+impl std::fmt::Display for RpcRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RpcRejection {}

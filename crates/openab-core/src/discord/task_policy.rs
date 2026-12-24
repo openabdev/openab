@@ -146,16 +146,28 @@ impl TaskPolicy {
     }
 }
 
-pub(super) fn reject(msg: &Message, worker: UserId, reason: &'static str) {
-    use sha2::{Digest, Sha256};
-    let tag = |id: u64| format!("{:x}", Sha256::digest(id.to_string().as_bytes()));
-    tracing::warn!(
-        correlation = %tag(msg.id.get()),
-        coordinator = %tag(msg.author.id.get()),
-        worker = %tag(worker.get()),
-        channel = %tag(msg.channel_id.get()),
-        reason,
-        "rejected Discord task"
+/// Log only stable fingerprints, including for untrusted or rejected values.
+pub(super) fn audit(
+    msg: &Message,
+    worker: UserId,
+    route: Option<&ChannelRef>,
+    requested: Option<&TaskOptions>,
+    decision: &str,
+) {
+    use crate::acp::task::tag;
+    let key = route
+        .map(ChannelRef::pool_key)
+        .unwrap_or_else(|| format!("discord:{}", msg.channel_id));
+    tracing::info!(
+        correlation = %tag(&msg.id.to_string()),
+        channel = %tag(&msg.channel_id.to_string()),
+        coordinator = %tag(&msg.author.id.to_string()),
+        worker = %tag(&worker.to_string()),
+        session = %tag(&key),
+        model = ?requested.and_then(|o| o.model.as_deref()).map(tag),
+        effort = ?requested.and_then(|o| o.effort.as_deref()).map(tag),
+        authorization = decision,
+        "task authorization"
     );
 }
 

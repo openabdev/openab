@@ -227,18 +227,41 @@ impl DispatchTarget for AdapterRouter {
     async fn dispatch_task(
         &self,
         session_key: &str,
-        _channel: &ChannelRef,
-        _adapter: &Arc<dyn ChatAdapter>,
-        _message: BufferedMessage,
+        channel: &ChannelRef,
+        adapter: &Arc<dyn ChatAdapter>,
+        message: BufferedMessage,
     ) -> Result<()> {
-        // Same lock as stream_prompt_blocks, independent of the sender lane.
-        // PR4 must apply, execute and restore inside this single borrow.
-        // Keep submit's refusal until that entire transaction is available.
-        self.pool()
-            .with_connection(session_key, |_conn| {
-                Box::pin(async { Err(DispatchError::TaskUnsupported.into()) })
-            })
-            .await
+        let options = message.task_options.ok_or(DispatchError::TaskUnsupported)?;
+        let correlation = crate::acp::task::tag(&message.trigger_msg.message_id);
+        let task = crate::acp::task::Task {
+            correlation,
+            options,
+        };
+        self.pool().get_or_create(session_key, None).await?;
+        let blocks = AdapterRouter::pack_arrival_event(
+            &message.sender_json,
+            &message.prompt,
+            message.extra_blocks,
+        );
+        let config = self.reactions_config();
+        let reactions = Arc::new(StatusReactionController::new(
+            config.enabled,
+            adapter.clone(),
+            message.trigger_msg,
+            config.emojis.clone(),
+            config.timing.clone(),
+        ));
+        self.stream_turn(
+            adapter,
+            session_key,
+            blocks,
+            channel,
+            reactions,
+            message.other_bot_present,
+            message.recipient,
+            Some(task),
+        )
+        .await
     }
 
     async fn stream_prompt_blocks(
@@ -396,10 +419,21 @@ impl Dispatcher {
         adapter: Arc<dyn ChatAdapter>,
         msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
-        // Never run a stripped task at baseline before policy and ACP support land.
+        // Public callers cannot claim Discord task authorization.
         if msg.task_options.is_some() {
             return Err(DispatchError::TaskUnsupported);
         }
+        self.enqueue(thread_key, thread_channel, adapter, msg).await
+    }
+
+    /// Typed arrivals must already have passed the Discord grant and route checks.
+    pub(crate) async fn enqueue(
+        &self,
+        thread_key: String,
+        thread_channel: ChannelRef,
+        adapter: Arc<dyn ChatAdapter>,
+        msg: BufferedMessage,
+    ) -> Result<(), DispatchError> {
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -653,11 +687,19 @@ async fn consumer_loop(
         // Its stripped body must never run through session-init parsing.
         if first.task_options.is_some() {
             let key = Dispatcher::session_key(&thread_channel);
-            if let Err(e) = target
+            let correlation = crate::acp::task::tag(&first.trigger_msg.message_id);
+            if target
                 .dispatch_task(&key, &thread_channel, &adapter, first)
                 .await
+                .is_err()
             {
-                error!("isolated task dispatch failed: {e}");
+                error!(%correlation, "isolated task dispatch failed");
+                let _ = adapter
+                    .send_message(
+                        &thread_channel,
+                        "Task failed. Check the task audit before retrying.",
+                    )
+                    .await;
             }
             continue;
         }
@@ -949,6 +991,9 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod task_transaction;
+
     use super::*;
 
     #[test]
