@@ -61,6 +61,32 @@ pub struct BufferedMessage {
     pub recipient: Option<(String, String)>,
 }
 
+impl BufferedMessage {
+    /// Build an ordinary arrival. Prefer this over a struct literal so new
+    /// optional dispatch metadata does not require changes at every caller.
+    pub fn new(
+        sender_json: String,
+        sender_name: String,
+        prompt: String,
+        extra_blocks: Vec<ContentBlock>,
+        trigger_msg: MessageRef,
+    ) -> Self {
+        let estimated_tokens = estimate_tokens(&prompt, &extra_blocks);
+        Self {
+            sender_json,
+            sender_name,
+            prompt,
+            extra_blocks,
+            trigger_msg,
+            arrived_at: Instant::now(),
+            estimated_tokens,
+            other_bot_present: false,
+            recipient: None,
+            task_options: None,
+        }
+    }
+}
+
 /// How `thread_key` is built for the dispatcher's per-thread map.
 ///
 /// - `Thread`: one mpsc per thread → all senders in a thread share one batch → one
@@ -79,9 +105,11 @@ pub enum BatchGrouping {
 
 /// Error returned by `Dispatcher::submit`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DispatchError {
     /// The per-thread consumer task has exited unexpectedly.
     ConsumerDead,
+    /// A task override cannot be executed by this dispatcher.
     TaskUnsupported,
 }
 
@@ -1528,22 +1556,36 @@ mod tests {
     }
 
     fn make_msg(prompt: &str, tokens: usize) -> BufferedMessage {
-        BufferedMessage {
-            task_options: None,
-            sender_json: r#"{"schema":"openab.sender.v1","sender_id":"u","sender_name":"u"}"#
-                .into(),
-            sender_name: "u".into(),
-            prompt: prompt.into(),
-            extra_blocks: vec![],
-            trigger_msg: MessageRef {
+        let mut msg = BufferedMessage::new(
+            r#"{"schema":"openab.sender.v1","sender_id":"u","sender_name":"u"}"#.into(),
+            "u".into(),
+            prompt.into(),
+            vec![],
+            MessageRef {
                 channel: make_channel("T"),
                 message_id: format!("m-{prompt}"),
             },
-            arrived_at: Instant::now(),
-            estimated_tokens: tokens,
-            other_bot_present: false,
-            recipient: None,
-        }
+        );
+        msg.estimated_tokens = tokens;
+        msg
+    }
+
+    #[test]
+    fn ordinary_arrival_has_no_dispatch_overrides() {
+        let msg = BufferedMessage::new(
+            "{}".into(),
+            "sender".into(),
+            "hello".into(),
+            vec![],
+            MessageRef {
+                channel: make_channel("T"),
+                message_id: "m".into(),
+            },
+        );
+        assert_eq!(msg.estimated_tokens, estimate_tokens("hello", &[]));
+        assert!(msg.task_options.is_none());
+        assert!(msg.recipient.is_none());
+        assert!(!msg.other_bot_present);
     }
 
     /// Pre-load `msgs` into a fresh mpsc, drop the sender, and run

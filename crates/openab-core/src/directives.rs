@@ -154,7 +154,7 @@ pub fn resolve_workspace(
 }
 
 /// Requested options only. Parsing grants no authority to execute a task.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskOptions {
     pub model: Option<String>,
     pub effort: Option<String>,

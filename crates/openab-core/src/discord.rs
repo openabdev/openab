@@ -1159,19 +1159,15 @@ impl EventHandler for Handler {
                         return;
                     }
                 };
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-            let buf_msg = crate::dispatch::BufferedMessage {
-                task_options,
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
                 sender_name,
                 prompt,
                 extra_blocks,
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present: other_bot_present_flag,
-                recipient: None, // Slack-only (assistant mode); N/A for Discord
-            };
+            );
+            buf_msg.task_options = task_options;
+            buf_msg.other_bot_present = other_bot_present_flag;
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
                 .await
@@ -1401,19 +1397,14 @@ impl EventHandler for Handler {
             let sender_name_clone = sender.sender_name.clone();
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &[]);
-            let buf_msg = crate::dispatch::BufferedMessage {
-                task_options: None,
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
-                sender_name: sender_name_clone,
+                sender_name_clone,
                 prompt,
-                extra_blocks: Vec::new(),
+                Vec::new(),
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present,
-                recipient: None,
-            };
+            );
+            buf_msg.other_bot_present = other_bot_present;
 
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
