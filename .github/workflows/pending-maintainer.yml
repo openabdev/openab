@@ -90,12 +90,25 @@ jobs:
                 continue;
               }
 
-              // Paginate issue comments once per PR (reused for closing-soon check and last-commenter check).
+              // Paginate issue comments once per PR; lazy-paginate reviews and review comments once per PR
+              // so closing-soon and ball-ownership checks share them without double-fetching.
               const allComments = await github.paginate(github.rest.issues.listComments, {
                 ...context.repo,
                 issue_number: prNumber,
                 per_page: 100
               });
+              let allReviews = null;
+              let allReviewComments = null;
+              const getReviews = async () => allReviews ?? (allReviews = await github.paginate(github.rest.pulls.listReviews, {
+                ...context.repo,
+                pull_number: prNumber,
+                per_page: 100
+              }));
+              const getReviewComments = async () => allReviewComments ?? (allReviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
+                ...context.repo,
+                pull_number: prNumber,
+                per_page: 100
+              }));
 
               // If closing-soon, check whether the PR author responded (issue comment, PR review,
               // review-thread reply, head SHA change / force-push, or synchronize event) since the label
@@ -123,22 +136,14 @@ jobs:
                   let activityReason = authorCommented ? 'comment' : null;
 
                   if (!activityReason) {
-                    const reviews = await github.paginate(github.rest.pulls.listReviews, {
-                      ...context.repo,
-                      pull_number: prNumber,
-                      per_page: 100
-                    });
+                    const reviews = await getReviews();
                     if (reviews.some(r => r.user?.login === authorLogin && r.submitted_at && new Date(r.submitted_at) > closingAt)) {
                       activityReason = 'review';
                     }
                   }
 
                   if (!activityReason) {
-                    const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
-                      ...context.repo,
-                      pull_number: prNumber,
-                      per_page: 100
-                    });
+                    const reviewComments = await getReviewComments();
                     if (reviewComments.some(rc => rc.user?.login === authorLogin && new Date(rc.created_at) > closingAt)) {
                       activityReason = 'review-comment';
                     }
@@ -257,17 +262,30 @@ jobs:
                 continue;
               }
 
-              // Check last comment from a human (skip bot comments) is from PR author
+              // Check last human interaction across issue comments, formal PR reviews,
+              // and inline review-thread comments (skip bot actors).
               const EXCLUDED_BOTS = ['shaun-agent'];
-              const humanComments = allComments.filter(c =>
-                c.user.type !== 'Bot' && !EXCLUDED_BOTS.includes(c.user.login)
-              );
-              // If there are human comments, check who spoke last.
-              // Last comment by someone other than author = ball is with contributor, skip.
-              // No human comments = new PR awaiting first review, fall through.
-              if (humanComments.length > 0) {
-                const lastCommenter = humanComments[humanComments.length - 1].user.login;
-                if (lastCommenter !== pr.user.login) continue;
+              const isHuman = u => Boolean(u && u.type !== 'Bot' && !EXCLUDED_BOTS.includes(u.login));
+              const reviews = await getReviews();
+              const reviewComments = await getReviewComments();
+              const humanEvents = [
+                ...allComments
+                  .filter(c => isHuman(c.user))
+                  .map(c => ({ at: new Date(c.created_at).getTime(), login: c.user.login, kind: 'comment' })),
+                ...reviews
+                  .filter(r => isHuman(r.user) && r.state !== 'PENDING' && r.submitted_at)
+                  .map(r => ({ at: new Date(r.submitted_at).getTime(), login: r.user.login, kind: 'review', state: r.state })),
+                ...reviewComments
+                  .filter(rc => isHuman(rc.user))
+                  .map(rc => ({ at: new Date(rc.created_at).getTime(), login: rc.user.login, kind: 'review-comment' }))
+              ].sort((a, b) => a.at - b.at);
+              // If there are human events, check who acted last.
+              // Last event by someone other than author = ball is with contributor, skip
+              // (covers formal CHANGES_REQUESTED reviews without an issue comment).
+              // No human events = new PR awaiting first review, fall through.
+              if (humanEvents.length > 0) {
+                const lastActor = humanEvents[humanEvents.length - 1].login;
+                if (lastActor !== pr.user.login) continue;
               }
 
               // All conditions met: not draft, no conflicts, CI green, awaiting maintainer
