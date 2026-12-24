@@ -7,6 +7,8 @@ on:
     types: [created]
   pull_request_review:
     types: [submitted]
+  pull_request_review_comment:
+    types: [created]
   pull_request:
     types: [synchronize]
   workflow_dispatch:
@@ -16,8 +18,8 @@ permissions:
 
 jobs:
   check-pending:
-    # Fork guard: pull_request_review on a fork PR gets a read-only GITHUB_TOKEN,
-    # so label writes would 403 ("Resource not accessible by integration").
+    # Fork guard: pull_request / pull_request_review / pull_request_review_comment on a fork PR
+    # get a read-only GITHUB_TOKEN, so label writes would 403 ("Resource not accessible by integration").
     # Skip those runs — the hourly schedule / workflow_dispatch reconciliation
     # (full token) keeps fork PR labels correct.
     if: >-
@@ -39,19 +41,38 @@ jobs:
             const MAINTAINER = 'pending-maintainer';
             const CONTRIBUTOR = 'pending-contributor';
             const CLOSING = 'closing-soon';
+            const MARKER_RE = /<!--\s*openab-stale-contributor-check\b([^>]*)-->/;
+            const MARKER_LOOKBACK_MS = 10 * 60 * 1000;
+
+            function parseMarker(comments, closingAt) {
+              const minTime = closingAt.getTime() - MARKER_LOOKBACK_MS;
+              const matches = comments
+                .filter(c => c.body && MARKER_RE.test(c.body) && new Date(c.created_at).getTime() >= minTime);
+              const latest = matches.pop();
+              if (!latest) return { headSha: null, closeAt: null };
+              const attrs = latest.body.match(MARKER_RE)?.[1] || '';
+              const headSha = attrs.match(/\bhead=([0-9a-f]{40})\b/)?.[1] || null;
+              const closeAtStr = attrs.match(/\bclose_at=([^\s>]+)/)?.[1] || null;
+              const closeAt = closeAtStr && !Number.isNaN(Date.parse(closeAtStr)) ? new Date(closeAtStr) : null;
+              return { headSha, closeAt };
+            }
 
             let prNumbers = [];
 
             if (context.eventName === 'workflow_dispatch' || context.eventName === 'schedule') {
-              const prs = await github.rest.pulls.list({
+              const prs = await github.paginate(github.rest.pulls.list, {
                 ...context.repo,
                 state: 'open',
                 per_page: 100
               });
-              prNumbers = prs.data.map(pr => pr.number);
+              prNumbers = prs.map(pr => pr.number);
             } else if (context.eventName === 'issue_comment') {
               prNumbers = [context.payload.issue.number];
-            } else if (context.eventName === 'pull_request_review' || context.eventName === 'pull_request') {
+            } else if (
+              context.eventName === 'pull_request_review' ||
+              context.eventName === 'pull_request_review_comment' ||
+              context.eventName === 'pull_request'
+            ) {
               prNumbers = [context.payload.pull_request.number];
             }
 
@@ -69,11 +90,19 @@ jobs:
                 continue;
               }
 
-              // If closing-soon, check whether the PR author responded (comment or new commit/push)
-              // since the label was applied. Any author response clears closing-soon and restarts the clock.
-              // Checked before draft/needs-rebase skips so responding on a conflicted PR still clears closing-soon.
+              // Paginate issue comments once per PR (reused for closing-soon check and last-commenter check).
+              const allComments = await github.paginate(github.rest.issues.listComments, {
+                ...context.repo,
+                issue_number: prNumber,
+                per_page: 100
+              });
+
+              // If closing-soon, check whether the PR author responded (issue comment, PR review,
+              // review-thread reply, head SHA change / force-push, or synchronize event) since the label
+              // was applied. Any author response clears closing-soon AND restarts the pending-contributor
+              // clock so all exit paths (draft, conflicts, CI red, maintainer-last) get a fresh 24h window.
               if (labels.includes(CLOSING)) {
-                const { data: events } = await github.rest.issues.listEvents({
+                const events = await github.paginate(github.rest.issues.listEvents, {
                   ...context.repo,
                   issue_number: prNumber,
                   per_page: 100
@@ -85,38 +114,95 @@ jobs:
                 if (closingEvent) {
                   const closingAt = new Date(closingEvent.created_at);
                   const authorLogin = pr.user.login;
-                  const { data: comments } = await github.rest.issues.listComments({
-                    ...context.repo,
-                    issue_number: prNumber,
-                    per_page: 100
-                  });
-                  const authorCommented = comments.some(
+                  const marker = parseMarker(allComments, closingAt);
+
+                  const authorCommented = allComments.some(
                     c => c.user?.login === authorLogin && new Date(c.created_at) > closingAt
                   );
-                  let authorCommitted = false;
-                  if (!authorCommented) {
-                    const { data: commits } = await github.rest.pulls.listCommits({
+
+                  let activityReason = authorCommented ? 'comment' : null;
+
+                  if (!activityReason) {
+                    const reviews = await github.paginate(github.rest.pulls.listReviews, {
                       ...context.repo,
                       pull_number: prNumber,
                       per_page: 100
                     });
-                    authorCommitted = commits.some(c => {
+                    if (reviews.some(r => r.user?.login === authorLogin && r.submitted_at && new Date(r.submitted_at) > closingAt)) {
+                      activityReason = 'review';
+                    }
+                  }
+
+                  if (!activityReason) {
+                    const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
+                      ...context.repo,
+                      pull_number: prNumber,
+                      per_page: 100
+                    });
+                    if (reviewComments.some(rc => rc.user?.login === authorLogin && new Date(rc.created_at) > closingAt)) {
+                      activityReason = 'review-comment';
+                    }
+                  }
+
+                  if (!activityReason && marker.headSha && pr.head.sha !== marker.headSha) {
+                    activityReason = `head-sha-changed (${marker.headSha.slice(0, 7)} -> ${pr.head.sha.slice(0, 7)})`;
+                  }
+
+                  if (!activityReason && events.some(e => e.event === 'head_ref_force_pushed' && new Date(e.created_at) > closingAt)) {
+                    activityReason = 'force-push';
+                  }
+
+                  if (
+                    !activityReason &&
+                    context.eventName === 'pull_request' &&
+                    context.payload.action === 'synchronize' &&
+                    context.payload.pull_request?.number === prNumber
+                  ) {
+                    activityReason = 'synchronize';
+                  }
+
+                  if (!activityReason && !marker.headSha) {
+                    const commits = await github.paginate(github.rest.pulls.listCommits, {
+                      ...context.repo,
+                      pull_number: prNumber,
+                      per_page: 100
+                    });
+                    const authorCommitted = commits.some(c => {
                       const ts = c.commit?.committer?.date || c.commit?.author?.date;
                       if (!ts || new Date(ts) <= closingAt) return false;
                       const login = c.author?.login || c.committer?.login;
                       return !login || login === authorLogin;
                     });
+                    if (authorCommitted) {
+                      activityReason = 'commit (no-marker fallback)';
+                    }
                   }
 
-                  if (authorCommented || authorCommitted) {
+                  if (activityReason) {
                     await github.rest.issues.removeLabel({
                       ...context.repo,
                       issue_number: prNumber,
                       name: CLOSING
                     }).catch(() => {});
                     labels = labels.filter(l => l !== CLOSING);
+
+                    // Restart pending-contributor clock so exit paths below (draft, conflict,
+                    // CI red, maintainer-last) cannot silently re-arm closing-soon on the next run.
+                    if (labels.includes(CONTRIBUTOR)) {
+                      await github.rest.issues.removeLabel({
+                        ...context.repo,
+                        issue_number: prNumber,
+                        name: CONTRIBUTOR
+                      }).catch(() => {});
+                      await github.rest.issues.addLabels({
+                        ...context.repo,
+                        issue_number: prNumber,
+                        labels: [CONTRIBUTOR]
+                      });
+                    }
+
                     console.log(
-                      `#${prNumber} — author activity (${authorCommented ? 'comment' : 'commit'}) after ${closingAt.toISOString()}, removed ${CLOSING}`
+                      `#${prNumber} — author activity (${activityReason}) after ${closingAt.toISOString()}, removed ${CLOSING}${labels.includes(CONTRIBUTOR) ? ` and restarted ${CONTRIBUTOR} clock` : ''}`
                     );
                   } else {
                     console.log(`#${prNumber} — ${CLOSING} with no author response yet, skipping`);
@@ -145,13 +231,13 @@ jobs:
                 ...context.repo,
                 ref: pr.head.sha
               });
-              const { data: checks } = await github.rest.checks.listForRef({
+              const checkRuns = await github.paginate(github.rest.checks.listForRef, {
                 ...context.repo,
                 ref: pr.head.sha,
                 per_page: 100
               });
               const ciRed = status.state === 'failure'
-                || checks.check_runs.some(c => c.conclusion === 'failure');
+                || checkRuns.some(c => c.conclusion === 'failure');
               if (ciRed) {
                 if (labels.includes(MAINTAINER)) {
                   await github.rest.issues.removeLabel({
@@ -172,11 +258,6 @@ jobs:
               }
 
               // Check last comment from a human (skip bot comments) is from PR author
-              const { data: allComments } = await github.rest.issues.listComments({
-                ...context.repo,
-                issue_number: prNumber,
-                per_page: 100
-              });
               const EXCLUDED_BOTS = ['shaun-agent'];
               const humanComments = allComments.filter(c =>
                 c.user.type !== 'Bot' && !EXCLUDED_BOTS.includes(c.user.login)

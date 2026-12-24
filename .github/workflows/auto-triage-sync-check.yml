@@ -20,11 +20,11 @@ concurrency:
   group: auto-triage-sync-check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-# NOTE: Expected to fail until all remaining #83 rollout PRs merge
-# (currently only octobroker#85; openab-pty#153 is already merged).
+# NOTE: Expected to fail until all remaining #83 and #1839 rollout PRs merge
+# (currently #83: octobroker#85; openab-pty#153 is already merged; #1839: canary + 6 downstream repos).
 # Do NOT configure this workflow as a required branch-protection check:
 # on PRs it compares the PR branch against openab@main, so any PR editing
-# auto-triage.yml will fail until merged.
+# a synced workflow will fail until merged.
 jobs:
   check:
     runs-on: ubuntu-latest

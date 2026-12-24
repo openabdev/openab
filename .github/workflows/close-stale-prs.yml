@@ -19,41 +19,61 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
-            const staleDays = 2;
-            const cutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000);
+            const staleHours = 48;
+            const MARKER_RE = /<!--\s*openab-stale-contributor-check\b([^>]*)-->/;
+            const MARKER_LOOKBACK_MS = 10 * 60 * 1000;
 
-            const prs = await github.rest.pulls.list({
+            function parseMarker(comments, closingAt) {
+              const minTime = closingAt.getTime() - MARKER_LOOKBACK_MS;
+              const matches = comments
+                .filter(c => c.body && MARKER_RE.test(c.body) && new Date(c.created_at).getTime() >= minTime);
+              const latest = matches.pop();
+              if (!latest) return { headSha: null, closeAt: null };
+              const attrs = latest.body.match(MARKER_RE)?.[1] || '';
+              const headSha = attrs.match(/\bhead=([0-9a-f]{40})\b/)?.[1] || null;
+              const closeAtStr = attrs.match(/\bclose_at=([^\s>]+)/)?.[1] || null;
+              const closeAt = closeAtStr && !Number.isNaN(Date.parse(closeAtStr)) ? new Date(closeAtStr) : null;
+              return { headSha, closeAt };
+            }
+
+            const prs = await github.paginate(github.rest.pulls.list, {
               ...context.repo,
               state: 'open',
               per_page: 100
             });
 
-            for (const pr of prs.data) {
+            for (const pr of prs) {
               if (!pr.labels.some(l => l.name === label)) continue;
 
-              // Find when the label was added
-              const events = await github.rest.issues.listEvents({
+              // Find when closing-soon was added (paginated)
+              const events = await github.paginate(github.rest.issues.listEvents, {
                 ...context.repo,
                 issue_number: pr.number,
                 per_page: 100
               });
 
-              const labelEvent = events.data
+              const labelEvent = events
                 .filter(e => e.event === 'labeled' && e.label?.name === label)
                 .pop();
 
               if (!labelEvent) continue;
 
               const labeledAt = new Date(labelEvent.created_at);
-              if (labeledAt > cutoff) continue;
-
-              // Recheck author activity (comments and commits/pushes) since closing-soon was applied
-              const authorLogin = pr.user.login;
-              const { data: comments } = await github.rest.issues.listComments({
+              const comments = await github.paginate(github.rest.issues.listComments, {
                 ...context.repo,
                 issue_number: pr.number,
                 per_page: 100
               });
+
+              // Enforce the exact close_at recorded in the heads-up marker when present,
+              // falling back to labeledAt + 48h if the label was applied manually.
+              const marker = parseMarker(comments, labeledAt);
+              const closeAt = marker.closeAt || new Date(labeledAt.getTime() + staleHours * 60 * 60 * 1000);
+              if (Date.now() < closeAt.getTime()) continue;
+
+              // Pre-close author activity recheck: issue comments, PR reviews, review-thread comments,
+              // head SHA change / force-push event (and commit-date fallback only when no marker SHA exists).
+              const authorLogin = pr.user.login;
               const authorCommented = comments.some(
                 c => c.user?.login === authorLogin && new Date(c.created_at) > labeledAt
               );
@@ -62,24 +82,66 @@ jobs:
                 continue;
               }
 
-              const { data: commits } = await github.rest.pulls.listCommits({
+              const reviews = await github.paginate(github.rest.pulls.listReviews, {
                 ...context.repo,
                 pull_number: pr.number,
                 per_page: 100
               });
-              const authorCommitted = commits.some(c => {
-                const ts = c.commit?.committer?.date || c.commit?.author?.date;
-                if (!ts || new Date(ts) <= labeledAt) return false;
-                const login = c.author?.login || c.committer?.login;
-                return !login || login === authorLogin;
-              });
-              if (authorCommitted) {
-                console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()}`);
+              const authorReviewed = reviews.some(
+                r => r.user?.login === authorLogin && r.submitted_at && new Date(r.submitted_at) > labeledAt
+              );
+              if (authorReviewed) {
+                console.log(`Skipping PR #${pr.number} — author @${authorLogin} submitted a review after ${labeledAt.toISOString()}`);
                 continue;
               }
 
+              const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100
+              });
+              const authorReviewCommented = reviewComments.some(
+                rc => rc.user?.login === authorLogin && new Date(rc.created_at) > labeledAt
+              );
+              if (authorReviewCommented) {
+                console.log(`Skipping PR #${pr.number} — author @${authorLogin} replied on a review thread after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              const headShaChanged = Boolean(marker.headSha && pr.head.sha !== marker.headSha);
+              if (headShaChanged) {
+                console.log(`Skipping PR #${pr.number} — head SHA moved (${marker.headSha} -> ${pr.head.sha})`);
+                continue;
+              }
+
+              const forcePushed = events.some(
+                e => e.event === 'head_ref_force_pushed' && new Date(e.created_at) > labeledAt
+              );
+              if (forcePushed) {
+                console.log(`Skipping PR #${pr.number} — head ref force-pushed after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              if (!marker.headSha) {
+                const commits = await github.paginate(github.rest.pulls.listCommits, {
+                  ...context.repo,
+                  pull_number: pr.number,
+                  per_page: 100
+                });
+                const authorCommitted = commits.some(c => {
+                  const ts = c.commit?.committer?.date || c.commit?.author?.date;
+                  if (!ts || new Date(ts) <= labeledAt) return false;
+                  const login = c.author?.login || c.committer?.login;
+                  return !login || login === authorLogin;
+                });
+                if (authorCommitted) {
+                  console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()} (no-marker fallback)`);
+                  continue;
+                }
+              }
+
               const msg = [
-                `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label for over ${staleDays * 24} hours without an update.`,
+                `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label past its deadline (${closeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC) without an update.`,
                 '',
                 `Closing is not a rejection: you're welcome to reopen this PR, or submit a new one linking back here, whenever you're ready to pick it back up. ` +
                   `If you get stuck or need a hand, feel free to reach out. Thanks again for contributing!`
@@ -97,5 +159,5 @@ jobs:
                 state: 'closed'
               });
 
-              console.log(`Closed PR #${pr.number} (labeled ${labeledAt.toISOString()})`);
+              console.log(`Closed PR #${pr.number} (labeled ${labeledAt.toISOString()}, close_at ${closeAt.toISOString()})`);
             }
