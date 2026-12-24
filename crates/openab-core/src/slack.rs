@@ -1808,6 +1808,7 @@ async fn handle_message(
     let thread_key = dispatcher.key("slack", &conv_id, &sender.sender_id);
     let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
     let buf_msg = crate::dispatch::BufferedMessage {
+        task_options: None,
         sender_json,
         sender_name: sender.sender_name.clone(),
         prompt,

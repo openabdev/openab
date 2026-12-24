@@ -29,6 +29,7 @@ use crate::reactions::StatusReactionController;
 
 /// One arrival event buffered for a future ACP turn.
 pub struct BufferedMessage {
+    pub task_options: Option<crate::directives::TaskOptions>,
     /// Serialised SenderContext JSON (already built by the platform adapter).
     pub sender_json: String,
     /// Author display name — denormalised from `sender_json` so observability
@@ -81,12 +82,14 @@ pub enum BatchGrouping {
 pub enum DispatchError {
     /// The per-thread consumer task has exited unexpectedly.
     ConsumerDead,
+    TaskUnsupported,
 }
 
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ConsumerDead => write!(f, "dispatch consumer exited unexpectedly"),
+            Self::TaskUnsupported => write!(f, "task overrides are not yet supported"),
         }
     }
 }
@@ -336,6 +339,10 @@ impl Dispatcher {
         adapter: Arc<dyn ChatAdapter>,
         msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
+        // Never run a stripped task at baseline before policy and ACP support land.
+        if msg.task_options.is_some() {
+            return Err(DispatchError::TaskUnsupported);
+        }
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -1522,6 +1529,7 @@ mod tests {
 
     fn make_msg(prompt: &str, tokens: usize) -> BufferedMessage {
         BufferedMessage {
+            task_options: None,
             sender_json: r#"{"schema":"openab.sender.v1","sender_id":"u","sender_name":"u"}"#
                 .into(),
             sender_name: "u".into(),
@@ -1726,6 +1734,25 @@ mod tests {
         // No dispatches should have been recorded.
         assert!(mock.calls().is_empty());
         drop(tx);
+    }
+
+    #[cfg(feature = "discord")]
+    #[tokio::test]
+    async fn task_ingress_cannot_enqueue_a_stripped_prompt_at_baseline() {
+        let d = make_dispatcher(BatchGrouping::Thread);
+        let mut msg = make_msg("[[scope:task]][[model:m]] run", 10);
+        (msg.prompt, msg.task_options) = crate::directives::task_ingress(msg.prompt, true).unwrap();
+        assert_eq!(msg.prompt, "run");
+        let result = d
+            .submit(
+                "mock:T".into(),
+                make_channel("T"),
+                Arc::new(MockChatAdapter),
+                msg,
+            )
+            .await;
+        assert!(matches!(result, Err(DispatchError::TaskUnsupported)));
+        assert!(d.per_thread.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1149,8 +1149,19 @@ impl EventHandler for Handler {
             }
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
+            // Keep disabled until policy, isolation and verified restoration land.
+            const TASK_DIRECTIVES_ENABLED: bool = false;
+            let (prompt, task_options) =
+                match crate::directives::task_ingress(prompt, TASK_DIRECTIVES_ENABLED) {
+                    Ok(parsed) => parsed,
+                    Err(reason) => {
+                        let _ = adapter.send_message(&thread_channel, reason).await;
+                        return;
+                    }
+                };
             let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
             let buf_msg = crate::dispatch::BufferedMessage {
+                task_options,
                 sender_json,
                 sender_name,
                 prompt,
@@ -1392,6 +1403,7 @@ impl EventHandler for Handler {
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
             let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &[]);
             let buf_msg = crate::dispatch::BufferedMessage {
+                task_options: None,
                 sender_json,
                 sender_name: sender_name_clone,
                 prompt,

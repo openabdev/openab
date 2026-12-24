@@ -1236,6 +1236,7 @@ pub async fn run_gateway_adapter(
                                         let estimated_tokens =
                                             crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
                                         let buf_msg = crate::dispatch::BufferedMessage {
+                                            task_options: None,
                                             sender_json,
                                             sender_name,
                                             prompt,
@@ -1666,6 +1667,7 @@ pub async fn process_gateway_event(
         let estimated_tokens =
             crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
         let buf_msg = crate::dispatch::BufferedMessage {
+            task_options: None,
             sender_json,
             sender_name,
             prompt,
