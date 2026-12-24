@@ -1,3 +1,6 @@
+mod task_policy;
+pub use task_policy::TaskPolicy;
+
 use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
@@ -239,6 +242,7 @@ pub struct Handler {
     pub filestore: Option<Arc<crate::filestore::Filestore>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    pub task_policy: TaskPolicy,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -561,6 +565,16 @@ impl EventHandler for Handler {
             }
         };
 
+        // Inspect before either ambient path can consume a control request.
+        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        let (prompt, task_options) = match self.task_policy.inspect(&msg, bot_id, prompt) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                tracing::warn!(reason, "rejected Discord task");
+                return;
+            }
+        };
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
         let in_ambient_context = self.ambient.as_ref().is_some_and(|ambient| {
@@ -581,7 +595,6 @@ impl EventHandler for Handler {
                 if !ambient.allow_bot_messages() {
                     debug!(channel_id = %msg.channel_id, bot_id = %msg.author.id, "ambient early-route: bot msg rejected (allow_bot_messages=false)");
                 } else {
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -743,8 +756,6 @@ impl EventHandler for Handler {
                     if msg.author.bot && !ambient.allow_bot_messages() {
                         return;
                     }
-
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -852,7 +863,17 @@ impl EventHandler for Handler {
             return;
         }
 
-        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        if let Some(options) = &task_options {
+            if is_dm
+                || is_structural_thread != structural_parent_id.is_some()
+                || !self
+                    .task_policy
+                    .authorize(&msg, bot_id, structural_parent_id, options)
+            {
+                tracing::warn!("Discord task denied or replayed");
+                return;
+            }
+        }
 
         // No text and no attachments → skip
         if prompt.is_empty() && msg.attachments.is_empty() {
@@ -1060,6 +1081,13 @@ impl EventHandler for Handler {
             }
         };
 
+        if task_options.is_some()
+            && !task_policy::route_matches(&msg, structural_parent_id, &thread_channel)
+        {
+            tracing::warn!("Discord task route mismatch");
+            return;
+        }
+
         // Notify user if any images couldn't be processed.
         if !failed_image_files.is_empty() {
             let file_list = failed_image_files
@@ -1149,16 +1177,6 @@ impl EventHandler for Handler {
             }
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            // Keep disabled until policy, isolation and verified restoration land.
-            const TASK_DIRECTIVES_ENABLED: bool = false;
-            let (prompt, task_options) =
-                match crate::directives::task_ingress(prompt, TASK_DIRECTIVES_ENABLED) {
-                    Ok(parsed) => parsed,
-                    Err(reason) => {
-                        let _ = adapter.send_message(&thread_channel, reason).await;
-                        return;
-                    }
-                };
             let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
                 sender_name,
