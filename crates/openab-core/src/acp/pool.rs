@@ -824,6 +824,54 @@ impl SessionPool {
         f(&mut conn).await
     }
 
+    /// Discord interactions have a short acknowledgement deadline. Never
+    /// queue a menu behind a turn or expose its temporary configuration.
+    #[cfg(feature = "discord")]
+    async fn try_menu_connection(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<AcpConnection>>> {
+        let state = self.state.read().await;
+        let Some(conn) = state.active.get(thread_id) else {
+            return Ok(None);
+        };
+        let guard = conn
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| anyhow!("Session busy. Reopen the menu after this turn."))?;
+        Ok(Some(guard))
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) async fn try_menu_options(&self, thread_id: &str) -> Result<Vec<ConfigOption>> {
+        Ok(self
+            .try_menu_connection(thread_id)
+            .await?
+            .map(|conn| conn.config_options.clone())
+            .unwrap_or_default())
+    }
+
+    #[cfg(feature = "discord")]
+    pub(crate) async fn select_menu_option(
+        &self,
+        thread_id: &str,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Vec<ConfigOption>> {
+        let mut conn = self
+            .try_menu_connection(thread_id)
+            .await?
+            .ok_or_else(|| anyhow!("Session unavailable. Reopen the menu."))?;
+        // A previously rendered menu may refer to another model. Revalidate
+        // and write under the same lock, without re-entering the pool.
+        if !conn.config_options.iter().any(|option| {
+            option.id == config_id && option.options.iter().any(|item| item.value == value)
+        }) {
+            return Err(anyhow!("Selection no longer available. Reopen the menu."));
+        }
+        conn.set_config_option(config_id, value).await
+    }
+
     /// Get cached configOptions for a session (e.g. available models).
     pub async fn get_config_options(&self, thread_id: &str) -> Vec<ConfigOption> {
         let state = self.state.read().await;
@@ -1853,6 +1901,72 @@ mod config_option_tests {
             dir.to_path_buf(),
         )
         .with_strict_default_config_options(strict)
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "discord")]
+    async fn session_lock_isolates_turns_menus_and_cancellation() {
+        use futures_util::poll;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = pool(
+            dir.path(),
+            &mock_agent::mode_reply("e2e"),
+            false,
+            None,
+            true,
+        );
+        p.max_sessions = 2;
+        let key = "discord:shared";
+        p.get_or_create(key, None).await.unwrap();
+        p.get_or_create("discord:other", None).await.unwrap();
+
+        // Simulate the PR4 transaction using the same exclusive borrow as streaming.
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut active = Box::pin(p.with_connection(key, |conn| {
+            Box::pin(async move {
+                let baseline = conn.config_options.clone();
+                conn.config_options[0].current_value = "temporary".into();
+                wait.await.unwrap();
+                conn.config_options = baseline;
+                Ok(())
+            })
+        }));
+        assert!(poll!(&mut active).is_pending());
+        let next = || {
+            p.with_connection(key, |conn| {
+                Box::pin(async move { Ok(conn.config_options[0].current_value.clone()) })
+            })
+        };
+        let mut ordinary = Box::pin(next());
+        let mut task = Box::pin(next());
+        assert!(poll!(&mut ordinary).is_pending());
+        assert!(poll!(&mut task).is_pending());
+        assert!(p.try_menu_options(key).await.is_err());
+        let err = p.select_menu_option(key, "mode", "vibe").await.unwrap_err();
+        assert!(err.to_string().contains("busy"));
+        timeout(Duration::from_secs(2), async {
+            p.with_connection("discord:other", |_| Box::pin(async { Ok(()) }))
+                .await
+                .unwrap();
+            p.cancel_session(key).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+        release.send(()).unwrap();
+        active.await.unwrap();
+        assert_eq!(ordinary.await.unwrap(), "e2e");
+        assert_eq!(task.await.unwrap(), "e2e");
+        let menu = p.try_menu_options(key).await.unwrap();
+        assert_eq!(menu[0].current_value, "e2e");
+        let err = p
+            .select_menu_option(key, "mode", "temporary")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer available"));
     }
 
     #[tokio::test]

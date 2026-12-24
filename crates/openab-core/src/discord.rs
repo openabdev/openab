@@ -1711,6 +1711,17 @@ impl Handler {
         Some(rows)
     }
 
+    async fn menu_options(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Vec<crate::acp::protocol::ConfigOption>> {
+        let pool = self.router.pool();
+        if !self.task_policy.enabled() {
+            return Ok(pool.get_config_options(key).await);
+        }
+        pool.try_menu_options(key).await
+    }
+
     async fn handle_config_command(
         &self,
         ctx: &Context,
@@ -1722,7 +1733,18 @@ impl Handler {
             return;
         };
         let thread_key = format!("discord:{}", cmd.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = cmd.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, None) {
             Some(rows) => CreateInteractionResponse::Message(
@@ -2529,11 +2551,14 @@ impl Handler {
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
 
-        let result = self
-            .router
-            .pool()
-            .set_config_option(&thread_key, &config_id, &selected_value)
-            .await;
+        let pool = self.router.pool();
+        let result = if self.task_policy.enabled() {
+            pool.select_menu_option(&thread_key, &config_id, &selected_value)
+                .await
+        } else {
+            pool.set_config_option(&thread_key, &config_id, &selected_value)
+                .await
+        };
 
         let response_msg = match result {
             Ok(updated_options) => {
@@ -2583,7 +2608,18 @@ impl Handler {
         };
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = comp.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, Some(page)) {
             Some(rows) => CreateInteractionResponse::UpdateMessage(

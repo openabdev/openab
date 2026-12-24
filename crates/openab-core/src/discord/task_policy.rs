@@ -58,6 +58,10 @@ impl TaskPolicy {
         })
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        !self.grants.is_empty()
+    }
+
     /// Do not allow old events back in when the bounded replay window fills.
     fn claim(&self, id: u64) -> bool {
         const WINDOW: usize = 4096;
@@ -82,7 +86,7 @@ impl TaskPolicy {
         worker: UserId,
         prompt: String,
     ) -> Result<(String, Option<TaskOptions>), &'static str> {
-        if self.grants.is_empty() {
+        if !self.enabled() {
             return Ok((prompt, None));
         }
         let text = prompt.trim_start();

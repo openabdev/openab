@@ -176,6 +176,18 @@ pub trait DispatchTarget: Send + Sync + 'static {
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
     async fn discard_session(&self, session_key: &str);
 
+    /// One isolated arrival. Never fall through to ordinary prompt handling.
+    /// Implementations must serialize with ordinary turns on the session key.
+    async fn dispatch_task(
+        &self,
+        _session_key: &str,
+        _channel: &ChannelRef,
+        _adapter: &Arc<dyn ChatAdapter>,
+        _message: BufferedMessage,
+    ) -> Result<()> {
+        Err(DispatchError::TaskUnsupported.into())
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -210,6 +222,23 @@ impl DispatchTarget for AdapterRouter {
 
     async fn discard_session(&self, session_key: &str) {
         let _ = self.pool().discard_session(session_key).await;
+    }
+
+    async fn dispatch_task(
+        &self,
+        session_key: &str,
+        _channel: &ChannelRef,
+        _adapter: &Arc<dyn ChatAdapter>,
+        _message: BufferedMessage,
+    ) -> Result<()> {
+        // Same lock as stream_prompt_blocks, independent of the sender lane.
+        // PR4 must apply, execute and restore inside this single borrow.
+        // Keep submit's refusal until that entire transaction is available.
+        self.pool()
+            .with_connection(session_key, |_conn| {
+                Box::pin(async { Err(DispatchError::TaskUnsupported.into()) })
+            })
+            .await
     }
 
     async fn stream_prompt_blocks(
@@ -591,7 +620,7 @@ async fn consumer_loop(
     max_tokens: usize,
     idle_timeout: Duration,
 ) {
-    // `pending` holds a message that exceeded the token cap for the current batch;
+    // `pending` holds the next arrival across a token or task boundary;
     // it becomes the first message of the next batch, preserving FIFO.
     let mut pending: Option<BufferedMessage> = None;
 
@@ -620,6 +649,19 @@ async fn consumer_loop(
             },
         };
 
+        // A task owns one turn. Await it before reading this lane again.
+        // Its stripped body must never run through session-init parsing.
+        if first.task_options.is_some() {
+            let key = Dispatcher::session_key(&thread_channel);
+            if let Err(e) = target
+                .dispatch_task(&key, &thread_channel, &adapter, first)
+                .await
+            {
+                error!("isolated task dispatch failed: {e}");
+            }
+            continue;
+        }
+
         // Greedy drain up to max_batch messages or max_tokens.
         let mut batch = vec![first];
         let mut cumulative_tokens = batch[0].estimated_tokens;
@@ -627,8 +669,10 @@ async fn consumer_loop(
         while batch.len() < max_batch {
             match rx.try_recv() {
                 Ok(more) => {
-                    if cumulative_tokens + more.estimated_tokens > max_tokens {
-                        // Token cap — save for next turn (FIFO preserved).
+                    if more.task_options.is_some()
+                        || cumulative_tokens + more.estimated_tokens > max_tokens
+                    {
+                        // Preserve the boundary event for the next turn.
                         pending = Some(more);
                         break;
                     }
@@ -1423,6 +1467,7 @@ mod tests {
     /// One recorded `stream_prompt_blocks` invocation.
     #[derive(Clone)]
     struct RecordedDispatch {
+        prompts: Vec<String>,
         session_key: String,
         block_count: usize,
         other_bot_present: bool,
@@ -1481,6 +1526,27 @@ mod tests {
 
         async fn discard_session(&self, _session_key: &str) {}
 
+        async fn dispatch_task(
+            &self,
+            session_key: &str,
+            channel: &ChannelRef,
+            _adapter: &Arc<dyn ChatAdapter>,
+            message: BufferedMessage,
+        ) -> Result<()> {
+            assert_eq!(
+                message.task_options.unwrap().model.as_deref(),
+                Some(message.prompt.as_str())
+            );
+            self.calls.lock().unwrap().push(RecordedDispatch {
+                session_key: session_key.into(),
+                block_count: 0,
+                other_bot_present: message.other_bot_present,
+                dispatch_channel: channel.clone(),
+                prompts: vec![message.prompt],
+            });
+            Ok(())
+        }
+
         async fn stream_prompt_blocks(
             &self,
             _adapter: &Arc<dyn ChatAdapter>,
@@ -1494,6 +1560,15 @@ mod tests {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 session_key: session_key.to_string(),
                 block_count: content_blocks.len(),
+                prompts: content_blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } if !text.starts_with("<sender_context>") => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
                 other_bot_present,
                 dispatch_channel: thread_channel.clone(),
             });
@@ -1595,6 +1670,15 @@ mod tests {
         max_batch: usize,
         max_tokens: usize,
     ) -> Vec<RecordedDispatch> {
+        run_lane("mock:T", msgs, max_batch, max_tokens).await
+    }
+
+    async fn run_lane(
+        lane: &str,
+        msgs: Vec<BufferedMessage>,
+        max_batch: usize,
+        max_tokens: usize,
+    ) -> Vec<RecordedDispatch> {
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
         let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
@@ -1605,7 +1689,7 @@ mod tests {
         drop(tx);
 
         consumer_loop(
-            "mock:T".into(),
+            lane.into(),
             make_channel("T"),
             rx,
             target,
@@ -1617,6 +1701,51 @@ mod tests {
         .await;
 
         mock.calls()
+    }
+
+    #[tokio::test]
+    async fn task_boundaries_preserve_fifo_and_metadata() {
+        let messages = ["A", "B", "X", "Y", "C"].map(|name| {
+            let mut msg = make_msg(name, 1);
+            if matches!(name, "X" | "Y") {
+                msg.task_options = Some(crate::directives::TaskOptions {
+                    model: Some(name.into()),
+                    effort: None,
+                });
+            }
+            msg
+        });
+        let calls = run_consumer_with_messages(messages.into(), 10, 100).await;
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| c.prompts.join(","))
+                .collect::<Vec<_>>(),
+            ["A,B", "X", "Y", "C"]
+        );
+        assert_eq!(
+            calls.iter().map(|c| c.block_count).collect::<Vec<_>>(),
+            [4, 0, 0, 2]
+        );
+        assert!(calls.iter().all(|c| c.session_key == calls[0].session_key));
+    }
+
+    #[tokio::test]
+    async fn tasks_and_ordinary_messages_use_the_same_session_across_lanes() {
+        let mut task = make_msg("X", 1);
+        task.task_options = Some(crate::directives::TaskOptions {
+            model: Some("X".into()),
+            effort: None,
+        });
+        let (left, right) = tokio::join!(
+            run_lane("mock:T:coordinator", vec![task], 10, 100),
+            run_lane("mock:T:human", vec![make_msg("A", 1)], 10, 100)
+        );
+        assert_eq!(
+            left[0].session_key,
+            Dispatcher::session_key(&make_channel("T"))
+        );
+        assert_eq!(left[0].session_key, right[0].session_key);
     }
 
     #[tokio::test]
