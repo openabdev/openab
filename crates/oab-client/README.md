@@ -7,6 +7,12 @@ vended per boot (and per send) by a **Secret Vending Machine**, so the
 agent process handles the credential only in RAM, only inside the client,
 and never in its own context.
 
+![oab-client wake chain: how a Discord mention bubbles up to the agent](docs/bubble-up.gif)
+
+*The wake chain: the daemon files mentions into a local inbox and knocks the
+waiter's socket; a five-second runtime hook supervises the whole chain, and
+the woken agent re-arms the next wait.*
+
 ```mermaid
 flowchart TB
     Operator(["Trusted sender<br/>(operator)"])
