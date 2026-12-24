@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - ".github/workflows/auto-triage.yml"
+      - ".github/workflows/stale-contributor.yml"
+      - ".github/workflows/close-stale-prs.yml"
+      - ".github/workflows/pending-maintainer.yml"
       - "scripts/ci/check-auto-triage-sync.py"
       - ".github/workflows/auto-triage-sync-check.yml"
   schedule:
@@ -17,11 +20,11 @@ concurrency:
   group: auto-triage-sync-check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
-# NOTE: Expected to fail until all remaining #83 rollout PRs merge
-# (currently only octobroker#85; openab-pty#153 is already merged).
+# NOTE: Expected to fail until all remaining #83 and #1839 rollout PRs merge
+# (currently #83: octobroker#85; openab-pty#153 is already merged; #1839: canary + 6 downstream repos).
 # Do NOT configure this workflow as a required branch-protection check:
 # on PRs it compares the PR branch against openab@main, so any PR editing
-# auto-triage.yml will fail until merged.
+# a synced workflow will fail until merged.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -33,3 +36,21 @@ jobs:
         run: python3 scripts/ci/check-auto-triage-sync.py --self-test
       - name: Check auto-triage.yml sync across openabdev repos
         run: python3 scripts/ci/check-auto-triage-sync.py
+      - name: Check stale-contributor.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/stale-contributor.yml
+          --workflow-path .github/workflows/stale-contributor.yml
+      - name: Check close-stale-prs.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/close-stale-prs.yml
+          --workflow-path .github/workflows/close-stale-prs.yml
+      - name: Check pending-maintainer.yml sync across openabdev repos
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 scripts/ci/check-auto-triage-sync.py
+          --canonical .github/workflows/pending-maintainer.yml
+          --workflow-path .github/workflows/pending-maintainer.yml
