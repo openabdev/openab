@@ -1,5 +1,7 @@
 # Releasing
 
+> **Audience & Prerequisites:** This manual is for maintainers / release owners. Running releases requires GitHub Actions write and repository merge permissions, plus an authenticated GitHub CLI (`gh auth login`) for manual checks, re-runs, and release asset inspection.
+
 ## Version Scheme
 
 Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflow_dispatch`:
@@ -122,13 +124,24 @@ Versions follow SemVer (e.g. `0.7.0`). Version bumps are controlled via `workflo
 # 這個 commit；<short-sha>-<agent> 的 SHORT_SHA 取 source_sha 前 7 碼。
 # --ref 只選擇要執行哪個版本的 workflow 定義，不決定 checkout 的 commit。
 gh workflow run build-operator.yml --ref main -f tag=v0.7.0-beta.1
+# 等上一個 workflow run 成功完成後，再 dispatch 下一個
 gh workflow run build-operator.yml --ref main -f tag=v0.7.0
 
-# ⚠️ 補發舊版（backfill）必須依版本由舊到新執行：
+# ⚠️ 補發舊版（backfill）一次只跑一個版本，必須依版本由舊到新執行：
+# 所有從 main dispatch 的手動 run 共用同一個 concurrency group
+# （build-operator-main），GitHub Actions 每個 group 只保留一個 pending run；
+# 連續 dispatch 會取消前一個 pending run，且 dispatch 順序不等於執行順序。
+# 每次 dispatch 後，必須等該 workflow run 成功完成，再 dispatch 下一個版本。
 # 較新的 build 會更新 stable-<agent> 和 <major.minor>-<agent>；
 # 先跑新的再跑舊的會把這些 floating tag 蓋回舊版。
+# 範例：先補最舊的 v0.7.0
 gh workflow run build-operator.yml --ref main -f tag=v0.7.0
-gh workflow run build-operator.yml --ref main -f tag=v0.7.1
+# 等這個 run 成功完成後，再 dispatch 下一個版本（例如 v0.7.1）：
+# gh workflow run build-operator.yml --ref main -f tag=v0.7.1
+
+# ── oabctl 單平台補件（例如 macOS hosted runner 排隊取消時）──
+# 從 main dispatch 並指定 release tag（upload_to_release=true 時 tag 必填，且會驗證與 Chart.yaml 一致）
+gh workflow run build-oabctl.yml --ref main -f tag=v0.11.0 -f target=macos-arm64 -f upload_to_release=true
 ```
 
 ## Base Image Security Release
@@ -293,7 +306,7 @@ helm install openab oci://ghcr.io/openabdev/charts/openab --version 0.7.0
 | 需要 beta 測試 | 指定 version 如 `0.7.0-beta.1` |
 | 測試通過 | 指定 stable version 如 `0.7.0` → promote（沒有 pre-release tag 時 fallback 直接 build） |
 | build 失敗或需重跑 | 從 main dispatch：`gh workflow run build-operator.yml --ref main -f tag=<tag>`（`--ref` 只選 workflow 定義；checkout 用 tag 解析出的 `source_sha`） |
-| 補發舊版（backfill） | 同樣從 main 指定 `tag`，依版本由舊到新執行，避免覆蓋較新的 `stable-<agent>` / `<major.minor>-<agent>` |
+| 補發舊版（backfill） | 同樣從 main 指定 `tag`，依版本由舊到新、一次一個版本執行；等每個 workflow run 成功完成後再 dispatch 下一個（手動 run 共用 `build-operator-main` concurrency group），避免覆蓋較新的 `stable-<agent>` / `<major.minor>-<agent>` |
 | Node.js 或其他 base image 有 security release | 照 [Base Image Security Release](#base-image-security-release) |
 
 ## GitHub App 權限
