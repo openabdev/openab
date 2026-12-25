@@ -105,3 +105,16 @@ Docs-only changes:
 All PRs:
 - [ ] Manual testing — describe the steps you took and what you observed
 -->
+
+### End-to-end evidence (your own environment)
+
+<!--
+Required for behavior changes. CI and unit tests alone do not satisfy this
+section: proving that a change runs end to end is the contributor's
+responsibility, not the maintainer's. For docs-only or trivial changes with
+no runtime behavior change, write "Not applicable — [reason]".
+-->
+
+- **Environment used:** <!-- adapter / provider / runtime and versions -->
+- **Scenarios run and observed results:** <!-- happy path plus the error / rejection paths this PR touches -->
+- **Not run (with reason):** <!-- anything relevant that was not tested end to end, and why -->
