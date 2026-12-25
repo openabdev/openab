@@ -34,10 +34,17 @@ while IFS= read -r line; do
  *'"method":"session/new"'*) echo '{{"jsonrpc":"2.0","id":2,"result":{baseline}}}'; continue;;
  *'"method":"session/cancel"'*) continue;;
  *'"method":"session/prompt"'*) op=prompt; result='{{"stopReason":"end_turn"}}';;
- *'"configId":"model"'*'"value":"next"'*) op=apply; result='{next}';;
- *'"configId":"new-level"'*'"value":"high"'*) op=effort; result='{high}';;
- *'"configId":"model"'*'"value":"base"'*) op=restore; result='{reset}';;
- *'"configId":"old-level"'*'"value":"medium"'*) op=baseline; result='{baseline}';;
+ *'"method":"session/set_config_option"'*'"sessionId":"mock"'*)
+   case "$line" in
+    *'"configId":"model"'*'"value":"next"'*) op=apply; result='{next}';;
+    *'"configId":"new-level"'*'"value":"high"'*) op=effort; result='{high}';;
+    *'"configId":"model"'*'"value":"base"'*) op=restore; result='{reset}';;
+    *'"configId":"old-level"'*'"value":"medium"'*) op=baseline; result='{baseline}';;
+    *) op=unexpected; result='{{}}';;
+   esac
+   if [ "$fault" = envelope ]; then
+     printf '%s\n' "$line" >> synthetic-setters.jsonl
+   fi;;
  *) op=unexpected; result='{{}}';;
  esac
  if [ "$fault:$op" = "envelope:prompt" ]; then
@@ -312,7 +319,7 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
         .with_ansi(false)
         .with_writer(Mutex::new(file.reopen().unwrap()))
         .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    use tracing::instrument::WithSubscriber;
 
     let (body, options) = crate::directives::task_ingress(
         "[[scope:task]][[model:next]][[effort:high]] fixture-body [[model:literal]]".into(),
@@ -324,12 +331,29 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
     let correlation = crate::acp::task::tag(&msg.trigger_msg.message_id);
     let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
     r.dispatch_task("mock:T", &make_channel("T"), &adapter, msg)
+        .with_subscriber(subscriber)
         .await
         .unwrap();
     assert_eq!(
         operations(dir.path()),
         "baseline apply effort prompt restore baseline"
     );
+    let setters = std::fs::read_to_string(dir.path().join("synthetic-setters.jsonl")).unwrap();
+    let expected_setters = [
+        ("old-level", "medium"),
+        ("model", "next"),
+        ("new-level", "high"),
+        ("model", "base"),
+        ("old-level", "medium"),
+    ];
+    assert_eq!(setters.lines().count(), expected_setters.len());
+    for (line, (key, value)) in setters.lines().zip(expected_setters) {
+        let request: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(request["method"], "session/set_config_option");
+        assert_eq!(request["params"]["sessionId"], "mock");
+        assert_eq!(request["params"]["configId"], key);
+        assert_eq!(request["params"]["value"], value);
+    }
     let expected = json!([
         {"type":"text","text":format!("<sender_context>\n{}\n</sender_context>", make_msg("", 1).sender_json)},
         {"type":"text","text":"fixture-body [[model:literal]]"}
