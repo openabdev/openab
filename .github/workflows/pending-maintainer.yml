@@ -41,6 +41,7 @@ jobs:
             const MAINTAINER = 'pending-maintainer';
             const CONTRIBUTOR = 'pending-contributor';
             const CLOSING = 'closing-soon';
+            const EXEMPT_LABEL = 'no-auto-close';
             const MARKER_RE = /<!--\s*openab-stale-contributor-check\b([^>]*)-->/;
             const MARKER_LOOKBACK_MS = 10 * 60 * 1000;
 
@@ -84,9 +85,9 @@ jobs:
 
               let labels = pr.labels.map(l => l.name);
 
-              // Skip if wontfix or not-planned
-              if (labels.includes('wontfix') || labels.includes('not-planned')) {
-                console.log(`#${prNumber} — wontfix/not-planned, skipping`);
+              // Skip if wontfix, not-planned, or no-auto-close
+              if (labels.includes('wontfix') || labels.includes('not-planned') || labels.includes(EXEMPT_LABEL)) {
+                console.log(`#${prNumber} — wontfix/not-planned/${EXEMPT_LABEL}, skipping`);
                 continue;
               }
 
