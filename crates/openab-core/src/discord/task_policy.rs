@@ -29,6 +29,14 @@ impl TaskPolicy {
                     );
                 }
             }
+            anyhow::ensure!(
+                g.coordinator != g.worker,
+                "discord.task_grants[{i}].coordinator must differ from worker"
+            );
+            anyhow::ensure!(
+                g.thread.as_ref() != Some(&g.channel),
+                "discord.task_grants[{i}].thread must differ from channel"
+            );
             // Scope alone is not a request. Match the task_ingress value grammar.
             anyhow::ensure!(
                 g.model.is_some() || g.effort.is_some(),
@@ -79,6 +87,7 @@ impl TaskPolicy {
         }
         let text = prompt.trim_start();
         let unquoted = text.trim_start_matches(['>', ' ', '\t']);
+        // This first-line check relies on PR1 task_ingress honoring only leading directives.
         if unquoted != text
             && !matches!(
                 task_ingress(unquoted.lines().next().unwrap_or_default().into(), true),
@@ -215,6 +224,24 @@ mod tests {
             mutate(&mut bad);
             grants.push(bad);
             assert!(TaskPolicy::new(grants).is_err());
+        }
+        for (same_user, reason) in [
+            (true, "coordinator must differ from worker"),
+            (false, "thread must differ from channel"),
+        ] {
+            let mut grants = fixture().0.grants;
+            let mut bad = fixture().0.grants.remove(0);
+            if same_user {
+                bad.coordinator = bad.worker.clone();
+            } else {
+                bad.thread = Some(bad.channel.clone());
+            }
+            grants.push(bad);
+            let error = TaskPolicy::new(grants).err().unwrap();
+            assert_eq!(
+                error.to_string(),
+                format!("discord.task_grants[1].{reason}")
+            );
         }
         for model_only in [true, false] {
             let mut grants = fixture().0.grants;
