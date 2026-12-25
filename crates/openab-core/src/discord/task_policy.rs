@@ -404,4 +404,63 @@ mod tests {
         route.parent_id = None;
         assert!(!route_matches(&msg, None, &route));
     }
+
+    #[test]
+    fn authorization_audit_correlates_allow_and_replay_without_raw_values() {
+        let (mut policy, mut msg, worker) = fixture();
+        msg.content = "private-fixture-body".into();
+        msg.id = MessageId::new(987654321);
+        policy.grants[0].effort = Some("private-effort".into());
+        let (_, options) = policy
+            .inspect(&msg, worker, HEADER.replace("low", "private-effort"))
+            .unwrap();
+        let options = options.unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(file.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        for expected in [true, false] {
+            let allowed = policy.authorize(&msg, worker, Some(3), &options);
+            assert_eq!(allowed, expected);
+            audit(
+                &msg,
+                worker,
+                None,
+                Some(&options),
+                if allowed {
+                    "allowed"
+                } else {
+                    "denied_or_replayed"
+                },
+            );
+        }
+        let logs = std::fs::read_to_string(file.path()).unwrap();
+        let correlation = crate::acp::task::tag(&msg.id.to_string());
+        for decision in ["allowed", "denied_or_replayed"] {
+            assert!(logs
+                .lines()
+                .any(|line| line.contains(decision) && line.contains(&correlation)));
+        }
+        for field in [
+            "coordinator",
+            "worker",
+            "channel",
+            "session",
+            "model",
+            "effort",
+        ] {
+            assert!(logs.contains(&format!("{field}=")));
+        }
+        for raw in [
+            "private-fixture-body",
+            "987654321",
+            "private-effort",
+            "[[scope:",
+        ] {
+            assert!(!logs.contains(raw));
+        }
+    }
 }

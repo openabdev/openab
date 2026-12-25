@@ -11,6 +11,7 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
 # allow_bot_messages = "off"  # "off" (default) | "mentions" | "all"
                                # "mentions" is recommended for multi-agent collaboration
 # trusted_bot_ids = []         # empty = any bot (mode permitting); set to restrict
+# Optional [[discord.task_grants]] tables are disabled by default. See docs/control-directives.md.
 # allowed_role_ids = []        # role IDs that trigger the bot (same as direct @mention)
                                # note: if multiple bots share the same role, all will respond simultaneously
 # allow_user_messages = "multibot-mentions"  # "multibot-mentions" (default) | "involved" | "mentions"

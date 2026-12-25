@@ -24,6 +24,10 @@ fn router(dir: &Path, fault: &str) -> AdapterRouter {
     if fault == "missing" {
         baseline["configOptions"] = json!([]);
     }
+    let expected = json!([
+        {"type":"text","text":format!("<sender_context>\n{}\n</sender_context>", make_msg("", 1).sender_json)},
+        {"type":"text","text":"fixture-body [[model:literal]]"}
+    ]);
     let script = format!(
         r#"
 fault='{fault}'
@@ -40,6 +44,12 @@ while IFS= read -r line; do
  *'"configId":"old-level"'*'"value":"medium"'*) op=baseline; result='{baseline}';;
  *) op=unexpected; result='{{}}';;
  esac
+ if [ "$fault:$op" = "envelope:prompt" ]; then
+   case "$line" in
+     *'"prompt":{expected}'*) ;;
+     *) op=wrong_envelope;;
+   esac
+ fi
  echo "$op" >> operations
  id=$((id + 1))
  case "$fault:$op" in
@@ -298,4 +308,55 @@ async fn workflows_reject_scoped_turn_before_any_setter_or_prompt() {
     .unwrap()
     .unwrap();
     assert_eq!(operations(dir.path()), "prompt");
+}
+
+#[tokio::test]
+async fn stripped_task_reaches_acp_once_with_correlated_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = router(dir.path(), "envelope");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Mutex::new(file.reopen().unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let (body, options) = crate::directives::task_ingress(
+        "[[scope:task]][[model:next]][[effort:high]] fixture-body [[model:literal]]".into(),
+        true,
+    )
+    .unwrap();
+    let mut msg = make_msg(&body, 1);
+    msg.task_options = options;
+    let correlation = crate::acp::task::tag(&msg.trigger_msg.message_id);
+    let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+    r.dispatch_task("mock:T", &make_channel("T"), &adapter, msg)
+        .await
+        .unwrap();
+    assert_eq!(
+        operations(dir.path()),
+        "baseline apply effort prompt restore baseline"
+    );
+    let logs = std::fs::read_to_string(file.path()).unwrap();
+    let events: Vec<_> = logs
+        .lines()
+        .filter(|l| l.contains("task transaction"))
+        .collect();
+    for stage in [
+        "baseline_verified",
+        "apply=\"verified\"",
+        "execute=Stopped",
+        "restore=\"verified\"",
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|l| l.contains(stage) && l.contains(&correlation)),
+            "missing {stage}"
+        );
+    }
+    for raw in ["fixture-body", "[[model:", "next", "high"] {
+        assert!(events.iter().all(|l| !l.contains(raw)));
+    }
 }
