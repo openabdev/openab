@@ -570,7 +570,7 @@ impl EventHandler for Handler {
         let (prompt, task_options) = match self.task_policy.inspect(&msg, bot_id, prompt) {
             Ok(parsed) => parsed,
             Err(reason) => {
-                tracing::warn!(reason, "rejected Discord task");
+                task_policy::reject(&msg, bot_id, reason);
                 return;
             }
         };
@@ -870,7 +870,7 @@ impl EventHandler for Handler {
                     .task_policy
                     .authorize(&msg, bot_id, structural_parent_id, options)
             {
-                tracing::warn!("Discord task denied or replayed");
+                task_policy::reject(&msg, bot_id, "denied_or_replayed");
                 return;
             }
         }
@@ -1084,7 +1084,7 @@ impl EventHandler for Handler {
         if task_options.is_some()
             && !task_policy::route_matches(&msg, structural_parent_id, &thread_channel)
         {
-            tracing::warn!("Discord task route mismatch");
+            task_policy::reject(&msg, bot_id, "route_mismatch");
             return;
         }
 

@@ -1440,7 +1440,7 @@ async fn main() -> anyhow::Result<()> {
             filestore: filestore.clone(),
             allow_bot_messages: discord_cfg.allow_bot_messages,
             trusted_bot_ids,
-            task_policy: discord::TaskPolicy::new(discord_cfg.task_grants),
+            task_policy: discord::TaskPolicy::new(discord_cfg.task_grants)?,
             allow_user_messages: discord_cfg.allow_user_messages,
             allowed_role_ids,
             participated_threads: tokio::sync::Mutex::new(std::collections::HashMap::new()),

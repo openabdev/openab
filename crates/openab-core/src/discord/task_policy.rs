@@ -12,14 +12,42 @@ pub struct TaskPolicy {
 }
 
 impl TaskPolicy {
-    pub fn new(grants: Vec<TaskGrant>) -> Self {
+    pub fn new(grants: Vec<TaskGrant>) -> anyhow::Result<Self> {
+        for (i, g) in grants.iter().enumerate() {
+            for (field, id) in [
+                ("coordinator", Some(&g.coordinator)),
+                ("guild", Some(&g.guild)),
+                ("channel", Some(&g.channel)),
+                ("worker", Some(&g.worker)),
+                ("thread", g.thread.as_ref()),
+            ] {
+                if let Some(id) = id {
+                    anyhow::ensure!(
+                        id.parse::<u64>()
+                            .is_ok_and(|n| n != 0 && n.to_string() == *id),
+                        "discord.task_grants[{i}].{field} requires a canonical positive Discord ID"
+                    );
+                }
+            }
+            // Scope alone is not a request. Match the task_ingress value grammar.
+            anyhow::ensure!(
+                g.model.is_some() || g.effort.is_some(),
+                "discord.task_grants[{i}] requires model or effort"
+            );
+            for v in [&g.model, &g.effort].into_iter().flatten() {
+                anyhow::ensure!(
+                    !v.is_empty() && v.trim() == v && !v.contains(['[', ']', '\r', '\n']),
+                    "discord.task_grants[{i}] has an invalid model or effort"
+                );
+            }
+        }
         // Reject events predating this handler, including replay after restart.
         let now = chrono::Utc::now().timestamp_millis() as u64;
-        Self {
+        Ok(Self {
             grants,
             seen: Mutex::default(),
             minimum_id: timestamp_ms_to_snowflake(now + 1).get(),
-        }
+        })
     }
 
     /// Do not allow old events back in when the bounded replay window fills.
@@ -50,11 +78,16 @@ impl TaskPolicy {
             return Ok((prompt, None));
         }
         let text = prompt.trim_start();
-        let unquoted = text.trim_start_matches(['>', ' ', '\t', '\n', '\r']);
-        if unquoted != text && unquoted.starts_with("[[") && unquoted.contains("[[scope:task") {
-            return Err("quoted task");
+        let unquoted = text.trim_start_matches(['>', ' ', '\t']);
+        if unquoted != text
+            && !matches!(
+                task_ingress(unquoted.lines().next().unwrap_or_default().into(), true),
+                Ok((_, None))
+            )
+        {
+            return Err("quoted_task");
         }
-        let (body, options) = task_ingress(prompt, true)?;
+        let (body, options) = task_ingress(prompt, true).map_err(|_| "invalid_header")?;
         if options.is_some()
             && (!msg.author.bot
                 || msg.webhook_id.is_some()
@@ -69,7 +102,7 @@ impl TaskPolicy {
                 || msg.mentions[0].id != worker
                 || !msg.mentions[0].bot)
         {
-            return Err("invalid task origin or target");
+            return Err("invalid_origin_or_target");
         }
         Ok((body, options))
     }
@@ -96,9 +129,21 @@ impl TaskPolicy {
                 && g.thread == thread
                 && g.model == options.model
                 && g.effort == options.effort
-                && (g.model.is_some() || g.effort.is_some())
         }) && self.claim(msg.id.get())
     }
+}
+
+pub(super) fn reject(msg: &Message, worker: UserId, reason: &'static str) {
+    use sha2::{Digest, Sha256};
+    let tag = |id: u64| format!("{:x}", Sha256::digest(id.to_string().as_bytes()));
+    tracing::warn!(
+        correlation = %tag(msg.id.get()),
+        coordinator = %tag(msg.author.id.get()),
+        worker = %tag(worker.get()),
+        channel = %tag(msg.channel_id.get()),
+        reason,
+        "rejected Discord task"
+    );
 }
 
 /// A top-level grant covers only the thread created from this message.
@@ -134,7 +179,7 @@ mod tests {
         "#,
         )
         .unwrap();
-        let mut policy = TaskPolicy::new(config.task_grants);
+        let mut policy = TaskPolicy::new(config.task_grants).unwrap();
         policy.minimum_id = 10;
         let mut msg = Message::default();
         msg.author.bot = true;
@@ -150,11 +195,62 @@ mod tests {
     }
 
     #[test]
+    fn invalid_grants_fail_at_construction() {
+        let cases: &[fn(&mut TaskGrant)] = &[
+            |g| g.coordinator.clear(),
+            |g| g.guild = "x".into(),
+            |g| g.channel = "03".into(),
+            |g| g.worker = "0".into(),
+            |g| g.thread = Some("18446744073709551616".into()),
+            |g| g.model = Some(" m".into()),
+            |g| g.effort = Some("bad]".into()),
+            |g| {
+                g.model = None;
+                g.effort = None;
+            },
+        ];
+        for mutate in cases {
+            let mut grants = fixture().0.grants;
+            let mut bad = fixture().0.grants.remove(0);
+            mutate(&mut bad);
+            grants.push(bad);
+            assert!(TaskPolicy::new(grants).is_err());
+        }
+        for model_only in [true, false] {
+            let mut grants = fixture().0.grants;
+            if model_only {
+                grants[0].effort = None;
+            } else {
+                grants[0].model = None;
+            }
+            assert!(TaskPolicy::new(grants).is_ok());
+        }
+    }
+
+    #[test]
+    fn scope_only_is_rejected_and_later_examples_are_literal() {
+        let (p, msg, w) = fixture();
+        assert!(p.inspect(&msg, w, "[[scope:task]] run".into()).is_err());
+        assert!(p
+            .inspect(&msg, w, "> [[model:m]][[scope:task]] run".into())
+            .is_err());
+        for text in [
+            "> [[title:note]] example [[scope:task]]",
+            "> [[title:note]]\n[[scope:task]]",
+        ] {
+            assert_eq!(
+                p.inspect(&msg, w, text.into()).unwrap(),
+                (text.into(), None)
+            );
+        }
+    }
+
+    #[test]
     fn trusted_bot_alone_has_no_grant_and_preserves_legacy_input() {
         let cfg: DiscordConfig =
             toml::from_str("bot_token='dummy'\ntrusted_bot_ids=['1']").unwrap();
         let (_, msg, worker) = fixture();
-        let policy = TaskPolicy::new(cfg.task_grants);
+        let policy = TaskPolicy::new(cfg.task_grants).unwrap();
         assert!(policy.grants.is_empty());
         assert_eq!(
             policy.inspect(&msg, worker, HEADER.into()).unwrap(),
