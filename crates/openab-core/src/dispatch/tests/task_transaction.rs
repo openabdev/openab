@@ -51,6 +51,13 @@ while IFS= read -r line; do
  cancelled:prompt) result='{{"stopReason":"cancelled"}}';;
  lost:prompt) exit 1;;
  timeout:prompt) continue;;
+ workflow:prompt)
+   echo '{{"jsonrpc":"2.0","method":"_kiro/workflow/run_start","params":{{"workflowId":"wf","parentSessionId":"mock"}}}}'
+   printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$result"
+   sleep 0.05
+   echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"mock","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"late"}}}}}}}}'
+   echo '{{"jsonrpc":"2.0","method":"_kiro/workflow/run_complete","params":{{"workflowId":"wf","status":"completed"}}}}'
+   continue;;
  esac
  printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$result"
 done
@@ -66,7 +73,8 @@ done
         env: HashMap::new(),
         inherit_env: vec![],
         command_explicit: true,
-        session_new_meta: None,
+        session_new_meta: (fault == "workflow")
+            .then(|| json!({"kiro":{"settings":{"workflows":{"enabled":true}}}})),
     };
     let pool = SessionPool::new_in(cfg, 1, 60, HashMap::new(), dir.to_owned());
     AdapterRouter::new(
@@ -233,6 +241,61 @@ async fn dropped_turn_fences_an_already_waiting_borrower() {
     let pool = r.pool();
     let mut waiter = Box::pin(pool.with_connection("mock:T", |_| Box::pin(async { Ok(()) })));
     assert!(futures_util::poll!(&mut waiter).is_pending());
+    let mut usage = Box::pin(pool.get_usage("mock:T"));
+    assert!(futures_util::poll!(&mut usage).is_pending());
     drop(active);
     assert!(waiter.await.is_err());
+    let error = usage.await.err().expect("usage must be fenced");
+    assert_eq!(
+        error
+            .downcast_ref::<crate::acp::task::FenceError>()
+            .unwrap()
+            .reason,
+        "pending_recovery"
+    );
+}
+
+#[tokio::test]
+async fn workflows_reject_scoped_turn_before_any_setter_or_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = router(dir.path(), "workflow");
+    let error = turn(&r, "next", "high").await.unwrap_err();
+    assert!(error.to_string().contains("Kiro workflows enabled"));
+    assert_eq!(operations(dir.path()), "");
+    assert!(!marker(dir.path()).try_exists().unwrap());
+
+    // Only the next, ordinary borrower starts a workflow. Its first request
+    // follows initialize and session/new and receives its own late frames.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        r.pool().with_turn("mock:T", None, |conn, _| {
+            Box::pin(async move {
+                let (mut rx, id) = conn
+                    .session_prompt(vec![ContentBlock::Text {
+                        text: "ordinary".into(),
+                    }])
+                    .await?;
+                assert_eq!(id, 3);
+                assert_eq!(
+                    rx.recv().await.unwrap().method.as_deref(),
+                    Some("_kiro/workflow/run_start")
+                );
+                let reply = rx.recv().await.unwrap();
+                assert_eq!(reply.id.as_ref().and_then(|i| i.as_u64()), Some(id));
+                assert_eq!(reply.result.unwrap()["stopReason"], "end_turn");
+                let late = rx.recv().await.unwrap();
+                assert_eq!(late.params.unwrap()["update"]["content"]["text"], "late");
+                assert_eq!(
+                    rx.recv().await.unwrap().method.as_deref(),
+                    Some("_kiro/workflow/run_complete")
+                );
+                conn.prompt_done().await;
+                Ok(())
+            })
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(operations(dir.path()), "prompt");
 }

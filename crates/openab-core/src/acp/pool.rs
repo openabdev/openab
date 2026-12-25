@@ -869,6 +869,14 @@ impl SessionPool {
             + Send
             + 'static,
     {
+        // Kiro can send end_turn before its workflow finishes (see workflow_tail).
+        // Refuse the override before fencing or mutating this session.
+        if let Some(task) = task.as_ref().filter(|_| self.workflows_enabled()) {
+            warn!(correlation=%task.correlation, reason="workflows_enabled", "scoped task rejected");
+            return Err(anyhow!(
+                "scoped tasks are unavailable with Kiro workflows enabled"
+            ));
+        }
         let marker = self.task_marker(key);
         self.with_connection(key, move |conn| {
             Box::pin(super::task::run(conn, task, marker, execute))
@@ -975,10 +983,12 @@ impl SessionPool {
                 .ok_or_else(|| anyhow!("no connection for thread {}", crate::redact::redact_session_ids(thread_id)))?
         };
         let mut conn = conn.lock().await;
+        self.check_task_fence(thread_id)?;
         conn.get_usage().await
     }
 
     /// Cancel the current in-flight operation for a session.
+    /// Recovery exception: cancellation stays available even while fenced.
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
         let (stdin, session_id) = {
