@@ -80,6 +80,8 @@ The example values are adapter-specific. Use the exact IDs reported by the worke
 
 Recognition is **off by default**. An absent or empty `discord.task_grants` list leaves messages on the legacy path, where header text may reach the agent literally. There is no separate environment switch. Before testing, configure ordinary bot admission and verify the worker can receive the mention. Membership in `trusted_bot_ids` alone grants no control over settings.
 
+**Before enabling grants:** Scoped turns are refused when Kiro workflows are enabled because workflow output may arrive after `end_turn`.
+
 Append the following table after the existing Discord settings. Replace all placeholder IDs with positive decimal strings without leading zeros. Restart the worker to load the configuration.
 
 ```toml
@@ -93,7 +95,7 @@ model = "gemini-4-carbon"
 effort = "low"
 ```
 
-- One grant must match every field. Omitting `thread` permits a top-level message starting its own thread. It never grants access to every existing thread in that channel.
+- One grant must match every field. A request specifying both model and effort requires one grant containing that exact pair. Two single-option grants cannot be combined. Omitted options match only when omitted on both sides. Omitting `thread` permits a top-level message starting its own thread. It never grants access to every existing thread in that channel.
 - A nonempty valid list enables recognition. One invalid entry fails startup. Coordinator and worker must differ, as must parent and thread. Supply at least one setting. Empty, untrimmed or unrepresentable values are invalid. Local validation cannot establish that an ID exists.
 - Use a direct guild bot message mentioning only the intended worker. Webhooks, replies, forwards, quoted headers, mass or role mentions and ambiguous targets cannot authorize an override. Reaction mappings cannot initiate one either.
 - A recognized task needs a nonempty prompt. Duplicate keys, unknown keys, malformed headers, scope alone and mixing `ws` or `title` with task controls are rejected. The header is removed before dispatch. Later examples in the body remain literal. Without task scope, session rules above still apply.
@@ -101,7 +103,7 @@ effort = "low"
 
 ### Execution and verification
 
-Each task runs alone. Other turns sharing the session wait. Human model and effort controls may report busy. Reopen the menu after the turn. Other sessions can continue independently. Scoped turns are refused when Kiro workflows are enabled because workflow output may arrive after `end_turn`.
+Each task runs alone. Other turns sharing the session wait. Human model and effort controls may report busy. Reopen the menu after the turn. Other sessions can continue independently.
 
 The adapter must report both current values and support strict, idempotent setting confirmation. The worker confirms the baseline, sets and verifies the model, refreshes the effort choices, then verifies effort and the effective pair. Unsupported or unconfirmed settings never trigger a fallback prompt. After one prompt, a confirmed terminal result (including an error or cancellation) allows restoration and verification. A cancellation request alone does not establish termination.
 
@@ -109,12 +111,12 @@ Test in an isolated thread with a normal message, a scoped request, then another
 
 ### Recover a quarantined session
 
-Use one pool owner and a persistent mapping directory. Before the first setter, the worker creates `task-<session-key-sha256>.pending` beside `thread_map.json`. It records the correlation fingerprint and UTC creation time. A marker can represent a live task. Never delete it based on age. The fence covers process restarts. It does not guarantee durability after power loss.
+Use one pool owner and a persistent mapping directory. Before the first setter, the worker creates `task-<session-key-sha256>.pending` beside `thread_map.json` in the worker’s `$HOME/.openab/` by default (`/tmp/.openab/` if `HOME` is unset). It records the correlation fingerprint and UTC creation time. A marker can represent a live task. Never delete it based on age. The fence covers process restarts. It does not guarantee durability after power loss.
 
 Uncertain termination, connection loss or failed restoration can leave the fence in place. Prompt and usage requests are blocked, menus withhold settings and cancellation remains available. Match the marker filename and correlation to the audit reason.
 
-1. Stop the worker and prevent automatic restart.
-2. Confirm the old agent session has terminated and has been reset or discarded. Restarting the worker alone is insufficient. If uncertain, keep the marker and investigate.
+1. Pause incoming work. While the worker is running, use Discord `/reset` in the affected thread. It drops buffered messages, cancels the turn, clears the workspace association and removes the resumable session mapping. Look for “Session reset” or the worker’s `session reset` log. The internal `SessionPool::discard_session` rollback path also removes the mapping but preserves the workspace. Neither operation clears the fence.
+2. Stop the worker and prevent automatic restart. Check the process supervisor for termination of the old ACP child and verify that `thread_map.json` no longer contains the affected `discord:<thread-id>` key. A reset acknowledgment can precede process exit. If the worker was already stopped, verify prior reset or discard using the logs and mapping. A restart or “No active session” alone is insufficient. If any check is inconclusive, leave the marker in place and investigate.
 3. Remove only the matching marker from the mapping directory. Never clear all pending files.
 4. Restart the worker and verify normal settings with an ordinary message before resuming tasks.
 

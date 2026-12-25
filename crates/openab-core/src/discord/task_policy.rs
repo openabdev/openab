@@ -406,61 +406,98 @@ mod tests {
     }
 
     #[test]
-    fn authorization_audit_correlates_allow_and_replay_without_raw_values() {
-        let (mut policy, mut msg, worker) = fixture();
-        msg.content = "private-fixture-body".into();
-        msg.id = MessageId::new(987654321);
-        policy.grants[0].effort = Some("private-effort".into());
-        let (_, options) = policy
-            .inspect(&msg, worker, HEADER.replace("low", "private-effort"))
-            .unwrap();
+    fn authorization_audit_helper_fingerprints_allow_and_replay_fields() {
+        use sha2::{Digest, Sha256};
+        // Synthetic snowflakes. This checks the helper's output, not gateway wiring.
+        let id = |suffix: u64| 10_u64.pow(17) + suffix;
+        let (_, mut msg, _) = fixture();
+        msg.author.id = UserId::new(id(1));
+        msg.guild_id = Some(GuildId::new(id(2)));
+        msg.channel_id = ChannelId::new(id(4));
+        let worker = UserId::new(id(5));
+        msg.mentions[0].id = worker;
+        msg.id = MessageId::new(id(6));
+        let model = "fixture-private-model";
+        let effort = "fixture-private-effort";
+        msg.content =
+            format!("[[scope:task]][[model:{model}]][[effort:{effort}]] private-fixture-body");
+        let mut policy = TaskPolicy::new(vec![TaskGrant {
+            coordinator: id(1).to_string(),
+            guild: id(2).to_string(),
+            channel: id(3).to_string(),
+            thread: Some(id(4).to_string()),
+            worker: worker.to_string(),
+            model: Some(model.into()),
+            effort: Some(effort.into()),
+        }])
+        .unwrap();
+        policy.minimum_id = 0;
+        let (_, options) = policy.inspect(&msg, worker, msg.content.clone()).unwrap();
         let options = options.unwrap();
+        let route = ChannelRef {
+            platform: "discord".into(),
+            channel_id: id(4).to_string(),
+            parent_id: Some(id(3).to_string()),
+            thread_id: None,
+            origin_event_id: None,
+        };
         let file = tempfile::NamedTempFile::new().unwrap();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(Mutex::new(file.reopen().unwrap()))
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
-        for expected in [true, false] {
-            let allowed = policy.authorize(&msg, worker, Some(3), &options);
-            assert_eq!(allowed, expected);
-            audit(
-                &msg,
-                worker,
-                None,
-                Some(&options),
-                if allowed {
-                    "allowed"
-                } else {
-                    "denied_or_replayed"
-                },
-            );
-        }
+        tracing::subscriber::with_default(subscriber, || {
+            for (decision, expected) in [("allowed", true), ("denied_or_replayed", false)] {
+                assert_eq!(
+                    policy.authorize(&msg, worker, Some(id(3)), &options),
+                    expected
+                );
+                audit(
+                    &msg,
+                    worker,
+                    expected.then_some(&route),
+                    Some(&options),
+                    decision,
+                );
+            }
+        });
         let logs = std::fs::read_to_string(file.path()).unwrap();
-        let correlation = crate::acp::task::tag(&msg.id.to_string());
-        for decision in ["allowed", "denied_or_replayed"] {
-            assert!(logs
-                .lines()
-                .any(|line| line.contains(decision) && line.contains(&correlation)));
-        }
-        for field in [
-            "coordinator",
-            "worker",
-            "channel",
-            "session",
-            "model",
-            "effort",
-        ] {
-            assert!(logs.contains(&format!("{field}=")));
-        }
-        for raw in [
-            "private-fixture-body",
-            "987654321",
-            "private-effort",
-            "[[scope:",
-        ] {
-            assert!(!logs.contains(raw));
+        let events: Vec<_> = logs
+            .lines()
+            .filter(|l| l.contains("task authorization"))
+            .collect();
+        assert_eq!(events.len(), 2);
+        for (line, decision) in events.into_iter().zip(["allowed", "denied_or_replayed"]) {
+            assert!(line.contains(&format!("authorization=\"{decision}\"")));
+            for (field, raw) in [
+                ("correlation", msg.id.to_string()),
+                ("coordinator", msg.author.id.to_string()),
+                ("worker", worker.to_string()),
+                ("channel", msg.channel_id.to_string()),
+                ("session", format!("discord:{}", msg.channel_id)),
+                ("model", model.to_owned()),
+                ("effort", effort.to_owned()),
+            ] {
+                let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+                let value = if matches!(field, "model" | "effort") {
+                    format!("Some(\"{digest}\")")
+                } else {
+                    digest
+                };
+                assert!(
+                    line.contains(&format!("{field}={value}")),
+                    "missing {field} fingerprint"
+                );
+                assert!(!line.contains(&raw), "raw {field}");
+            }
+            for raw in [
+                "private-fixture-body",
+                "[[scope:",
+                &id(2).to_string(),
+                &id(3).to_string(),
+            ] {
+                assert!(!line.contains(raw));
+            }
         }
     }
 }

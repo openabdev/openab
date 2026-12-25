@@ -1,5 +1,5 @@
 //! Exercise the real dispatcher target, pool, strict setters and stream reader.
-//! The child records only fixed labels, never prompt contents.
+//! Only the envelope fixture captures its synthetic prompt in a temporary directory.
 use super::*;
 use crate::acp::SessionPool;
 use crate::config::AgentConfig;
@@ -24,10 +24,6 @@ fn router(dir: &Path, fault: &str) -> AdapterRouter {
     if fault == "missing" {
         baseline["configOptions"] = json!([]);
     }
-    let expected = json!([
-        {"type":"text","text":format!("<sender_context>\n{}\n</sender_context>", make_msg("", 1).sender_json)},
-        {"type":"text","text":"fixture-body [[model:literal]]"}
-    ]);
     let script = format!(
         r#"
 fault='{fault}'
@@ -45,10 +41,7 @@ while IFS= read -r line; do
  *) op=unexpected; result='{{}}';;
  esac
  if [ "$fault:$op" = "envelope:prompt" ]; then
-   case "$line" in
-     *'"prompt":{expected}'*) ;;
-     *) op=wrong_envelope;;
-   esac
+   printf '%s' "$line" > synthetic-request.json
  fi
  echo "$op" >> operations
  id=$((id + 1))
@@ -320,7 +313,6 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
         .with_writer(Mutex::new(file.reopen().unwrap()))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    tracing::callsite::rebuild_interest_cache();
 
     let (body, options) = crate::directives::task_ingress(
         "[[scope:task]][[model:next]][[effort:high]] fixture-body [[model:literal]]".into(),
@@ -338,6 +330,14 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
         operations(dir.path()),
         "baseline apply effort prompt restore baseline"
     );
+    let expected = json!([
+        {"type":"text","text":format!("<sender_context>\n{}\n</sender_context>", make_msg("", 1).sender_json)},
+        {"type":"text","text":"fixture-body [[model:literal]]"}
+    ]);
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("synthetic-request.json")).unwrap())
+            .unwrap();
+    assert_eq!(request["params"]["prompt"], expected);
     let logs = std::fs::read_to_string(file.path()).unwrap();
     let events: Vec<_> = logs
         .lines()
@@ -356,6 +356,14 @@ async fn stripped_task_reaches_acp_once_with_correlated_audit() {
             "missing {stage}"
         );
     }
+    assert!(events.iter().any(|l| l.contains("execute=Stopped")
+        && l.contains("delivered=true")
+        && l.contains(&correlation)));
+    let model = crate::acp::task::tag("next");
+    let effort = crate::acp::task::tag("high");
+    assert!(events.iter().any(|l| l.contains("apply=\"verified\"")
+        && l.contains(&format!("model={model}"))
+        && l.contains(&format!("effort={effort}"))));
     for raw in ["fixture-body", "[[model:", "next", "high"] {
         assert!(events.iter().all(|l| !l.contains(raw)));
     }
