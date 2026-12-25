@@ -688,12 +688,16 @@ async fn consumer_loop(
         if first.task_options.is_some() {
             let key = Dispatcher::session_key(&thread_channel);
             let correlation = crate::acp::task::tag(&first.trigger_msg.message_id);
-            if target
+            if let Err(error) = target
                 .dispatch_task(&key, &thread_channel, &adapter, first)
                 .await
-                .is_err()
             {
-                error!(%correlation, "isolated task dispatch failed");
+                // Never log arbitrary adapter errors: they can contain prompt content.
+                if let Some(fence) = error.downcast_ref::<crate::acp::task::FenceError>() {
+                    error!(%correlation, marker=%fence.marker, reason=fence.reason, %fence, "isolated task blocked");
+                } else {
+                    error!(%correlation, "isolated task dispatch failed");
+                }
                 let _ = adapter
                     .send_message(
                         &thread_channel,

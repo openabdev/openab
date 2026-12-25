@@ -92,6 +92,10 @@ async fn turn(router: &AdapterRouter, model: &str, effort: &str) -> Result<()> {
         .await
 }
 
+fn marker(dir: &Path) -> std::path::PathBuf {
+    dir.join(format!("task-{}.pending", crate::acp::task::tag("mock:T")))
+}
+
 fn operations(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("operations"))
         .unwrap_or_default()
@@ -167,6 +171,7 @@ async fn one_prompt_then_verified_restore_even_on_terminal_error_or_cancel() {
             operations(dir.path()),
             "baseline apply effort prompt restore baseline"
         );
+        assert!(!marker(dir.path()).try_exists().unwrap(), "{fault}");
         let options = r.pool().get_config_options("mock:T").await;
         assert_eq!(options[0].current_value, "base");
         assert_eq!(options[1].current_value, "medium");
@@ -178,7 +183,22 @@ async fn uncertain_or_failed_restore_blocks_queued_and_restarted_sessions() {
     for fault in ["lost", "timeout", "failed_restore"] {
         let dir = tempfile::tempdir().unwrap();
         let r = router(dir.path(), fault);
-        assert!(turn(&r, "next", "high").await.is_err(), "{fault}");
+        let error = turn(&r, "next", "high").await.unwrap_err();
+        let fence = error
+            .downcast_ref::<crate::acp::task::FenceError>()
+            .unwrap();
+        let path = marker(dir.path());
+        assert_eq!(path.file_name().unwrap(), fence.marker.as_str());
+        if fault == "failed_restore" {
+            assert_eq!(fence.reason, "restore_failed");
+        }
+        let record = std::fs::read_to_string(&path).unwrap();
+        let (id, time) = record.trim().split_once(" created_at=").unwrap();
+        assert_eq!(
+            id,
+            format!("correlation={}", crate::acp::task::tag("m-test"))
+        );
+        chrono::DateTime::parse_from_rfc3339(time).unwrap();
         let before = operations(dir.path());
         assert_eq!(before.matches("prompt").count(), 1);
         assert!(r
@@ -189,7 +209,10 @@ async fn uncertain_or_failed_restore_blocks_queued_and_restarted_sessions() {
         assert!(r.pool().get_config_options("mock:T").await.is_empty());
         drop(r);
         let r = router(dir.path(), "success");
-        assert!(turn(&r, "next", "high").await.is_err());
+        let error = turn(&r, "next", "high").await.unwrap_err().to_string();
+        assert!(error.contains("pending_recovery"));
+        assert!(error.contains(&fence.marker));
+        assert!(error.contains("reset or discarded"));
         assert_eq!(operations(dir.path()), before);
     }
 }

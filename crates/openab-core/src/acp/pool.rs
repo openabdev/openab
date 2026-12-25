@@ -456,8 +456,12 @@ impl SessionPool {
     }
 
     fn check_task_fence(&self, key: &str) -> Result<()> {
-        if self.task_marker(key).try_exists()? {
-            return Err(anyhow!("Session quarantined pending operator recovery"));
+        let marker = self.task_marker(key);
+        if marker
+            .try_exists()
+            .map_err(|_| super::task::FenceError::new(&marker, "marker_check_failed"))?
+        {
+            return Err(super::task::FenceError::new(&marker, "pending_recovery").into());
         }
         Ok(())
     }
@@ -930,7 +934,9 @@ impl SessionPool {
         };
         drop(state);
         let conn = conn.lock().await;
-        if self.check_task_fence(thread_id).is_err() {
+        // Hide temporary choices from menus while making the block visible to operators.
+        if let Err(error) = self.check_task_fence(thread_id) {
+            warn!(%error, "session options withheld");
             return Vec::new();
         }
         conn.config_options.clone()

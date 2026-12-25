@@ -5,7 +5,8 @@ use crate::directives::TaskOptions;
 use anyhow::{anyhow, ensure, Result};
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 pub(crate) fn tag(value: &str) -> String {
@@ -99,8 +100,45 @@ async fn strict(conn: &mut AcpConnection, id: &str, value: &str) -> Result<()> {
     verify_config_option_applied(&report, id, value).map_err(|_| anyhow!("setting not confirmed"))
 }
 
-// Created before the first setter. Drop, including future cancellation, leaves
-// the marker in place. Never auto-resume a potentially contaminated session.
+#[derive(Debug)]
+pub(crate) struct FenceError {
+    pub marker: String,
+    pub reason: &'static str,
+}
+
+impl FenceError {
+    pub(super) fn new(path: &Path, reason: &'static str) -> Self {
+        Self {
+            marker: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for FenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Task session blocked (reason={}, marker={}). \
+             Requires one pool owner and a persistent mapping directory. \
+             Stop the worker, confirm the old session terminated and was reset or discarded, \
+             then remove only this marker. Restart alone is unsafe.",
+            self.reason, self.marker
+        )
+    }
+}
+
+impl std::error::Error for FenceError {}
+
+/// Created before the first setter. Drop leaves the marker for manual recovery.
+/// Requires one pool owner and a persistent mapping directory. This covers
+/// process restarts only, not power loss (the directory is not synced).
+/// Stop the worker, confirm the old session terminated and was reset or
+/// discarded, then remove only this marker. A restart alone is insufficient.
 struct Fence {
     path: PathBuf,
     correlation: String,
@@ -109,7 +147,7 @@ struct Fence {
 impl Drop for Fence {
     fn drop(&mut self) {
         if self.armed {
-            warn!(correlation=%self.correlation, outcome="quarantine", "task transaction");
+            warn!(correlation=%self.correlation, marker=%self.path.file_name().unwrap_or_default().to_string_lossy(), outcome="quarantine", "task transaction");
         }
     }
 }
@@ -160,21 +198,30 @@ where
         );
     }
 
-    let file =
-        std::fs::File::create_new(&path).map_err(|_| anyhow!("cannot fence task session"))?;
+    let mut file = std::fs::File::create_new(&path)
+        .map_err(|_| FenceError::new(&path, "marker_create_failed"))?;
     let mut fence = Fence {
         path,
         correlation: correlation.clone(),
         armed: true,
     };
-    file.sync_all()?;
+    let blocked = |reason| FenceError::new(&fence.path, reason);
+    writeln!(
+        file,
+        "correlation={correlation} created_at={}",
+        chrono::Utc::now().to_rfc3339()
+    )
+    .and_then(|_| file.sync_all())
+    .map_err(|_| blocked("marker_write_failed"))?;
     drop(file);
     // Confirm both values via a no-change strict write. A synthesized cache
     // or a partial response must never be treated as an authoritative snapshot.
-    strict(conn, &effort_id, &baseline.effort).await?;
+    strict(conn, &effort_id, &baseline.effort)
+        .await
+        .map_err(|_| blocked("baseline_unconfirmed"))?;
     ensure!(
-        Settings::read(&conn.config_options)? == baseline,
-        "baseline changed"
+        Settings::read(&conn.config_options).ok().as_ref() == Some(&baseline),
+        blocked("baseline_changed")
     );
     info!(%correlation,stage="baseline_verified","task transaction");
     let outcome = match requested.apply(conn, &model_id).await {
@@ -184,7 +231,7 @@ where
             info!(%correlation,execute=?terminal,delivered=result.is_ok(),"task transaction");
             ensure!(
                 terminal != Completion::Unknown && conn.alive(),
-                "task termination unconfirmed"
+                blocked("termination_unconfirmed")
             );
             result
         }
@@ -192,17 +239,17 @@ where
             warn!(%correlation,apply="failed",execute="skipped","task transaction");
             ensure!(
                 conn.reported_config || error.is::<super::connection::RpcRejection>(),
-                "unconfirmed setter termination"
+                blocked("setter_unconfirmed")
             );
             Err(anyhow!("task configuration rejected"))
         }
     };
-    ensure!(conn.alive(), "task connection lost");
+    ensure!(conn.alive(), blocked("connection_lost"));
     if baseline.apply(conn, &model_id).await.is_err() || !conn.alive() {
         warn!(%correlation,restore="failed","task transaction");
-        return Err(anyhow!("task baseline restoration failed"));
+        return Err(blocked("restore_failed").into());
     }
-    std::fs::remove_file(&fence.path)?;
+    std::fs::remove_file(&fence.path).map_err(|_| blocked("marker_remove_failed"))?;
     fence.armed = false;
     info!(%correlation,restore="verified","task transaction");
     outcome?;
