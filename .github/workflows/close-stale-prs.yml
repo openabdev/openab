@@ -39,6 +39,33 @@ jobs:
               return { headSha, closeAt };
             }
 
+            async function resetClosingSoon(prNumber, reason) {
+              // Live re-read before removing closing-soon so we never mutate a closed PR,
+              // one that already lost closing-soon, or one carrying no-auto-close.
+              const { data: current } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: prNumber
+              });
+              if (current.state !== 'open') {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open (state=${current.state})`);
+                return;
+              }
+              if (current.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label present`);
+                return;
+              }
+              if (!current.labels.some(l => l.name === label)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
+                return;
+              }
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: prNumber,
+                name: label
+              }).catch(() => {});
+              console.log(`Reset PR #${prNumber} — ${reason}; removed ${label} so it re-enters the stale cycle with a fresh marker`);
+            }
+
             const prs = await github.paginate(github.rest.pulls.list, {
               ...context.repo,
               state: 'open',
@@ -117,7 +144,7 @@ jobs:
 
               const headShaChanged = Boolean(marker.headSha && pr.head.sha !== marker.headSha);
               if (headShaChanged) {
-                console.log(`Skipping PR #${pr.number} — head SHA moved (${marker.headSha} -> ${pr.head.sha})`);
+                await resetClosingSoon(pr.number, `head SHA moved (${marker.headSha} -> ${pr.head.sha})`);
                 continue;
               }
 
@@ -166,7 +193,12 @@ jobs:
                 continue;
               }
               if (fresh.head.sha !== pr.head.sha || (marker.headSha && fresh.head.sha !== marker.headSha)) {
-                console.log(`Skipping PR #${pr.number} — head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha})`);
+                await github.rest.issues.removeLabel({
+                  ...context.repo,
+                  issue_number: pr.number,
+                  name: label
+                }).catch(() => {});
+                console.log(`Reset PR #${pr.number} — head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha}); removed ${label} so it re-enters the stale cycle with a fresh marker`);
                 continue;
               }
 
