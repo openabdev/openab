@@ -19,6 +19,8 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
+            // Label matching is intentionally case-sensitive to match repo-wide workflow
+            // conventions (GitHub preserves exact creation case for `no-auto-close` and `closing-soon`).
             const EXEMPT_LABEL = 'no-auto-close';
             const staleHours = 48;
             const MARKER_RE = /<!--\s*openab-stale-contributor-check\b([^>]*)-->/;
@@ -146,7 +148,7 @@ jobs:
               }
 
               // Live re-read right before mutating to avoid closing a PR that was closed,
-              // had closing-soon removed, or gained no-auto-close since the initial pulls.list.
+              // had closing-soon removed, gained no-auto-close, or received a push since pulls.list.
               const { data: fresh } = await github.rest.pulls.get({
                 ...context.repo,
                 pull_number: pr.number
@@ -161,6 +163,10 @@ jobs:
               }
               if (fresh.labels.some(l => l.name === EXEMPT_LABEL)) {
                 console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label added before close`);
+                continue;
+              }
+              if (fresh.head.sha !== pr.head.sha || (marker.headSha && fresh.head.sha !== marker.headSha)) {
+                console.log(`Skipping PR #${pr.number} — head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha})`);
                 continue;
               }
 
