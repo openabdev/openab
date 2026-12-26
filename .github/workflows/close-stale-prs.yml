@@ -145,6 +145,25 @@ jobs:
                 }
               }
 
+              // Live re-read right before mutating to avoid closing a PR that was closed,
+              // had closing-soon removed, or gained no-auto-close since the initial pulls.list.
+              const { data: fresh } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: pr.number
+              });
+              if (fresh.state !== 'open') {
+                console.log(`Skipping PR #${pr.number} — no longer open (state=${fresh.state})`);
+                continue;
+              }
+              if (!fresh.labels.some(l => l.name === label)) {
+                console.log(`Skipping PR #${pr.number} — ${label} label removed before close`);
+                continue;
+              }
+              if (fresh.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label added before close`);
+                continue;
+              }
+
               const msg = [
                 `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label past its deadline (${closeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC) without an update.`,
                 '',
