@@ -20,6 +20,7 @@ jobs:
           script: |
             const CONTRIBUTOR = 'pending-contributor';
             const CLOSING = 'closing-soon';
+            const EXEMPT_LABEL = 'no-auto-close';
             const STALE_DAYS = 1;
             const CLOSING_HOURS = 48;
             const cutoff = new Date(Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000);
@@ -32,6 +33,10 @@ jobs:
 
             for (const pr of prs) {
               const labels = pr.labels.map(l => l.name);
+              if (labels.includes(EXEMPT_LABEL)) {
+                console.log(`#${pr.number} — ${EXEMPT_LABEL}, skipping`);
+                continue;
+              }
               if (!labels.includes(CONTRIBUTOR)) continue;
               if (labels.includes(CLOSING)) continue;
 

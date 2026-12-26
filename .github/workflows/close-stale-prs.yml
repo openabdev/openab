@@ -19,6 +19,7 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
+            const EXEMPT_LABEL = 'no-auto-close';
             const staleHours = 48;
             const MARKER_RE = /<!--\s*openab-stale-contributor-check\b([^>]*)-->/;
             const MARKER_LOOKBACK_MS = 10 * 60 * 1000;
@@ -43,6 +44,10 @@ jobs:
             });
 
             for (const pr of prs) {
+              if (pr.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label present`);
+                continue;
+              }
               if (!pr.labels.some(l => l.name === label)) continue;
 
               // Find when closing-soon was added (paginated)
@@ -138,6 +143,25 @@ jobs:
                   console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()} (no-marker fallback)`);
                   continue;
                 }
+              }
+
+              // Live re-read right before mutating to avoid closing a PR that was closed,
+              // had closing-soon removed, or gained no-auto-close since the initial pulls.list.
+              const { data: fresh } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: pr.number
+              });
+              if (fresh.state !== 'open') {
+                console.log(`Skipping PR #${pr.number} — no longer open (state=${fresh.state})`);
+                continue;
+              }
+              if (!fresh.labels.some(l => l.name === label)) {
+                console.log(`Skipping PR #${pr.number} — ${label} label removed before close`);
+                continue;
+              }
+              if (fresh.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label added before close`);
+                continue;
               }
 
               const msg = [
