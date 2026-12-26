@@ -59,6 +59,10 @@ jobs:
             // Defense-in-depth reset: pending-maintainer.yml is the primary path for clearing
             // closing-soon on author activity, but close-stale-prs.yml also invokes this on every
             // activity early-return so a stalled pending-maintainer run cannot leave an active PR stuck.
+            // Cross-file invariant: both workflows share the label names (closing-soon,
+            // pending-contributor, no-auto-close), but this closer intentionally refreshes or restores
+            // pending-contributor BEFORE removing closing-soon (the opposite order of
+            // pending-maintainer.yml) and aborts if addLabels fails so a PR never drops both labels.
             async function resetClosingSoon(prNumber, reason, prefetchedPr = null) {
               // Live re-read (unless caller just fetched fresh) before mutating labels so we never
               // touch a closed PR, one that already lost closing-soon, or one carrying no-auto-close.
@@ -78,57 +82,67 @@ jobs:
                 console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
                 return;
               }
-              // Refresh pending-contributor before removing closing-soon (mirroring pending-maintainer.yml)
-              // so stale-contributor.yml grants a fresh 24h window before re-warning.
-              // Remove-then-add is required so GitHub emits a new `labeled` event timestamp
-              // (addLabels on an already-present label is a no-op).
+              // Refresh (if present) or restore (if absent, e.g. after a prior addLabels failure)
+              // pending-contributor before removing closing-soon so stale-contributor.yml grants
+              // a fresh 24h window before re-warning. Unlike pending-maintainer.yml (which removes
+              // closing-soon first and then refreshes), this closer ensures pending-contributor is
+              // present before touching closing-soon. Remove-then-add is required when present so
+              // GitHub emits a new `labeled` event timestamp (addLabels on an existing label is a no-op).
               let refreshedContributor = false;
-              const attemptedContributorRefresh = current.labels.some(l => l.name === CONTRIBUTOR_LABEL);
-              if (attemptedContributorRefresh) {
-                const removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
-                if (removedContributor) {
-                  try {
-                    await github.rest.issues.addLabels({
-                      ...context.repo,
-                      issue_number: prNumber,
-                      labels: [CONTRIBUTOR_LABEL]
-                    });
-                    refreshedContributor = true;
-                  } catch (addErr) {
-                    const detail = addErr?.message || String(addErr);
-                    core.error(
-                      `PR #${prNumber}: removed ${CONTRIBUTOR_LABEL} to refresh its clock, ` +
-                      `but failed to re-add it — manual check needed (${detail})`
-                    );
-                    throw addErr;
-                  }
-                }
-                // Re-read after the pending-contributor write(s) and before removing closing-soon
-                // so we never mutate closing-soon if the PR closed, gained no-auto-close, or lost
-                // closing-soon during the refresh window.
-                const { data: rechecked } = await github.rest.pulls.get({
+              let restoredContributor = false;
+              const hasContributor = current.labels.some(l => l.name === CONTRIBUTOR_LABEL);
+              let removedContributor = false;
+              if (hasContributor) {
+                removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
+              }
+              try {
+                await github.rest.issues.addLabels({
                   ...context.repo,
-                  pull_number: prNumber
+                  issue_number: prNumber,
+                  labels: [CONTRIBUTOR_LABEL]
                 });
-                if (rechecked.state !== 'open') {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open after refreshing ${CONTRIBUTOR_LABEL} (state=${rechecked.state})`);
-                  return;
+                if (removedContributor) {
+                  refreshedContributor = true;
+                } else {
+                  restoredContributor = true;
                 }
-                if (rechecked.labels.some(l => l.name === EXEMPT_LABEL)) {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label added while refreshing ${CONTRIBUTOR_LABEL}`);
-                  return;
-                }
-                if (!rechecked.labels.some(l => l.name === label)) {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed while refreshing ${CONTRIBUTOR_LABEL}`);
-                  return;
-                }
+              } catch (addErr) {
+                const detail = addErr?.message || String(addErr);
+                const stateDesc = removedContributor
+                  ? `removed ${CONTRIBUTOR_LABEL} to refresh its clock, but failed to re-add it`
+                  : `${CONTRIBUTOR_LABEL} was absent while resetting ${label}, and failed to restore it`;
+                core.error(`PR #${prNumber}: ${stateDesc} — manual check needed (${detail})`);
+                throw addErr;
+              }
+              // Re-read after the pending-contributor write(s) and before removing closing-soon
+              // so we never mutate closing-soon if the PR closed, gained no-auto-close, or lost
+              // closing-soon during the refresh/restore window.
+              const { data: rechecked } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: prNumber
+              });
+              if (rechecked.state !== 'open') {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open after refreshing ${CONTRIBUTOR_LABEL} (state=${rechecked.state})`);
+                return;
+              }
+              if (rechecked.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label added while refreshing ${CONTRIBUTOR_LABEL}`);
+                return;
+              }
+              if (!rechecked.labels.some(l => l.name === label)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed while refreshing ${CONTRIBUTOR_LABEL}`);
+                return;
               }
               const removedClosingSoon = await removeLabelIfPresent(prNumber, label);
               if (!removedClosingSoon) {
                 console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
                 return;
               }
-              const clockNote = refreshedContributor ? `refreshed ${CONTRIBUTOR_LABEL} clock and ` : '';
+              const clockNote = refreshedContributor
+                ? `refreshed ${CONTRIBUTOR_LABEL} clock and `
+                : restoredContributor
+                  ? `restored ${CONTRIBUTOR_LABEL} clock and `
+                  : '';
               console.log(`Reset PR #${prNumber} — ${reason}; ${clockNote}removed ${label} so it re-enters the stale cycle with a fresh marker and clock`);
             }
 
