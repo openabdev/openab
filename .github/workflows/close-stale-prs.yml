@@ -78,7 +78,8 @@ jobs:
               // Refresh pending-contributor before removing closing-soon (mirroring pending-maintainer.yml)
               // so stale-contributor.yml grants a fresh 24h window before re-warning.
               let refreshedContributor = false;
-              if (current.labels.some(l => l.name === CONTRIBUTOR_LABEL)) {
+              const attemptedContributorRefresh = current.labels.some(l => l.name === CONTRIBUTOR_LABEL);
+              if (attemptedContributorRefresh) {
                 const removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
                 if (removedContributor) {
                   await github.rest.issues.addLabels({
@@ -87,6 +88,25 @@ jobs:
                     labels: [CONTRIBUTOR_LABEL]
                   });
                   refreshedContributor = true;
+                }
+                // Re-read after the pending-contributor write(s) and before removing closing-soon
+                // so we never mutate closing-soon if the PR closed, gained no-auto-close, or lost
+                // closing-soon during the refresh window.
+                const { data: rechecked } = await github.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: prNumber
+                });
+                if (rechecked.state !== 'open') {
+                  console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open after refreshing ${CONTRIBUTOR_LABEL} (state=${rechecked.state})`);
+                  return;
+                }
+                if (rechecked.labels.some(l => l.name === EXEMPT_LABEL)) {
+                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label added while refreshing ${CONTRIBUTOR_LABEL}`);
+                  return;
+                }
+                if (!rechecked.labels.some(l => l.name === label)) {
+                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed while refreshing ${CONTRIBUTOR_LABEL}`);
+                  return;
                 }
               }
               const removedClosingSoon = await removeLabelIfPresent(prNumber, label);
