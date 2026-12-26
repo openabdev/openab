@@ -1806,18 +1806,15 @@ async fn handle_message(
 
     let conv_id = thread_channel.conversation_id();
     let thread_key = dispatcher.key("slack", &conv_id, &sender.sender_id);
-    let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-    let buf_msg = crate::dispatch::BufferedMessage {
+    let mut buf_msg = crate::dispatch::BufferedMessage::new(
         sender_json,
-        sender_name: sender.sender_name.clone(),
+        sender.sender_name.clone(),
         prompt,
         extra_blocks,
         trigger_msg,
-        arrived_at: std::time::Instant::now(),
-        estimated_tokens,
-        other_bot_present,
-        recipient: stream_recipient,
-    };
+    );
+    buf_msg.other_bot_present = other_bot_present;
+    buf_msg.recipient = stream_recipient;
     if let Err(e) = dispatcher
         .submit(thread_key, thread_channel, adapter_dyn, buf_msg)
         .await

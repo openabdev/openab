@@ -153,11 +153,137 @@ pub fn resolve_workspace(
     Ok(canonical_target)
 }
 
+/// Requested options only. Parsing grants no authority to execute a task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskOptions {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Inspect one leading header before batching. Never rewrite a legacy prompt.
+/// Keep duplicate information here: SessionMetadata.raw intentionally loses it.
+#[cfg(any(feature = "discord", test))]
+pub(crate) fn task_ingress(
+    input: String,
+    enabled: bool,
+) -> Result<(String, Option<TaskOptions>), &'static str> {
+    if !enabled || !input.trim_start().starts_with("[[") {
+        return Ok((input, None));
+    }
+    let mut rest = input.trim_start();
+    let mut scope_seen = false;
+    let mut task = TaskOptions::default();
+    let mut invalid = false;
+    let mut requested = false;
+    while rest.starts_with("[[") {
+        let Some(caps) = DIRECTIVE_RE.captures(rest) else {
+            if requested || rest.starts_with("[[scope:task") || rest.contains("[[scope:task]]") {
+                return Err("Malformed task directive");
+            }
+            return Ok((input, None));
+        };
+        let value = caps[2].trim();
+        invalid |= value.is_empty() || value.contains(['[', '\r', '\n']);
+        match &caps[1] {
+            "scope" => {
+                requested |= value == "task";
+                invalid |= scope_seen;
+                scope_seen = true;
+            }
+            "model" => invalid |= task.model.replace(value.to_owned()).is_some(),
+            "effort" => invalid |= task.effort.replace(value.to_owned()).is_some(),
+            _ => invalid = true,
+        }
+        rest = rest[caps.get(0).unwrap().end()..].trim_start();
+    }
+    if !requested {
+        return Ok((input, None));
+    }
+    if invalid
+        || (task.model.is_none() && task.effort.is_none())
+        || rest.is_empty()
+        || rest.starts_with(']')
+    {
+        return Err("Invalid task header or missing prompt");
+    }
+    Ok((rest.to_owned(), Some(task)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+    #[test]
+    fn task_ingress_preserves_disabled_and_legacy_messages() {
+        let header = "[[scope:task]][[model:m]] body";
+        assert_eq!(
+            task_ingress(header.into(), false).unwrap(),
+            (header.into(), None)
+        );
+        for text in [
+            "  ordinary  ",
+            "[[ws:@repo]][[title:A]][[title:B]] body",
+            "[[scope:session]][[model:m]] body",
+            "[[effort:low]] body",
+            "> [[scope:task]]",
+            "example [[scope:task]]",
+        ] {
+            assert_eq!(
+                task_ingress(text.into(), true).unwrap(),
+                (text.into(), None)
+            );
+        }
+        assert_eq!(
+            parse_directives("[[title:A]][[title:B]] body")
+                .metadata
+                .title
+                .as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn task_ingress_strips_each_arrival_independently() {
+        for (header, model, effort) in [
+            ("[[scope:task]][[model:m]]", Some("m"), None),
+            ("[[effort:low]] [[scope:task]]", None, Some("low")),
+            (
+                "[[scope:task]]\r\n[[model:m]]\n[[effort:low]]",
+                Some("m"),
+                Some("low"),
+            ),
+        ] {
+            let (body, options) =
+                task_ingress(format!("  {header}\n\nrun [[title:literal]]"), true).unwrap();
+            assert_eq!(body, "run [[title:literal]]");
+            let options = options.unwrap();
+            assert_eq!(options.model.as_deref(), model);
+            assert_eq!(options.effort.as_deref(), effort);
+        }
+    }
+
+    #[test]
+    fn task_ingress_rejects_ambiguous_or_incomplete_requests() {
+        for text in [
+            "[[scope:task]] body",
+            "[[scope:task]][[model:m]]  ",
+            "[[scope:task]][[model: ]] body",
+            "[[scope:task]][[effort:]] body",
+            "[[scope:task]][[model:m]][[ws:x]] body",
+            "[[title:x]][[scope:task]][[model:m]] body",
+            "[[scope:task]][[model:m]][[other:x]] body",
+            "[[scope:task]][[model:m]][[model:m]] body",
+            "[[scope:task]][[effort:a]][[effort:b]] body",
+            "[[scope:task]][[scope:session]][[model:m]] body",
+            "[[scope:task]][[model:m]][[effort:broken",
+            "[[scope:task",
+            "[[bad-key:x]][[scope:task]][[model:m]] body",
+            "[[scope:task]][[model:m]]][[effort:e]] body",
+        ] {
+            assert!(task_ingress(text.into(), true).is_err(), "{text}");
+        }
+    }
 
     #[test]
     fn parse_basic_directives() {

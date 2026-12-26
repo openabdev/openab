@@ -1,3 +1,6 @@
+mod task_policy;
+pub use task_policy::TaskPolicy;
+
 use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
@@ -239,6 +242,7 @@ pub struct Handler {
     pub filestore: Option<Arc<crate::filestore::Filestore>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    pub task_policy: TaskPolicy,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -561,6 +565,16 @@ impl EventHandler for Handler {
             }
         };
 
+        // Inspect before either ambient path can consume a control request.
+        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        let (prompt, task_options) = match self.task_policy.inspect(&msg, bot_id, prompt) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                task_policy::audit(&msg, bot_id, None, None, reason);
+                return;
+            }
+        };
+
         // Check if message is in an ambient context (resolved early so bot
         // messages destined for ambient can bypass discord-level bot gating).
         let in_ambient_context = self.ambient.as_ref().is_some_and(|ambient| {
@@ -581,7 +595,6 @@ impl EventHandler for Handler {
                 if !ambient.allow_bot_messages() {
                     debug!(channel_id = %msg.channel_id, bot_id = %msg.author.id, "ambient early-route: bot msg rejected (allow_bot_messages=false)");
                 } else {
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -743,8 +756,6 @@ impl EventHandler for Handler {
                     if msg.author.bot && !ambient.allow_bot_messages() {
                         return;
                     }
-
-                    let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
                     if prompt.is_empty() && msg.attachments.is_empty() {
                         return;
                     }
@@ -852,7 +863,17 @@ impl EventHandler for Handler {
             return;
         }
 
-        let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
+        if let Some(options) = &task_options {
+            if is_dm
+                || is_structural_thread != structural_parent_id.is_some()
+                || !self
+                    .task_policy
+                    .authorize(&msg, bot_id, structural_parent_id, options)
+            {
+                task_policy::audit(&msg, bot_id, None, Some(options), "denied_or_replayed");
+                return;
+            }
+        }
 
         // No text and no attachments → skip
         if prompt.is_empty() && msg.attachments.is_empty() {
@@ -1060,6 +1081,20 @@ impl EventHandler for Handler {
             }
         };
 
+        if let Some(options) = &task_options {
+            let allowed = task_policy::route_matches(&msg, structural_parent_id, &thread_channel);
+            task_policy::audit(
+                &msg,
+                bot_id,
+                Some(&thread_channel),
+                Some(options),
+                if allowed { "allowed" } else { "route_denied" },
+            );
+            if !allowed {
+                return;
+            }
+        }
+
         // Notify user if any images couldn't be processed.
         if !failed_image_files.is_empty() {
             let file_list = failed_image_files
@@ -1149,20 +1184,17 @@ impl EventHandler for Handler {
             }
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
                 sender_name,
                 prompt,
                 extra_blocks,
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present: other_bot_present_flag,
-                recipient: None, // Slack-only (assistant mode); N/A for Discord
-            };
+            );
+            buf_msg.task_options = task_options;
+            buf_msg.other_bot_present = other_bot_present_flag;
             if let Err(e) = dispatcher
-                .submit(thread_key, thread_channel, adapter, buf_msg)
+                .enqueue(thread_key, thread_channel, adapter, buf_msg)
                 .await
             {
                 error!("dispatcher submit error: {e}");
@@ -1192,6 +1224,12 @@ impl EventHandler for Handler {
         let prompt = match mapping.get(&emoji_str) {
             Some(text) => text.clone(),
             None => return, // emoji not mapped
+        };
+
+        // Reaction mappings have no direct, authenticated task header.
+        let prompt = match crate::directives::task_ingress(prompt, self.task_policy.enabled()) {
+            Ok((body, None)) => body,
+            _ => return,
         };
 
         let user_id = match reaction.user_id {
@@ -1390,18 +1428,14 @@ impl EventHandler for Handler {
             let sender_name_clone = sender.sender_name.clone();
             let sender_json = serde_json::to_string(&sender).unwrap();
             let thread_key = dispatcher.key("discord", &thread_channel.channel_id, &sender_id);
-            let estimated_tokens = crate::dispatch::estimate_tokens(&prompt, &[]);
-            let buf_msg = crate::dispatch::BufferedMessage {
+            let mut buf_msg = crate::dispatch::BufferedMessage::new(
                 sender_json,
-                sender_name: sender_name_clone,
+                sender_name_clone,
                 prompt,
-                extra_blocks: Vec::new(),
+                Vec::new(),
                 trigger_msg,
-                arrived_at: std::time::Instant::now(),
-                estimated_tokens,
-                other_bot_present,
-                recipient: None,
-            };
+            );
+            buf_msg.other_bot_present = other_bot_present;
 
             if let Err(e) = dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1690,6 +1724,17 @@ impl Handler {
         Some(rows)
     }
 
+    async fn menu_options(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Vec<crate::acp::protocol::ConfigOption>> {
+        let pool = self.router.pool();
+        if !self.task_policy.enabled() {
+            return Ok(pool.get_config_options(key).await);
+        }
+        pool.try_menu_options(key).await
+    }
+
     async fn handle_config_command(
         &self,
         ctx: &Context,
@@ -1701,7 +1746,18 @@ impl Handler {
             return;
         };
         let thread_key = format!("discord:{}", cmd.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = cmd.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, None) {
             Some(rows) => CreateInteractionResponse::Message(
@@ -2508,11 +2564,14 @@ impl Handler {
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
 
-        let result = self
-            .router
-            .pool()
-            .set_config_option(&thread_key, &config_id, &selected_value)
-            .await;
+        let pool = self.router.pool();
+        let result = if self.task_policy.enabled() {
+            pool.select_menu_option(&thread_key, &config_id, &selected_value)
+                .await
+        } else {
+            pool.set_config_option(&thread_key, &config_id, &selected_value)
+                .await
+        };
 
         let response_msg = match result {
             Ok(updated_options) => {
@@ -2562,7 +2621,18 @@ impl Handler {
         };
 
         let thread_key = format!("discord:{}", comp.channel_id.get());
-        let config_options = self.router.pool().get_config_options(&thread_key).await;
+        let config_options = match self.menu_options(&thread_key).await {
+            Ok(options) => options,
+            Err(e) => {
+                let response = CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new()
+                        .content(e.to_string())
+                        .ephemeral(true),
+                );
+                let _ = comp.create_response(&ctx.http, response).await;
+                return;
+            }
+        };
 
         let response = match Self::build_config_components(&config_options, category, Some(page)) {
             Some(rows) => CreateInteractionResponse::UpdateMessage(

@@ -492,6 +492,19 @@ fn default_echo_transcript() -> bool {
     false
 }
 
+/// One exact Discord request shape. Omitted options match omission only.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskGrant {
+    pub coordinator: String,
+    pub guild: String,
+    pub channel: String,
+    pub thread: Option<String>,
+    pub worker: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
@@ -518,6 +531,9 @@ pub struct DiscordConfig {
     /// This allows trusted bots to pull this bot into threads regardless of mode.
     #[serde(default)]
     pub trusted_bot_ids: Vec<String>,
+    /// Empty disables task recognition. Execution remains disabled separately.
+    #[serde(default)]
+    pub task_grants: Vec<TaskGrant>,
     #[serde(default)]
     pub allow_user_messages: AllowUsers,
     /// Max consecutive bot turns (without human intervention) before throttling.

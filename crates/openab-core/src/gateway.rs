@@ -1233,20 +1233,13 @@ pub async fn run_gateway_adapter(
                                             conv_id.as_ref(),
                                             &sender_id,
                                         );
-                                        let estimated_tokens =
-                                            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-                                        let buf_msg = crate::dispatch::BufferedMessage {
+                                        let buf_msg = crate::dispatch::BufferedMessage::new(
                                             sender_json,
                                             sender_name,
                                             prompt,
                                             extra_blocks,
                                             trigger_msg,
-                                            arrived_at: std::time::Instant::now(),
-                                            estimated_tokens,
-                                            // TODO: implement gateway multibot detection
-                                            other_bot_present: false,
-                                            recipient: None, // Slack-only (assistant mode); N/A for gateway
-                                        };
+                                        );
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
                                             .await
@@ -1663,19 +1656,13 @@ pub async fn process_gateway_event(
             conv_id.as_ref(),
             &sender_id,
         );
-        let estimated_tokens =
-            crate::dispatch::estimate_tokens(&prompt, &extra_blocks);
-        let buf_msg = crate::dispatch::BufferedMessage {
+        let buf_msg = crate::dispatch::BufferedMessage::new(
             sender_json,
             sender_name,
             prompt,
             extra_blocks,
             trigger_msg,
-            arrived_at: std::time::Instant::now(),
-            estimated_tokens,
-            other_bot_present: false,
-            recipient: None,
-        };
+        );
         if let Err(e) = dispatcher
             .submit(thread_key, thread_channel, adapter, buf_msg)
             .await

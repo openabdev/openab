@@ -29,6 +29,7 @@ use crate::reactions::StatusReactionController;
 
 /// One arrival event buffered for a future ACP turn.
 pub struct BufferedMessage {
+    pub task_options: Option<crate::directives::TaskOptions>,
     /// Serialised SenderContext JSON (already built by the platform adapter).
     pub sender_json: String,
     /// Author display name — denormalised from `sender_json` so observability
@@ -60,6 +61,32 @@ pub struct BufferedMessage {
     pub recipient: Option<(String, String)>,
 }
 
+impl BufferedMessage {
+    /// Build an ordinary arrival. Prefer this over a struct literal so new
+    /// optional dispatch metadata does not require changes at every caller.
+    pub fn new(
+        sender_json: String,
+        sender_name: String,
+        prompt: String,
+        extra_blocks: Vec<ContentBlock>,
+        trigger_msg: MessageRef,
+    ) -> Self {
+        let estimated_tokens = estimate_tokens(&prompt, &extra_blocks);
+        Self {
+            sender_json,
+            sender_name,
+            prompt,
+            extra_blocks,
+            trigger_msg,
+            arrived_at: Instant::now(),
+            estimated_tokens,
+            other_bot_present: false,
+            recipient: None,
+            task_options: None,
+        }
+    }
+}
+
 /// How `thread_key` is built for the dispatcher's per-thread map.
 ///
 /// - `Thread`: one mpsc per thread → all senders in a thread share one batch → one
@@ -78,15 +105,19 @@ pub enum BatchGrouping {
 
 /// Error returned by `Dispatcher::submit`.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DispatchError {
     /// The per-thread consumer task has exited unexpectedly.
     ConsumerDead,
+    /// A task override cannot be executed by this dispatcher.
+    TaskUnsupported,
 }
 
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ConsumerDead => write!(f, "dispatch consumer exited unexpectedly"),
+            Self::TaskUnsupported => write!(f, "task overrides are not yet supported"),
         }
     }
 }
@@ -145,6 +176,18 @@ pub trait DispatchTarget: Send + Sync + 'static {
     /// Keeps the thread's stored workspace, which the rolled-back turn did not create.
     async fn discard_session(&self, session_key: &str);
 
+    /// One isolated arrival. Never fall through to ordinary prompt handling.
+    /// Implementations must serialize with ordinary turns on the session key.
+    async fn dispatch_task(
+        &self,
+        _session_key: &str,
+        _channel: &ChannelRef,
+        _adapter: &Arc<dyn ChatAdapter>,
+        _message: BufferedMessage,
+    ) -> Result<()> {
+        Err(DispatchError::TaskUnsupported.into())
+    }
+
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
     async fn stream_prompt_blocks(
@@ -179,6 +222,46 @@ impl DispatchTarget for AdapterRouter {
 
     async fn discard_session(&self, session_key: &str) {
         let _ = self.pool().discard_session(session_key).await;
+    }
+
+    async fn dispatch_task(
+        &self,
+        session_key: &str,
+        channel: &ChannelRef,
+        adapter: &Arc<dyn ChatAdapter>,
+        message: BufferedMessage,
+    ) -> Result<()> {
+        let options = message.task_options.ok_or(DispatchError::TaskUnsupported)?;
+        let correlation = crate::acp::task::tag(&message.trigger_msg.message_id);
+        let task = crate::acp::task::Task {
+            correlation,
+            options,
+        };
+        self.pool().get_or_create(session_key, None).await?;
+        let blocks = AdapterRouter::pack_arrival_event(
+            &message.sender_json,
+            &message.prompt,
+            message.extra_blocks,
+        );
+        let config = self.reactions_config();
+        let reactions = Arc::new(StatusReactionController::new(
+            config.enabled,
+            adapter.clone(),
+            message.trigger_msg,
+            config.emojis.clone(),
+            config.timing.clone(),
+        ));
+        self.stream_turn(
+            adapter,
+            session_key,
+            blocks,
+            channel,
+            reactions,
+            message.other_bot_present,
+            message.recipient,
+            Some(task),
+        )
+        .await
     }
 
     async fn stream_prompt_blocks(
@@ -330,6 +413,21 @@ impl Dispatcher {
     /// Discord adapter is constructed inside serenity's `ready` callback via
     /// `OnceLock` — after the Dispatcher is built in `main.rs`.
     pub async fn submit(
+        &self,
+        thread_key: String,
+        thread_channel: ChannelRef,
+        adapter: Arc<dyn ChatAdapter>,
+        msg: BufferedMessage,
+    ) -> Result<(), DispatchError> {
+        // Public callers cannot claim Discord task authorization.
+        if msg.task_options.is_some() {
+            return Err(DispatchError::TaskUnsupported);
+        }
+        self.enqueue(thread_key, thread_channel, adapter, msg).await
+    }
+
+    /// Typed arrivals must already have passed the Discord grant and route checks.
+    pub(crate) async fn enqueue(
         &self,
         thread_key: String,
         thread_channel: ChannelRef,
@@ -556,7 +654,7 @@ async fn consumer_loop(
     max_tokens: usize,
     idle_timeout: Duration,
 ) {
-    // `pending` holds a message that exceeded the token cap for the current batch;
+    // `pending` holds the next arrival across a token or task boundary;
     // it becomes the first message of the next batch, preserving FIFO.
     let mut pending: Option<BufferedMessage> = None;
 
@@ -585,6 +683,31 @@ async fn consumer_loop(
             },
         };
 
+        // A task owns one turn. Await it before reading this lane again.
+        // Its stripped body must never run through session-init parsing.
+        if first.task_options.is_some() {
+            let key = Dispatcher::session_key(&thread_channel);
+            let correlation = crate::acp::task::tag(&first.trigger_msg.message_id);
+            if let Err(error) = target
+                .dispatch_task(&key, &thread_channel, &adapter, first)
+                .await
+            {
+                // Never log arbitrary adapter errors: they can contain prompt content.
+                if let Some(fence) = error.downcast_ref::<crate::acp::task::FenceError>() {
+                    error!(%correlation, marker=%fence.marker, reason=fence.reason, %fence, "isolated task blocked");
+                } else {
+                    error!(%correlation, "isolated task dispatch failed");
+                }
+                let _ = adapter
+                    .send_message(
+                        &thread_channel,
+                        "Task failed. Check the task audit before retrying.",
+                    )
+                    .await;
+            }
+            continue;
+        }
+
         // Greedy drain up to max_batch messages or max_tokens.
         let mut batch = vec![first];
         let mut cumulative_tokens = batch[0].estimated_tokens;
@@ -592,8 +715,10 @@ async fn consumer_loop(
         while batch.len() < max_batch {
             match rx.try_recv() {
                 Ok(more) => {
-                    if cumulative_tokens + more.estimated_tokens > max_tokens {
-                        // Token cap — save for next turn (FIFO preserved).
+                    if more.task_options.is_some()
+                        || cumulative_tokens + more.estimated_tokens > max_tokens
+                    {
+                        // Preserve the boundary event for the next turn.
                         pending = Some(more);
                         break;
                     }
@@ -870,6 +995,9 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod task_transaction;
+
     use super::*;
 
     #[test]
@@ -1388,6 +1516,7 @@ mod tests {
     /// One recorded `stream_prompt_blocks` invocation.
     #[derive(Clone)]
     struct RecordedDispatch {
+        prompts: Vec<String>,
         session_key: String,
         block_count: usize,
         other_bot_present: bool,
@@ -1446,6 +1575,27 @@ mod tests {
 
         async fn discard_session(&self, _session_key: &str) {}
 
+        async fn dispatch_task(
+            &self,
+            session_key: &str,
+            channel: &ChannelRef,
+            _adapter: &Arc<dyn ChatAdapter>,
+            message: BufferedMessage,
+        ) -> Result<()> {
+            assert_eq!(
+                message.task_options.unwrap().model.as_deref(),
+                Some(message.prompt.as_str())
+            );
+            self.calls.lock().unwrap().push(RecordedDispatch {
+                session_key: session_key.into(),
+                block_count: 0,
+                other_bot_present: message.other_bot_present,
+                dispatch_channel: channel.clone(),
+                prompts: vec![message.prompt],
+            });
+            Ok(())
+        }
+
         async fn stream_prompt_blocks(
             &self,
             _adapter: &Arc<dyn ChatAdapter>,
@@ -1459,6 +1609,15 @@ mod tests {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 session_key: session_key.to_string(),
                 block_count: content_blocks.len(),
+                prompts: content_blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text } if !text.starts_with("<sender_context>") => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
                 other_bot_present,
                 dispatch_channel: thread_channel.clone(),
             });
@@ -1521,26 +1680,50 @@ mod tests {
     }
 
     fn make_msg(prompt: &str, tokens: usize) -> BufferedMessage {
-        BufferedMessage {
-            sender_json: r#"{"schema":"openab.sender.v1","sender_id":"u","sender_name":"u"}"#
-                .into(),
-            sender_name: "u".into(),
-            prompt: prompt.into(),
-            extra_blocks: vec![],
-            trigger_msg: MessageRef {
+        let mut msg = BufferedMessage::new(
+            r#"{"schema":"openab.sender.v1","sender_id":"u","sender_name":"u"}"#.into(),
+            "u".into(),
+            prompt.into(),
+            vec![],
+            MessageRef {
                 channel: make_channel("T"),
                 message_id: format!("m-{prompt}"),
             },
-            arrived_at: Instant::now(),
-            estimated_tokens: tokens,
-            other_bot_present: false,
-            recipient: None,
-        }
+        );
+        msg.estimated_tokens = tokens;
+        msg
+    }
+
+    #[test]
+    fn ordinary_arrival_has_no_dispatch_overrides() {
+        let msg = BufferedMessage::new(
+            "{}".into(),
+            "sender".into(),
+            "hello".into(),
+            vec![],
+            MessageRef {
+                channel: make_channel("T"),
+                message_id: "m".into(),
+            },
+        );
+        assert_eq!(msg.estimated_tokens, estimate_tokens("hello", &[]));
+        assert!(msg.task_options.is_none());
+        assert!(msg.recipient.is_none());
+        assert!(!msg.other_bot_present);
     }
 
     /// Pre-load `msgs` into a fresh mpsc, drop the sender, and run
     /// `consumer_loop` to completion. Returns the recorded dispatches.
     async fn run_consumer_with_messages(
+        msgs: Vec<BufferedMessage>,
+        max_batch: usize,
+        max_tokens: usize,
+    ) -> Vec<RecordedDispatch> {
+        run_lane("mock:T", msgs, max_batch, max_tokens).await
+    }
+
+    async fn run_lane(
+        lane: &str,
         msgs: Vec<BufferedMessage>,
         max_batch: usize,
         max_tokens: usize,
@@ -1555,7 +1738,7 @@ mod tests {
         drop(tx);
 
         consumer_loop(
-            "mock:T".into(),
+            lane.into(),
             make_channel("T"),
             rx,
             target,
@@ -1567,6 +1750,51 @@ mod tests {
         .await;
 
         mock.calls()
+    }
+
+    #[tokio::test]
+    async fn task_boundaries_preserve_fifo_and_metadata() {
+        let messages = ["A", "B", "X", "Y", "C"].map(|name| {
+            let mut msg = make_msg(name, 1);
+            if matches!(name, "X" | "Y") {
+                msg.task_options = Some(crate::directives::TaskOptions {
+                    model: Some(name.into()),
+                    effort: None,
+                });
+            }
+            msg
+        });
+        let calls = run_consumer_with_messages(messages.into(), 10, 100).await;
+        assert_eq!(
+            calls
+                .iter()
+                .map(|c| c.prompts.join(","))
+                .collect::<Vec<_>>(),
+            ["A,B", "X", "Y", "C"]
+        );
+        assert_eq!(
+            calls.iter().map(|c| c.block_count).collect::<Vec<_>>(),
+            [4, 0, 0, 2]
+        );
+        assert!(calls.iter().all(|c| c.session_key == calls[0].session_key));
+    }
+
+    #[tokio::test]
+    async fn tasks_and_ordinary_messages_use_the_same_session_across_lanes() {
+        let mut task = make_msg("X", 1);
+        task.task_options = Some(crate::directives::TaskOptions {
+            model: Some("X".into()),
+            effort: None,
+        });
+        let (left, right) = tokio::join!(
+            run_lane("mock:T:coordinator", vec![task], 10, 100),
+            run_lane("mock:T:human", vec![make_msg("A", 1)], 10, 100)
+        );
+        assert_eq!(
+            left[0].session_key,
+            Dispatcher::session_key(&make_channel("T"))
+        );
+        assert_eq!(left[0].session_key, right[0].session_key);
     }
 
     #[tokio::test]
@@ -1726,6 +1954,25 @@ mod tests {
         // No dispatches should have been recorded.
         assert!(mock.calls().is_empty());
         drop(tx);
+    }
+
+    #[cfg(feature = "discord")]
+    #[tokio::test]
+    async fn task_ingress_cannot_enqueue_a_stripped_prompt_at_baseline() {
+        let d = make_dispatcher(BatchGrouping::Thread);
+        let mut msg = make_msg("[[scope:task]][[model:m]] run", 10);
+        (msg.prompt, msg.task_options) = crate::directives::task_ingress(msg.prompt, true).unwrap();
+        assert_eq!(msg.prompt, "run");
+        let result = d
+            .submit(
+                "mock:T".into(),
+                make_channel("T"),
+                Arc::new(MockChatAdapter),
+                msg,
+            )
+            .await;
+        assert!(matches!(result, Err(DispatchError::TaskUnsupported)));
+        assert!(d.per_thread.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
