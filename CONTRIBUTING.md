@@ -126,6 +126,8 @@ Pick the checks relevant to your PR type:
 
 Describe any manual testing performed and add unit tests for new functionality.
 
+Writing a PR is cheap, especially with coding agents; proving it works end to end is not. If a contributor omits that proof, the verification effort simply shifts to the maintainers. For behavior changes, CI and unit tests alone are not enough: it is the contributor's responsibility to run the change in their own environment across the happy path and the error/rejection paths it touches, show what was observed, and state explicitly anything relevant that was not run and why. For community PRs, this is part of the merge gate — review-panel approval alone does not merge a PR without the author's own-environment end-to-end evidence and owner review.
+
 ## Why We Require Prior Art Research
 
 OpenAB is a young project. We want every design decision to be informed by what's already working in production elsewhere. This:
