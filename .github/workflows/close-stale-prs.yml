@@ -56,6 +56,13 @@ jobs:
               }
             }
 
+            // Defense-in-depth reset: pending-maintainer.yml is the primary path for clearing
+            // closing-soon on author activity, but close-stale-prs.yml also invokes this on every
+            // activity early-return so a stalled pending-maintainer run cannot leave an active PR stuck.
+            // Cross-file invariant: both workflows share the label names (closing-soon,
+            // pending-contributor, no-auto-close), but this closer intentionally refreshes or restores
+            // pending-contributor BEFORE removing closing-soon (the opposite order of
+            // pending-maintainer.yml) and aborts if addLabels fails so a PR never drops both labels.
             async function resetClosingSoon(prNumber, reason, prefetchedPr = null) {
               // Live re-read (unless caller just fetched fresh) before mutating labels so we never
               // touch a closed PR, one that already lost closing-soon, or one carrying no-auto-close.
@@ -75,46 +82,67 @@ jobs:
                 console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
                 return;
               }
-              // Refresh pending-contributor before removing closing-soon (mirroring pending-maintainer.yml)
-              // so stale-contributor.yml grants a fresh 24h window before re-warning.
+              // Refresh (if present) or restore (if absent, e.g. after a prior addLabels failure)
+              // pending-contributor before removing closing-soon so stale-contributor.yml grants
+              // a fresh 24h window before re-warning. Unlike pending-maintainer.yml (which removes
+              // closing-soon first and then refreshes), this closer ensures pending-contributor is
+              // present before touching closing-soon. Remove-then-add is required when present so
+              // GitHub emits a new `labeled` event timestamp (addLabels on an existing label is a no-op).
               let refreshedContributor = false;
-              const attemptedContributorRefresh = current.labels.some(l => l.name === CONTRIBUTOR_LABEL);
-              if (attemptedContributorRefresh) {
-                const removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
-                if (removedContributor) {
-                  await github.rest.issues.addLabels({
-                    ...context.repo,
-                    issue_number: prNumber,
-                    labels: [CONTRIBUTOR_LABEL]
-                  });
-                  refreshedContributor = true;
-                }
-                // Re-read after the pending-contributor write(s) and before removing closing-soon
-                // so we never mutate closing-soon if the PR closed, gained no-auto-close, or lost
-                // closing-soon during the refresh window.
-                const { data: rechecked } = await github.rest.pulls.get({
+              let restoredContributor = false;
+              const hasContributor = current.labels.some(l => l.name === CONTRIBUTOR_LABEL);
+              let removedContributor = false;
+              if (hasContributor) {
+                removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
+              }
+              try {
+                await github.rest.issues.addLabels({
                   ...context.repo,
-                  pull_number: prNumber
+                  issue_number: prNumber,
+                  labels: [CONTRIBUTOR_LABEL]
                 });
-                if (rechecked.state !== 'open') {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open after refreshing ${CONTRIBUTOR_LABEL} (state=${rechecked.state})`);
-                  return;
+                if (removedContributor) {
+                  refreshedContributor = true;
+                } else {
+                  restoredContributor = true;
                 }
-                if (rechecked.labels.some(l => l.name === EXEMPT_LABEL)) {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label added while refreshing ${CONTRIBUTOR_LABEL}`);
-                  return;
-                }
-                if (!rechecked.labels.some(l => l.name === label)) {
-                  console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed while refreshing ${CONTRIBUTOR_LABEL}`);
-                  return;
-                }
+              } catch (addErr) {
+                const detail = addErr?.message || String(addErr);
+                const stateDesc = removedContributor
+                  ? `removed ${CONTRIBUTOR_LABEL} to refresh its clock, but failed to re-add it`
+                  : `${CONTRIBUTOR_LABEL} was absent while resetting ${label}, and failed to restore it`;
+                core.error(`PR #${prNumber}: ${stateDesc} — manual check needed (${detail})`);
+                throw addErr;
+              }
+              // Re-read after the pending-contributor write(s) and before removing closing-soon
+              // so we never mutate closing-soon if the PR closed, gained no-auto-close, or lost
+              // closing-soon during the refresh/restore window.
+              const { data: rechecked } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: prNumber
+              });
+              if (rechecked.state !== 'open') {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open after refreshing ${CONTRIBUTOR_LABEL} (state=${rechecked.state})`);
+                return;
+              }
+              if (rechecked.labels.some(l => l.name === EXEMPT_LABEL)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${EXEMPT_LABEL} label added while refreshing ${CONTRIBUTOR_LABEL}`);
+                return;
+              }
+              if (!rechecked.labels.some(l => l.name === label)) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed while refreshing ${CONTRIBUTOR_LABEL}`);
+                return;
               }
               const removedClosingSoon = await removeLabelIfPresent(prNumber, label);
               if (!removedClosingSoon) {
                 console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
                 return;
               }
-              const clockNote = refreshedContributor ? `refreshed ${CONTRIBUTOR_LABEL} clock and ` : '';
+              const clockNote = refreshedContributor
+                ? `refreshed ${CONTRIBUTOR_LABEL} clock and `
+                : restoredContributor
+                  ? `restored ${CONTRIBUTOR_LABEL} clock and `
+                  : '';
               console.log(`Reset PR #${prNumber} — ${reason}; ${clockNote}removed ${label} so it re-enters the stale cycle with a fresh marker and clock`);
             }
 
@@ -124,153 +152,167 @@ jobs:
               per_page: 100
             });
 
+            const failedPrs = [];
+
             for (const pr of prs) {
-              if (pr.labels.some(l => l.name === EXEMPT_LABEL)) {
-                console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label present`);
-                continue;
-              }
-              if (!pr.labels.some(l => l.name === label)) continue;
+              try {
+                if (pr.labels.some(l => l.name === EXEMPT_LABEL)) {
+                  console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label present`);
+                  continue;
+                }
+                if (!pr.labels.some(l => l.name === label)) continue;
 
-              // Find when closing-soon was added (paginated)
-              const events = await github.paginate(github.rest.issues.listEvents, {
-                ...context.repo,
-                issue_number: pr.number,
-                per_page: 100
-              });
+                // Find when closing-soon was added (paginated)
+                const events = await github.paginate(github.rest.issues.listEvents, {
+                  ...context.repo,
+                  issue_number: pr.number,
+                  per_page: 100
+                });
 
-              const labelEvent = events
-                .filter(e => e.event === 'labeled' && e.label?.name === label)
-                .pop();
+                const labelEvent = events
+                  .filter(e => e.event === 'labeled' && e.label?.name === label)
+                  .pop();
 
-              if (!labelEvent) continue;
+                if (!labelEvent) continue;
 
-              const labeledAt = new Date(labelEvent.created_at);
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                ...context.repo,
-                issue_number: pr.number,
-                per_page: 100
-              });
+                const labeledAt = new Date(labelEvent.created_at);
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  ...context.repo,
+                  issue_number: pr.number,
+                  per_page: 100
+                });
 
-              // Enforce the exact close_at recorded in the heads-up marker when present,
-              // falling back to labeledAt + 48h if the label was applied manually.
-              const marker = parseMarker(comments, labeledAt);
-              const closeAt = marker.closeAt || new Date(labeledAt.getTime() + staleHours * 60 * 60 * 1000);
-              if (Date.now() < closeAt.getTime()) continue;
+                // Enforce the exact close_at recorded in the heads-up marker when present,
+                // falling back to labeledAt + 48h if the label was applied manually.
+                const marker = parseMarker(comments, labeledAt);
+                const closeAt = marker.closeAt || new Date(labeledAt.getTime() + staleHours * 60 * 60 * 1000);
+                if (Date.now() < closeAt.getTime()) continue;
 
-              // Pre-close author activity recheck: issue comments, PR reviews, review-thread comments,
-              // head SHA change / force-push event (and commit-date fallback only when no marker SHA exists).
-              const authorLogin = pr.user.login;
-              const authorCommented = comments.some(
-                c => c.user?.login === authorLogin && new Date(c.created_at) > labeledAt
-              );
-              if (authorCommented) {
-                console.log(`Skipping PR #${pr.number} — author @${authorLogin} commented after ${labeledAt.toISOString()}`);
-                continue;
-              }
+                // Pre-close author activity recheck: issue comments, PR reviews, review-thread comments,
+                // head SHA change / force-push event (and commit-date fallback only when no marker SHA exists).
+                const authorLogin = pr.user.login;
+                const authorCommented = comments.some(
+                  c => c.user?.login === authorLogin && new Date(c.created_at) > labeledAt
+                );
+                if (authorCommented) {
+                  await resetClosingSoon(pr.number, `author @${authorLogin} commented after ${labeledAt.toISOString()}`);
+                  continue;
+                }
 
-              const reviews = await github.paginate(github.rest.pulls.listReviews, {
-                ...context.repo,
-                pull_number: pr.number,
-                per_page: 100
-              });
-              const authorReviewed = reviews.some(
-                r => r.user?.login === authorLogin && r.submitted_at && new Date(r.submitted_at) > labeledAt
-              );
-              if (authorReviewed) {
-                console.log(`Skipping PR #${pr.number} — author @${authorLogin} submitted a review after ${labeledAt.toISOString()}`);
-                continue;
-              }
-
-              const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
-                ...context.repo,
-                pull_number: pr.number,
-                per_page: 100
-              });
-              const authorReviewCommented = reviewComments.some(
-                rc => rc.user?.login === authorLogin && new Date(rc.created_at) > labeledAt
-              );
-              if (authorReviewCommented) {
-                console.log(`Skipping PR #${pr.number} — author @${authorLogin} replied on a review thread after ${labeledAt.toISOString()}`);
-                continue;
-              }
-
-              const headShaChanged = Boolean(marker.headSha && pr.head.sha !== marker.headSha);
-              if (headShaChanged) {
-                await resetClosingSoon(pr.number, `head SHA moved (${marker.headSha} -> ${pr.head.sha})`);
-                continue;
-              }
-
-              const forcePushed = events.some(
-                e => e.event === 'head_ref_force_pushed' && new Date(e.created_at) > labeledAt
-              );
-              if (forcePushed) {
-                console.log(`Skipping PR #${pr.number} — head ref force-pushed after ${labeledAt.toISOString()}`);
-                continue;
-              }
-
-              if (!marker.headSha) {
-                const commits = await github.paginate(github.rest.pulls.listCommits, {
+                const reviews = await github.paginate(github.rest.pulls.listReviews, {
                   ...context.repo,
                   pull_number: pr.number,
                   per_page: 100
                 });
-                const authorCommitted = commits.some(c => {
-                  const ts = c.commit?.committer?.date || c.commit?.author?.date;
-                  if (!ts || new Date(ts) <= labeledAt) return false;
-                  const login = c.author?.login || c.committer?.login;
-                  return !login || login === authorLogin;
-                });
-                if (authorCommitted) {
-                  console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()} (no-marker fallback)`);
+                const authorReviewed = reviews.some(
+                  r => r.user?.login === authorLogin && r.submitted_at && new Date(r.submitted_at) > labeledAt
+                );
+                if (authorReviewed) {
+                  await resetClosingSoon(pr.number, `author @${authorLogin} submitted a review after ${labeledAt.toISOString()}`);
                   continue;
                 }
-              }
 
-              // Live re-read right before mutating to avoid closing a PR that was closed,
-              // had closing-soon removed, gained no-auto-close, or received a push since pulls.list.
-              const { data: fresh } = await github.rest.pulls.get({
-                ...context.repo,
-                pull_number: pr.number
-              });
-              if (fresh.state !== 'open') {
-                console.log(`Skipping PR #${pr.number} — no longer open (state=${fresh.state})`);
-                continue;
-              }
-              if (!fresh.labels.some(l => l.name === label)) {
-                console.log(`Skipping PR #${pr.number} — ${label} label removed before close`);
-                continue;
-              }
-              if (fresh.labels.some(l => l.name === EXEMPT_LABEL)) {
-                console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label added before close`);
-                continue;
-              }
-              if (fresh.head.sha !== pr.head.sha || (marker.headSha && fresh.head.sha !== marker.headSha)) {
-                await resetClosingSoon(
-                  pr.number,
-                  `head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha})`,
-                  fresh
+                const reviewComments = await github.paginate(github.rest.pulls.listReviewComments, {
+                  ...context.repo,
+                  pull_number: pr.number,
+                  per_page: 100
+                });
+                const authorReviewCommented = reviewComments.some(
+                  rc => rc.user?.login === authorLogin && new Date(rc.created_at) > labeledAt
                 );
+                if (authorReviewCommented) {
+                  await resetClosingSoon(pr.number, `author @${authorLogin} replied on a review thread after ${labeledAt.toISOString()}`);
+                  continue;
+                }
+
+                const headShaChanged = Boolean(marker.headSha && pr.head.sha !== marker.headSha);
+                if (headShaChanged) {
+                  await resetClosingSoon(pr.number, `head SHA moved (${marker.headSha} -> ${pr.head.sha})`);
+                  continue;
+                }
+
+                const forcePushed = events.some(
+                  e => e.event === 'head_ref_force_pushed' && new Date(e.created_at) > labeledAt
+                );
+                if (forcePushed) {
+                  await resetClosingSoon(pr.number, `head ref force-pushed after ${labeledAt.toISOString()}`);
+                  continue;
+                }
+
+                if (!marker.headSha) {
+                  const commits = await github.paginate(github.rest.pulls.listCommits, {
+                    ...context.repo,
+                    pull_number: pr.number,
+                    per_page: 100
+                  });
+                  const authorCommitted = commits.some(c => {
+                    const ts = c.commit?.committer?.date || c.commit?.author?.date;
+                    if (!ts || new Date(ts) <= labeledAt) return false;
+                    const login = c.author?.login || c.committer?.login;
+                    return !login || login === authorLogin;
+                  });
+                  if (authorCommitted) {
+                    await resetClosingSoon(pr.number, `new commit pushed after ${labeledAt.toISOString()} (no-marker fallback)`);
+                    continue;
+                  }
+                }
+
+                // Live re-read right before mutating to avoid closing a PR that was closed,
+                // had closing-soon removed, gained no-auto-close, or received a push since pulls.list.
+                const { data: fresh } = await github.rest.pulls.get({
+                  ...context.repo,
+                  pull_number: pr.number
+                });
+                if (fresh.state !== 'open') {
+                  console.log(`Skipping PR #${pr.number} — no longer open (state=${fresh.state})`);
+                  continue;
+                }
+                if (!fresh.labels.some(l => l.name === label)) {
+                  console.log(`Skipping PR #${pr.number} — ${label} label removed before close`);
+                  continue;
+                }
+                if (fresh.labels.some(l => l.name === EXEMPT_LABEL)) {
+                  console.log(`Skipping PR #${pr.number} — ${EXEMPT_LABEL} label added before close`);
+                  continue;
+                }
+                if (fresh.head.sha !== pr.head.sha || (marker.headSha && fresh.head.sha !== marker.headSha)) {
+                  await resetClosingSoon(
+                    pr.number,
+                    `head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha})`,
+                    fresh
+                  );
+                  continue;
+                }
+
+                const msg = [
+                  `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label past its deadline (${closeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC) without an update.`,
+                  '',
+                  `Closing is not a rejection: you're welcome to reopen this PR, or submit a new one linking back here, whenever you're ready to pick it back up. ` +
+                    `If you get stuck or need a hand, feel free to reach out. Thanks again for contributing!`
+                ].join('\n');
+
+                await github.rest.issues.createComment({
+                  ...context.repo,
+                  issue_number: pr.number,
+                  body: msg
+                });
+
+                await github.rest.pulls.update({
+                  ...context.repo,
+                  pull_number: pr.number,
+                  state: 'closed'
+                });
+
+                console.log(`Closed PR #${pr.number} (labeled ${labeledAt.toISOString()}, close_at ${closeAt.toISOString()})`);
+              } catch (err) {
+                const msg = err?.message || String(err);
+                core.error(`Error processing PR #${pr.number}: ${msg}`);
+                failedPrs.push({ number: pr.number, message: msg });
                 continue;
               }
+            }
 
-              const msg = [
-                `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label past its deadline (${closeAt.toISOString().slice(0, 16).replace('T', ' ')} UTC) without an update.`,
-                '',
-                `Closing is not a rejection: you're welcome to reopen this PR, or submit a new one linking back here, whenever you're ready to pick it back up. ` +
-                  `If you get stuck or need a hand, feel free to reach out. Thanks again for contributing!`
-              ].join('\n');
-
-              await github.rest.issues.createComment({
-                ...context.repo,
-                issue_number: pr.number,
-                body: msg
-              });
-
-              await github.rest.pulls.update({
-                ...context.repo,
-                pull_number: pr.number,
-                state: 'closed'
-              });
-
-              console.log(`Closed PR #${pr.number} (labeled ${labeledAt.toISOString()}, close_at ${closeAt.toISOString()})`);
+            if (failedPrs.length > 0) {
+              const summary = failedPrs.map(f => `#${f.number} (${f.message})`).join(', ');
+              core.setFailed(`Failed to process ${failedPrs.length} PR(s): ${summary}`);
             }
