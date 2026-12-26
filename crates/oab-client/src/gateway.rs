@@ -364,9 +364,18 @@ fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
-    ensure_state_dir(state_dir)?;
+/// Inner helper for callers that already hold `DaemonStatusLockGuard`.
+/// Avoids flock re-entrancy when read-modify-write paths persist their update.
+fn write_daemon_status_locked(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
     write_json_0600_atomic(&daemon_status_path(state_dir), status)
+}
+
+/// Atomically write `daemon_status.json` under `DaemonStatusLockGuard` so full-file
+/// writers (including shutdown and terminal-close paths) are serialized with all
+/// read-modify-write paths and never race on the per-PID temp file.
+pub fn write_daemon_status(state_dir: &Path, status: &DaemonStatus) -> Result<()> {
+    let _lock = DaemonStatusLockGuard::acquire(state_dir)?;
+    write_daemon_status_locked(state_dir, status)
 }
 
 /// Migrate legacy PR 1 top-level degraded fields (written before `degraded_reason_states`
@@ -433,7 +442,7 @@ fn write_daemon_status_preserving_degraded(state_dir: &Path, status: &DaemonStat
             }
         }
     }
-    write_daemon_status(state_dir, &next)
+    write_daemon_status_locked(state_dir, &next)
 }
 
 /// Atomically write `status` while preserving all uncleared degraded episode
@@ -478,7 +487,7 @@ fn write_daemon_status_with_degraded_reason(
             failure_count: 1,
         });
     recompute_degraded_summary(&mut next);
-    write_daemon_status(state_dir, &next)
+    write_daemon_status_locked(state_dir, &next)
 }
 
 #[cfg(test)]
@@ -515,7 +524,7 @@ pub fn record_daemon_degraded_reason(state_dir: &Path, reason: &str, now_secs: u
     entry.last_failure_at = now_secs.max(entry.last_failure_at);
     entry.failure_count = entry.failure_count.saturating_add(1);
     recompute_degraded_summary(&mut st);
-    write_daemon_status(state_dir, &st)
+    write_daemon_status_locked(state_dir, &st)
 }
 
 /// Clear a named degraded subsystem reason from `daemon_status.json`.
@@ -544,7 +553,7 @@ pub fn clear_daemon_degraded_reason(state_dir: &Path, reason: &str) -> Result<()
         st.degraded_last_failure_at = None;
         st.degraded_failure_count = 0;
     }
-    write_daemon_status(state_dir, &st)
+    write_daemon_status_locked(state_dir, &st)
 }
 
 pub fn read_daemon_status(state_dir: &Path) -> Option<DaemonStatus> {
@@ -4671,5 +4680,171 @@ mod tests {
                 .contains_key(DEGRADED_REASON_VENDOR_AUTH),
             "vendor_auth must survive cross-PID non-proxy_auth write"
         );
+    }
+
+    #[test]
+    fn write_daemon_status_serializes_with_daemon_status_lock() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let base = DaemonStatus {
+            status: "ready".to_string(),
+            pid: 5001,
+            pid_start_time: Some(500),
+            session_id: Some("sess-5001".to_string()),
+            auth_mode: Some("identify".to_string()),
+            ready_at: Some("2026-12-22T00:00:00Z".to_string()),
+            updated_at: "2026-12-22T00:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+        write_daemon_status(&state_dir, &base).unwrap();
+
+        // Hold the lock while simulating an in-progress vendor_auth update and spawn
+        // a full-file write (like shutdown / terminal-close). It must block until the
+        // lock is released.
+        let lock = DaemonStatusLockGuard::acquire(&state_dir).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer_dir = state_dir.clone();
+        let shutdown_status = DaemonStatus {
+            status: "stopped".to_string(),
+            ..base.clone()
+        };
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            write_daemon_status(&writer_dir, &shutdown_status).unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+            "write_daemon_status must block while DaemonStatusLockGuard is held"
+        );
+
+        // Complete the locked RMW update before releasing the lock.
+        let mut st = read_daemon_status(&state_dir).unwrap();
+        st.degraded_reason_states.insert(
+            DEGRADED_REASON_VENDOR_AUTH.to_string(),
+            DegradedReasonState {
+                since: 1000,
+                last_failure_at: 1000,
+                failure_count: 1,
+            },
+        );
+        recompute_degraded_summary(&mut st);
+        write_daemon_status_locked(&state_dir, &st).unwrap();
+        assert_eq!(
+            read_daemon_status(&state_dir).unwrap().degraded_reasons,
+            vec![DEGRADED_REASON_VENDOR_AUTH.to_string()]
+        );
+
+        drop(lock);
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+
+        let after = read_daemon_status(&state_dir).unwrap();
+        assert_eq!(after.status, "stopped");
+    }
+
+    #[test]
+    fn concurrent_status_writes_never_corrupt_json_or_race_temp_files() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let state_dir = dir.path().to_path_buf();
+        let base = DaemonStatus {
+            status: "ready".to_string(),
+            pid: 6001,
+            pid_start_time: Some(600),
+            session_id: Some("sess-6001".to_string()),
+            auth_mode: Some("identify".to_string()),
+            ready_at: Some("2026-12-22T00:00:00Z".to_string()),
+            updated_at: "2026-12-22T00:00:00Z".to_string(),
+            degraded_since: None,
+            degraded_last_failure_at: None,
+            degraded_failure_count: 0,
+            degraded_reasons: Vec::new(),
+            degraded_reason_states: BTreeMap::new(),
+        };
+        write_daemon_status(&state_dir, &base).unwrap();
+
+        // Concurrent full-file writes, preserving writes, and degraded-reason writes
+        // must never corrupt daemon_status.json or race on the per-PID temp file.
+        let rounds = 40;
+        let barrier = Arc::new(Barrier::new(5));
+        let mut handles = Vec::new();
+
+        {
+            let d = state_dir.clone();
+            let b = barrier.clone();
+            let base = base.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..rounds {
+                    let st = DaemonStatus {
+                        status: if i % 2 == 0 { "stopped" } else { "ready" }.to_string(),
+                        updated_at: format!("2026-12-22T00:00:{:02}Z", i % 60),
+                        ..base.clone()
+                    };
+                    write_daemon_status(&d, &st).unwrap();
+                }
+            }));
+        }
+        {
+            let d = state_dir.clone();
+            let b = barrier.clone();
+            let base = base.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..rounds {
+                    let st = DaemonStatus {
+                        updated_at: format!("2026-12-22T00:01:{:02}Z", i % 60),
+                        ..base.clone()
+                    };
+                    write_daemon_status_preserving_degraded(&d, &st).unwrap();
+                }
+            }));
+        }
+        for (idx, reason) in [
+            DEGRADED_REASON_VENDOR_AUTH,
+            DEGRADED_REASON_GATEWAY_HEARTBEAT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = state_dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..rounds {
+                    record_daemon_degraded_reason(&d, reason, 1000 + (idx as u64) * 100 + i as u64)
+                        .unwrap();
+                }
+            }));
+        }
+        {
+            let d = state_dir.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..(rounds * 4) {
+                    let st = read_daemon_status(&d);
+                    assert!(
+                        st.is_some(),
+                        "daemon_status.json must remain valid JSON under concurrent writes"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(read_daemon_status(&state_dir).is_some());
     }
 }
