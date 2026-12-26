@@ -19,6 +19,7 @@ jobs:
         with:
           script: |
             const label = 'closing-soon';
+            const CONTRIBUTOR_LABEL = 'pending-contributor';
             // Label matching is intentionally case-sensitive to match repo-wide workflow
             // conventions (GitHub preserves exact creation case for `no-auto-close` and `closing-soon`).
             const EXEMPT_LABEL = 'no-auto-close';
@@ -39,13 +40,29 @@ jobs:
               return { headSha, closeAt };
             }
 
-            async function resetClosingSoon(prNumber, reason) {
-              // Live re-read before removing closing-soon so we never mutate a closed PR,
-              // one that already lost closing-soon, or one carrying no-auto-close.
-              const { data: current } = await github.rest.pulls.get({
+            async function removeLabelIfPresent(prNumber, name) {
+              try {
+                await github.rest.issues.removeLabel({
+                  ...context.repo,
+                  issue_number: prNumber,
+                  name
+                });
+                return true;
+              } catch (err) {
+                if (err && err.status === 404) {
+                  return false;
+                }
+                throw err;
+              }
+            }
+
+            async function resetClosingSoon(prNumber, reason, prefetchedPr = null) {
+              // Live re-read (unless caller just fetched fresh) before mutating labels so we never
+              // touch a closed PR, one that already lost closing-soon, or one carrying no-auto-close.
+              const current = prefetchedPr ?? (await github.rest.pulls.get({
                 ...context.repo,
                 pull_number: prNumber
-              });
+              })).data;
               if (current.state !== 'open') {
                 console.log(`Skipping PR #${prNumber} — ${reason}, and no longer open (state=${current.state})`);
                 return;
@@ -58,12 +75,27 @@ jobs:
                 console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
                 return;
               }
-              await github.rest.issues.removeLabel({
-                ...context.repo,
-                issue_number: prNumber,
-                name: label
-              }).catch(() => {});
-              console.log(`Reset PR #${prNumber} — ${reason}; removed ${label} so it re-enters the stale cycle with a fresh marker`);
+              // Refresh pending-contributor before removing closing-soon (mirroring pending-maintainer.yml)
+              // so stale-contributor.yml grants a fresh 24h window before re-warning.
+              let refreshedContributor = false;
+              if (current.labels.some(l => l.name === CONTRIBUTOR_LABEL)) {
+                const removedContributor = await removeLabelIfPresent(prNumber, CONTRIBUTOR_LABEL);
+                if (removedContributor) {
+                  await github.rest.issues.addLabels({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    labels: [CONTRIBUTOR_LABEL]
+                  });
+                  refreshedContributor = true;
+                }
+              }
+              const removedClosingSoon = await removeLabelIfPresent(prNumber, label);
+              if (!removedClosingSoon) {
+                console.log(`Skipping PR #${prNumber} — ${reason}, and ${label} label already removed`);
+                return;
+              }
+              const clockNote = refreshedContributor ? `refreshed ${CONTRIBUTOR_LABEL} clock and ` : '';
+              console.log(`Reset PR #${prNumber} — ${reason}; ${clockNote}removed ${label} so it re-enters the stale cycle with a fresh marker and clock`);
             }
 
             const prs = await github.paginate(github.rest.pulls.list, {
@@ -193,12 +225,11 @@ jobs:
                 continue;
               }
               if (fresh.head.sha !== pr.head.sha || (marker.headSha && fresh.head.sha !== marker.headSha)) {
-                await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: pr.number,
-                  name: label
-                }).catch(() => {});
-                console.log(`Reset PR #${pr.number} — head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha}); removed ${label} so it re-enters the stale cycle with a fresh marker`);
+                await resetClosingSoon(
+                  pr.number,
+                  `head SHA moved before close (${marker.headSha || pr.head.sha} -> ${fresh.head.sha})`,
+                  fresh
+                );
                 continue;
               }
 
