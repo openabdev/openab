@@ -164,16 +164,6 @@ pub fn client_config_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CLIENT_CONFIG_FILE)
 }
 
-/// Record the daemon's token-source shape for the send commands. Called
-/// once at daemon startup, after the token has loaded successfully.
-pub fn record_client_config(
-    state_dir: &Path,
-    source: &TokenSource,
-    proxy_url: Option<&str>,
-) -> Result<()> {
-    record_client_config_with_daemon(state_dir, source, proxy_url, None)
-}
-
 pub fn record_client_config_with_daemon(
     state_dir: &Path,
     source: &TokenSource,
@@ -372,7 +362,8 @@ mod tests {
             key_source: Box::new(TokenSource::File(PathBuf::from("/run/secrets/key"))),
             allow_insecure_url: false,
         };
-        record_client_config(&dir, &source, Some("http://127.0.0.1:3128")).unwrap();
+        record_client_config_with_daemon(&dir, &source, Some("http://127.0.0.1:3128"), None)
+            .unwrap();
         let cfg = load_client_config(&dir).unwrap();
         assert_eq!(cfg.proxy_url.as_deref(), Some("http://127.0.0.1:3128"));
         match cfg.token_source.to_source().unwrap() {
@@ -389,7 +380,7 @@ mod tests {
     #[test]
     fn fd_source_records_unavailable() {
         let dir = tmp_state("fd");
-        record_client_config(&dir, &TokenSource::Fd(9), None).unwrap();
+        record_client_config_with_daemon(&dir, &TokenSource::Fd(9), None, None).unwrap();
         let cfg = load_client_config(&dir).unwrap();
         assert!(cfg.token_source.to_source().is_err());
     }
@@ -397,10 +388,11 @@ mod tests {
     #[test]
     fn proxy_credentials_are_never_recorded() {
         let dir = tmp_state("proxyredact");
-        record_client_config(
+        record_client_config_with_daemon(
             &dir,
             &TokenSource::File(PathBuf::from("/run/secrets/token")),
             Some("http://user:hunter2@127.0.0.1:3128"),
+            None,
         )
         .unwrap();
         let cfg = load_client_config(&dir).unwrap();
@@ -455,9 +447,10 @@ mod tests {
         assert!(assemble_daemon_args(&dir, &fd_cfg).is_err());
 
         // Missing daemon section must fail closed
-        record_client_config(
+        record_client_config_with_daemon(
             &dir,
             &TokenSource::File(PathBuf::from("/run/secrets/t")),
+            None,
             None,
         )
         .unwrap();

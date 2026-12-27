@@ -338,7 +338,7 @@ impl DaemonStatusLockGuard {
     }
 }
 
-fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let json = serde_json::to_string_pretty(value)?;
     let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let mut f = OpenOptions::new()

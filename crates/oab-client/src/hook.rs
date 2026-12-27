@@ -1,6 +1,5 @@
 use crate::inbox::{
-    now_ms, read_in_flight, read_unread, read_unread_after, read_watermark,
-    DEFAULT_READ_UNREAD_LIMIT,
+    read_in_flight, read_unread, read_unread_after, read_watermark, DEFAULT_READ_UNREAD_LIMIT,
 };
 use crate::lock::is_waiter_alive;
 use anyhow::Result;
@@ -21,10 +20,6 @@ pub enum HookDecision {
     WakeRearm {
         reason: String,
     },
-}
-
-pub fn evaluate_hook(state_dir: &Path, grace_secs: u64) -> Result<HookDecision> {
-    evaluate_hook_at(state_dir, grace_secs, now_ms())
 }
 
 pub fn evaluate_hook_at(
