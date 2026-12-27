@@ -1,7 +1,7 @@
 //! Daemon-supervision tick for `oab-client hook-check` (#1725 / #1726).
 
 use crate::client_config::{assemble_daemon_args, load_client_config};
-use crate::gateway::{read_daemon_status, DEGRADED_REASON_PROXY_AUTH};
+use crate::gateway::{read_daemon_status, write_json_0600_atomic, DEGRADED_REASON_PROXY_AUTH};
 use crate::hook::{evaluate_hook_at, HookDecision};
 use crate::inbox::{ensure_state_dir, now_ms};
 use crate::lock::{daemon_lock_path, probe_lock_info, DAEMON_LOCK_FILE};
@@ -179,29 +179,6 @@ pub fn spawn_ring_log_path(state_dir: &Path) -> PathBuf {
 
 pub fn breaker_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(BREAKER_STATE_FILE)
-}
-
-fn write_json_0600_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    let json = serde_json::to_string_pretty(value)?;
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)
-        .with_context(|| format!("failed to open temp file {}", tmp_path.display()))?;
-    f.write_all(json.as_bytes())?;
-    f.write_all(b"\n")?;
-    f.sync_all()?;
-    std::fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to rename {} -> {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
-    Ok(())
 }
 
 pub fn read_breaker_state(state_dir: &Path) -> BreakerState {
@@ -443,52 +420,6 @@ pub fn evaluate_combined_hook_with_options(
         tick_cadence_secs,
         degraded_threshold_secs,
         spawn_daemon_detached,
-    )
-}
-
-pub fn evaluate_combined_hook_with_launcher<F>(
-    state_dir: &Path,
-    grace_secs: u64,
-    dry_run: bool,
-    repair_wait_ms: u64,
-    current_ms: u64,
-    launcher: F,
-) -> Result<CombinedHookVerdict>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
-    evaluate_combined_hook_with_launcher_and_cadence(
-        state_dir,
-        grace_secs,
-        dry_run,
-        repair_wait_ms,
-        current_ms,
-        DEFAULT_TICK_CADENCE_SECS,
-        launcher,
-    )
-}
-
-pub fn evaluate_combined_hook_with_launcher_and_cadence<F>(
-    state_dir: &Path,
-    grace_secs: u64,
-    dry_run: bool,
-    repair_wait_ms: u64,
-    current_ms: u64,
-    tick_cadence_secs: u64,
-    launcher: F,
-) -> Result<CombinedHookVerdict>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
-    evaluate_combined_hook_with_launcher_and_options(
-        state_dir,
-        grace_secs,
-        dry_run,
-        repair_wait_ms,
-        current_ms,
-        tick_cadence_secs,
-        DEFAULT_DEGRADED_THRESHOLD_SECS,
-        launcher,
     )
 }
 
@@ -872,12 +803,14 @@ mod tests {
         let _waiter = WaiterLock::acquire(dir.path()).unwrap();
 
         let launched = Cell::new(false);
-        let res = evaluate_combined_hook_with_launcher(
+        let res = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched.set(true);
                 Ok(())
@@ -926,12 +859,14 @@ mod tests {
             Some(make_cfg("")),
         )
         .unwrap();
-        let res_bad = evaluate_combined_hook_with_launcher(
+        let res_bad = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             spawn_daemon_detached,
         )
         .unwrap();
@@ -948,12 +883,14 @@ mod tests {
         )
         .unwrap();
         let seen_bot_id = std::cell::RefCell::new(String::new());
-        let res_ok = evaluate_combined_hook_with_launcher(
+        let res_ok = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             1_700_000_010_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |d| {
                 let cfg = load_client_config(d)?;
                 *seen_bot_id.borrow_mut() = cfg.daemon.unwrap().bot_id;
@@ -996,12 +933,14 @@ mod tests {
         .unwrap();
 
         let launched = Cell::new(false);
-        let first = evaluate_combined_hook_with_launcher(
+        let first = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             now_secs * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched.set(true);
                 Ok(())
@@ -1014,12 +953,14 @@ mod tests {
         assert!(first.escalate);
 
         // Second tick in same window -> escalated_churn with escalate=false
-        let second = evaluate_combined_hook_with_launcher(
+        let second = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (now_secs + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1199,12 +1140,20 @@ mod tests {
         .unwrap();
 
         let launched = Cell::new(false);
-        let starting =
-            evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |_| {
+        let starting = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| {
                 launched.set(true);
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(!launched.get(), "starting daemon must not be respawned");
         assert_eq!(starting.verdict, SupervisionVerdict::Healthy);
         assert_eq!(starting.exit_code, 0);
@@ -1216,12 +1165,14 @@ mod tests {
         // Past STARTUP_GRACE_SECS, if the exact (pid, pid_start_time) is STILL alive,
         // B11 option (a): do NOT spawn a duplicate; escalate as daemon_start_timeout.
         let launched_late = Cell::new(false);
-        let late = evaluate_combined_hook_with_launcher(
+        let late = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 - 10 + STARTUP_GRACE_SECS) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched_late.set(true);
                 Ok(())
@@ -1239,12 +1190,14 @@ mod tests {
         assert_eq!(late.supervision.attempts_in_window, 0);
 
         // Second tick inside 600s for the same stuck PID stays RepairFailed but dedupes escalate.
-        let late_dup = evaluate_combined_hook_with_launcher(
+        let late_dup = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 - 10 + STARTUP_GRACE_SECS + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| panic!("must not launch while stuck PID is alive"),
         )
         .unwrap();
@@ -1256,12 +1209,14 @@ mod tests {
         );
 
         // After WINDOW_SECS (600s), escalation re-arms for the still-stuck PID.
-        let late_rearm = evaluate_combined_hook_with_launcher(
+        let late_rearm = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 - 10 + STARTUP_GRACE_SECS + WINDOW_SECS) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| panic!("must not launch while stuck PID is alive"),
         )
         .unwrap();
@@ -1276,12 +1231,14 @@ mod tests {
         let mut brk = read_breaker_state(dir.path());
         brk.last_start_timeout_pid = Some(pid.wrapping_add(1));
         write_breaker_state(dir.path(), &brk).unwrap();
-        let late_new_pid = evaluate_combined_hook_with_launcher(
+        let late_new_pid = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 - 10 + STARTUP_GRACE_SECS + WINDOW_SECS + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| panic!("must not launch while stuck PID is alive"),
         )
         .unwrap();
@@ -1303,12 +1260,14 @@ mod tests {
         )
         .unwrap();
         let launched_dead = Cell::new(false);
-        let dead = evaluate_combined_hook_with_launcher(
+        let dead = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 - 10 + STARTUP_GRACE_SECS) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched_dead.set(true);
                 Ok(())
@@ -1343,11 +1302,17 @@ mod tests {
         )
         .unwrap();
         write_ready_daemon(dir.path(), pid, start);
-        let healthy =
-            evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |_| {
-                panic!("must not launch when healthy")
-            })
-            .unwrap();
+        let healthy = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| panic!("must not launch when healthy"),
+        )
+        .unwrap();
         assert_eq!(healthy.verdict, SupervisionVerdict::Healthy);
         assert_eq!(healthy.supervision.reason, "daemon_ready");
         assert!(healthy.supervision.daemon_healthy);
@@ -1363,12 +1328,20 @@ mod tests {
         let start = process_start_time(pid);
 
         // Attempt 1: launcher brings daemon READY -> Repaired (exit 1)
-        let res1 =
-            evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |d| {
+        let res1 = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |d| {
                 write_ready_daemon(d, pid, start);
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(res1.verdict, SupervisionVerdict::Repaired);
         assert_eq!(res1.exit_code, 1);
         assert!(!res1.escalate);
@@ -1376,12 +1349,14 @@ mod tests {
 
         // Daemon dies again; Attempts 2 & 3 fail to bring daemon READY -> RepairFailed (exit 2)
         std::fs::remove_file(crate::gateway::daemon_status_path(dir.path())).unwrap();
-        let res2 = evaluate_combined_hook_with_launcher(
+        let res2 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 10) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1389,12 +1364,14 @@ mod tests {
         assert_eq!(res2.exit_code, 2);
         assert_eq!(res2.supervision.attempts_in_window, 2);
 
-        let res3 = evaluate_combined_hook_with_launcher(
+        let res3 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 20) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1404,12 +1381,14 @@ mod tests {
 
         // AC5: 4th would-be relaunch inside 600s -> BreakerOpen (exit 3), no launch, escalate=true once
         let launched4 = Cell::new(false);
-        let res4 = evaluate_combined_hook_with_launcher(
+        let res4 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 30) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched4.set(true);
                 Ok(())
@@ -1422,12 +1401,14 @@ mod tests {
         assert!(res4.escalate);
 
         // Later tick in same window -> BreakerOpen with escalate=false
-        let res5 = evaluate_combined_hook_with_launcher(
+        let res5 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 40) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched4.set(true);
                 Ok(())
@@ -1440,12 +1421,14 @@ mod tests {
         assert!(!res5.escalate);
 
         // AC6 + AC8: After 600s window expires, old attempts are pruned and relaunch resumes
-        let res6 = evaluate_combined_hook_with_launcher(
+        let res6 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 601) * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |d| {
                 write_ready_daemon(d, pid, start);
                 Ok(())
@@ -1474,10 +1457,19 @@ mod tests {
         let before = std::fs::read(breaker_state_path(dir.path())).unwrap();
 
         let launched = Cell::new(false);
-        let dry = evaluate_combined_hook_with_launcher(dir.path(), 120, true, 0, t0 * 1000, |_| {
-            launched.set(true);
-            Ok(())
-        })
+        let dry = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            true,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| {
+                launched.set(true);
+                Ok(())
+            },
+        )
         .unwrap();
         assert!(!launched.get());
         assert_eq!(dry.verdict, SupervisionVerdict::BreakerOpen);
@@ -1503,12 +1495,20 @@ mod tests {
         // Hold tick lock -> concurrent tick must be read-only with concurrent_tick=true
         let _guard = TickLockGuard::try_acquire(dir.path()).unwrap().unwrap();
         let launched = Cell::new(false);
-        let res =
-            evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |_| {
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| {
                 launched.set(true);
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(!launched.get());
         assert!(res.concurrent_tick);
         assert!(!breaker_state_path(dir.path()).exists());
@@ -1526,9 +1526,17 @@ mod tests {
         writer.append_message(&sample_msg("m1")).unwrap();
         write_ready_daemon(dir.path(), pid, start);
 
-        let res =
-            evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |_| Ok(()))
-                .unwrap();
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+        )
+        .unwrap();
         assert_eq!(res.verdict, SupervisionVerdict::Healthy);
         assert!(!res.escalate);
         assert_eq!(
@@ -1556,11 +1564,20 @@ mod tests {
         // Pre-repair: daemon absent, inbox empty, waiter absent (pre-repair wake would be WakeRearm).
         // Repair launcher brings daemon ready AND starts a waiter.
         let _waiter_holder: std::cell::RefCell<Option<WaiterLock>> = std::cell::RefCell::new(None);
-        let res = evaluate_combined_hook_with_launcher(dir.path(), 120, false, 0, t0 * 1000, |d| {
-            write_ready_daemon(d, pid, start);
-            *_waiter_holder.borrow_mut() = Some(WaiterLock::acquire(d).unwrap());
-            Ok(())
-        })
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |d| {
+                write_ready_daemon(d, pid, start);
+                *_waiter_holder.borrow_mut() = Some(WaiterLock::acquire(d).unwrap());
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert_eq!(res.verdict, SupervisionVerdict::Repaired);
@@ -1574,14 +1591,22 @@ mod tests {
         // Also verify post-repair WakeDelivery when repair brings daemon ready and an unread message arrives.
         drop(_waiter_holder);
         let dir2 = TempDir::new().unwrap();
-        let res2 =
-            evaluate_combined_hook_with_launcher(dir2.path(), 120, false, 0, t0 * 1000, |d| {
+        let res2 = evaluate_combined_hook_with_launcher_and_options(
+            dir2.path(),
+            120,
+            false,
+            0,
+            t0 * 1000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |d| {
                 write_ready_daemon(d, pid, start);
                 let mut writer = InboxWriter::open(d).unwrap();
                 writer.append_message(&sample_msg("m-post-repair")).unwrap();
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         assert_eq!(res2.verdict, SupervisionVerdict::Repaired);
         assert_eq!(
@@ -1611,13 +1636,14 @@ mod tests {
 
         // Ticks 1..=3 at t0, t0+300, t0+600 all fail to bring daemon ready.
         for (i, offset) in [0u64, 300, 600].into_iter().enumerate() {
-            let res = evaluate_combined_hook_with_launcher_and_cadence(
+            let res = evaluate_combined_hook_with_launcher_and_options(
                 dir.path(),
                 120,
                 false,
                 0,
                 (t0 + offset) * 1000,
                 cadence,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
                 |_| Ok(()),
             )
             .unwrap();
@@ -1627,13 +1653,14 @@ mod tests {
 
         // Tick 4 at t0+900 (plus 15s jitter -> t0+915) MUST still trip BreakerOpen.
         let launched4 = Cell::new(false);
-        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res4 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 915) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched4.set(true);
                 Ok(())
@@ -1650,13 +1677,14 @@ mod tests {
 
         // At t0+1201, the scaled 1201s window has expired for t0 (1201 < 1201 is false).
         let launched5 = Cell::new(false);
-        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res5 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 1201) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched5.set(true);
                 Ok(())
@@ -1678,13 +1706,14 @@ mod tests {
         let cadence = 60u64;
 
         for (i, offset) in [0u64, 60, 120].into_iter().enumerate() {
-            let res = evaluate_combined_hook_with_launcher_and_cadence(
+            let res = evaluate_combined_hook_with_launcher_and_options(
                 dir.path(),
                 120,
                 false,
                 0,
                 (t0 + offset) * 1000,
                 cadence,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
                 |_| Ok(()),
             )
             .unwrap();
@@ -1693,13 +1722,14 @@ mod tests {
         }
 
         let launched4 = Cell::new(false);
-        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res4 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 180) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched4.set(true);
                 Ok(())
@@ -1713,13 +1743,14 @@ mod tests {
 
         // At t0+601, default 600s window has expired for t0.
         let launched5 = Cell::new(false);
-        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res5 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 601) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched5.set(true);
                 Ok(())
@@ -1765,13 +1796,14 @@ mod tests {
 
         // First churn tick escalates.
         write_churn_at(t0);
-        let first = evaluate_combined_hook_with_launcher_and_cadence(
+        let first = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             t0 * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1781,13 +1813,14 @@ mod tests {
         // Within fixed 600s window (t0 + 599), churn MUST NOT re-escalate.
         let t_within = t0 + WINDOW_SECS - 1;
         write_churn_at(t_within);
-        let within = evaluate_combined_hook_with_launcher_and_cadence(
+        let within = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             t_within * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1800,13 +1833,14 @@ mod tests {
         // At t0 + 600, churn MUST re-escalate even though breaker window is 1201s.
         let t_after = t0 + WINDOW_SECS;
         write_churn_at(t_after);
-        let after = evaluate_combined_hook_with_launcher_and_cadence(
+        let after = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             t_after * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| Ok(()),
         )
         .unwrap();
@@ -1825,13 +1859,14 @@ mod tests {
 
         // Ticks 1..=3 at t0, t0+300, t0+600.
         for (i, offset) in [0u64, 300, 600].into_iter().enumerate() {
-            let res = evaluate_combined_hook_with_launcher_and_cadence(
+            let res = evaluate_combined_hook_with_launcher_and_options(
                 dir.path(),
                 120,
                 false,
                 0,
                 (t0 + offset) * 1000,
                 cadence,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
                 |_| Ok(()),
             )
             .unwrap();
@@ -1842,13 +1877,14 @@ mod tests {
         // Tick 4 delayed by one full cadence (nominal t0+900 + 300 jitter = t0+1200)
         // MUST retain t0 under strict `<` retention (1200 < 1201) and trip BreakerOpen.
         let launched4 = Cell::new(false);
-        let res4 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res4 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 1200) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched4.set(true);
                 Ok(())
@@ -1865,13 +1901,14 @@ mod tests {
 
         // One second past the boundary (t0+1201), t0 is pruned and relaunch resumes.
         let launched5 = Cell::new(false);
-        let res5 = evaluate_combined_hook_with_launcher_and_cadence(
+        let res5 = evaluate_combined_hook_with_launcher_and_options(
             dir.path(),
             120,
             false,
             0,
             (t0 + 1201) * 1000,
             cadence,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
             |_| {
                 launched5.set(true);
                 Ok(())
