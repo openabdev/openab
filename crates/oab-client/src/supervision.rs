@@ -4,14 +4,15 @@ use crate::client_config::{assemble_daemon_args, load_client_config};
 use crate::gateway::{read_daemon_status, write_json_0600_atomic, DEGRADED_REASON_PROXY_AUTH};
 use crate::hook::{evaluate_hook_at, HookDecision};
 use crate::inbox::{ensure_state_dir, now_ms};
-use crate::lock::{daemon_lock_path, probe_lock_info, DAEMON_LOCK_FILE};
+use crate::lock::{
+    daemon_lock_path, is_flock_held, probe_lock_info, try_flock_exclusive, DAEMON_LOCK_FILE,
+};
 use crate::process::{is_pid_alive_with_start_time, process_start_time};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::fd::AsRawFd;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -325,43 +326,12 @@ impl TickLockGuard {
     fn try_acquire(state_dir: &Path) -> Result<Option<Self>> {
         ensure_state_dir(state_dir)?;
         let path = state_dir.join(HOOK_CHECK_LOCK_FILE);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("failed to open tick lock {}", path.display()))?;
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                return Ok(Some(Self { _file: file }));
-            }
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                ErrorKind::WouldBlock => return Ok(None),
-                ErrorKind::Interrupted => continue,
-                _ => {
-                    return Err(err).with_context(|| format!("flock failed on {}", path.display()))
-                }
-            }
-        }
+        Ok(try_flock_exclusive(&path)?.map(|file| Self { _file: file }))
     }
 }
 
 fn is_tick_lock_held_readonly(state_dir: &Path) -> bool {
-    let path = state_dir.join(HOOK_CHECK_LOCK_FILE);
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
-        return false;
-    };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        false
-    } else {
-        std::io::Error::last_os_error().kind() == ErrorKind::WouldBlock
-    }
+    is_flock_held(&state_dir.join(HOOK_CHECK_LOCK_FILE), false)
 }
 
 /// Spawn `oab-client daemon ...` detached in its own session (`setsid`) with

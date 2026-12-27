@@ -180,6 +180,54 @@ pub fn probe_lock_info(state_dir: &Path, filename: &str) -> Result<Option<Waiter
     Ok(None)
 }
 
+/// Try to acquire a non-blocking exclusive `flock` on `path`, creating the file
+/// with mode `0600` if it does not exist. Returns `Ok(None)` when another holder
+/// owns the lock (`EWOULDBLOCK`), retrying on `EINTR`.
+pub(crate) fn try_flock_exclusive(path: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to open lock {}", path.display()))?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            ErrorKind::WouldBlock => return Ok(None),
+            ErrorKind::Interrupted => continue,
+            _ => return Err(err).with_context(|| format!("flock failed on {}", path.display())),
+        }
+    }
+}
+
+/// Probe whether an exclusive `flock` is currently held on `path`.
+///
+/// When `create` is `false`, a missing lock file returns `false` without
+/// creating it (preserving read-only / dry-run semantics).
+pub(crate) fn is_flock_held(path: &Path, create: bool) -> bool {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    if create {
+        opts.create(true).truncate(false).mode(0o600);
+    }
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        std::io::Error::last_os_error().kind() == ErrorKind::WouldBlock
+    }
+}
+
 /// Probe whether an `oab-client wait` process currently holds the `flock`.
 pub fn is_waiter_alive(state_dir: &Path) -> Result<bool> {
     Ok(probe_lock_info(state_dir, WAITER_LOCK_FILE)?.is_some())
@@ -189,6 +237,26 @@ pub fn is_waiter_alive(state_dir: &Path) -> Result<bool> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn is_flock_held_readonly_does_not_create_missing_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("tick.lock");
+        assert!(!path.exists());
+        assert!(!is_flock_held(&path, false));
+        assert!(
+            !path.exists(),
+            "readonly probe must not create missing lock file"
+        );
+
+        let guard = try_flock_exclusive(&path).unwrap().expect("should acquire");
+        assert!(path.exists());
+        assert!(is_flock_held(&path, false));
+        assert!(try_flock_exclusive(&path).unwrap().is_none());
+
+        drop(guard);
+        assert!(!is_flock_held(&path, false));
+    }
 
     #[test]
     fn waiter_lock_reports_alive_while_held_and_dead_after_drop() {
