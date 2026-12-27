@@ -769,7 +769,7 @@ mod tests {
             key_source: Box::new(crate::token::TokenSource::File(key_file)),
             allow_insecure_url: true,
         };
-        crate::client_config::record_client_config(&dir, &source, None).unwrap();
+        crate::client_config::record_client_config_with_daemon(&dir, &source, None, None).unwrap();
         dir
     }
 
@@ -965,7 +965,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_reply_routes_vendor_degraded_record_and_clear() {
-        use crate::client_config::record_client_config;
+        use crate::client_config::record_client_config_with_daemon;
         use crate::gateway::{read_daemon_status, write_daemon_status, DaemonStatus};
         use crate::trusted::TRUSTED_SENDERS_FILE;
         use std::os::unix::fs::PermissionsExt;
@@ -1048,7 +1048,7 @@ mod tests {
             key_source: Box::new(TokenSource::File(key_path)),
             allow_insecure_url: true,
         };
-        record_client_config(dir.path(), &source, None).unwrap();
+        record_client_config_with_daemon(dir.path(), &source, None, None).unwrap();
 
         // Through full run_reply path: 503 -> vendor_auth recorded in daemon_status.json.
         assert!(run_reply(dir.path(), 1, "hello").await.is_err());

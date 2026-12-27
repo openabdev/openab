@@ -17,10 +17,6 @@ pub struct WaiterInfo {
     pub started_at_ms: u64,
 }
 
-pub fn waiter_lock_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(WAITER_LOCK_FILE)
-}
-
 pub fn daemon_lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DAEMON_LOCK_FILE)
 }
@@ -187,11 +183,6 @@ pub fn probe_lock_info(state_dir: &Path, filename: &str) -> Result<Option<Waiter
 /// Probe whether an `oab-client wait` process currently holds the `flock`.
 pub fn is_waiter_alive(state_dir: &Path) -> Result<bool> {
     Ok(probe_lock_info(state_dir, WAITER_LOCK_FILE)?.is_some())
-}
-
-/// Probe whether an `oab-client daemon` process currently holds the `flock`.
-pub fn is_daemon_alive(state_dir: &Path) -> Result<bool> {
-    Ok(probe_lock_info(state_dir, DAEMON_LOCK_FILE)?.is_some())
 }
 
 #[cfg(test)]

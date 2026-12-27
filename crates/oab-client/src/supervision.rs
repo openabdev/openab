@@ -70,25 +70,6 @@ impl SupervisionVerdict {
             SupervisionVerdict::EscalatedChurn => 4,
         }
     }
-
-    /// Severity rank per D1:
-    /// `breaker_open` / `escalated_churn` > `repair_failed` > `repaired` > `healthy`.
-    pub fn severity(self) -> u8 {
-        match self {
-            SupervisionVerdict::Healthy => 0,
-            SupervisionVerdict::Repaired => 1,
-            SupervisionVerdict::RepairFailed => 2,
-            SupervisionVerdict::BreakerOpen | SupervisionVerdict::EscalatedChurn => 3,
-        }
-    }
-
-    pub fn max_by_severity(self, other: Self) -> Self {
-        if other.severity() > self.severity() {
-            other
-        } else {
-            self
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,10 +114,6 @@ pub struct BreakerState {
 }
 
 impl BreakerState {
-    pub fn prune(&mut self, now_secs: u64) {
-        self.prune_with_window(now_secs, WINDOW_SECS);
-    }
-
     pub fn prune_with_window(&mut self, now_secs: u64, window_secs: u64) {
         self.attempts
             .retain(|&ts| now_secs.saturating_sub(ts) < window_secs);
@@ -339,19 +316,6 @@ pub fn last_spawn_startup_state(entries: &[SpawnLogEntry], now_secs: u64) -> Spa
     }
 }
 
-/// Return true when the most recently spawned daemon PID is still alive
-/// (matching `(pid, pid_start_time)`) and within `STARTUP_GRACE_SECS` of its
-/// `start_ts`. Used to prevent duplicate spawns and double-burned breaker
-/// budget while a slow startup (e.g. token vending) is still in flight.
-pub fn is_daemon_starting(entries: &[SpawnLogEntry], now_secs: u64) -> bool {
-    last_spawn_startup_state(entries, now_secs) == SpawnStartupState::Starting
-}
-
-/// Detect daemon churn within the default rolling `WINDOW_SECS` (600 s) window.
-pub fn detect_churn(entries: &[SpawnLogEntry], now_secs: u64) -> bool {
-    detect_churn_with_window(entries, now_secs, WINDOW_SECS)
-}
-
 /// Detect daemon churn by counting distinct PIDs started (`start_ts`) within
 /// the cadence-scaled window (`effective_breaker_window_secs`): returns true
 /// when `>= CHURN_MIN_DISTINCT_PIDS` (3) distinct PIDs were started inside
@@ -459,38 +423,6 @@ pub fn spawn_daemon_detached(state_dir: &Path) -> Result<()> {
     });
     let _ = write_spawn_ring_log(state_dir, &entries);
     Ok(())
-}
-
-pub fn evaluate_combined_hook(
-    state_dir: &Path,
-    grace_secs: u64,
-    dry_run: bool,
-    repair_wait_ms: u64,
-) -> Result<CombinedHookVerdict> {
-    evaluate_combined_hook_with_cadence(
-        state_dir,
-        grace_secs,
-        dry_run,
-        repair_wait_ms,
-        DEFAULT_TICK_CADENCE_SECS,
-    )
-}
-
-pub fn evaluate_combined_hook_with_cadence(
-    state_dir: &Path,
-    grace_secs: u64,
-    dry_run: bool,
-    repair_wait_ms: u64,
-    tick_cadence_secs: u64,
-) -> Result<CombinedHookVerdict> {
-    evaluate_combined_hook_with_options(
-        state_dir,
-        grace_secs,
-        dry_run,
-        repair_wait_ms,
-        tick_cadence_secs,
-        DEFAULT_DEGRADED_THRESHOLD_SECS,
-    )
 }
 
 pub fn evaluate_combined_hook_with_options(
@@ -1108,7 +1040,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert!(!detect_churn(&two_pids, now_secs));
+        assert!(!detect_churn_with_window(&two_pids, now_secs, WINDOW_SECS));
 
         // 3 entries with the same PID (deduplicated) stays silent.
         let duplicate_pid = vec![
@@ -1128,7 +1060,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert!(!detect_churn(&duplicate_pid, now_secs));
+        assert!(!detect_churn_with_window(
+            &duplicate_pid,
+            now_secs,
+            WINDOW_SECS
+        ));
 
         // Old spawn outside WINDOW_SECS is ignored -> only 2 distinct PIDs in window.
         let outside_window = vec![
@@ -1148,7 +1084,11 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert!(!detect_churn(&outside_window, now_secs));
+        assert!(!detect_churn_with_window(
+            &outside_window,
+            now_secs,
+            WINDOW_SECS
+        ));
         // Under a scaled 300s-cadence window (1201s), all 3 PIDs count as churn.
         let scaled_window = effective_breaker_window_secs(WINDOW_SECS, 300);
         assert!(detect_churn_with_window(
@@ -1210,7 +1150,11 @@ mod tests {
             );
             spawned_pids.push(entries[i].pid);
             if i < 2 {
-                assert!(!detect_churn(&entries, now_ms() / 1000));
+                assert!(!detect_churn_with_window(
+                    &entries,
+                    now_ms() / 1000,
+                    WINDOW_SECS
+                ));
             }
         }
 
@@ -1218,11 +1162,15 @@ mod tests {
         assert_eq!(entries.len(), 3);
         let now_secs = now_ms() / 1000;
         assert!(
-            detect_churn(&entries, now_secs),
+            detect_churn_with_window(&entries, now_secs, WINDOW_SECS),
             "3 distinct PIDs from spawn_daemon_detached inside window must detect churn"
         );
         // After window expires, those entries no longer trigger churn.
-        assert!(!detect_churn(&entries, now_secs + WINDOW_SECS));
+        assert!(!detect_churn_with_window(
+            &entries,
+            now_secs + WINDOW_SECS,
+            WINDOW_SECS
+        ));
 
         // Clean up any spawned child processes that may still be exiting.
         for pid in spawned_pids {
@@ -1596,17 +1544,6 @@ mod tests {
         assert!(json.get("supervision").is_some());
         assert!(json.get("wake").is_some());
         assert_eq!(json.get("escalate"), Some(&serde_json::Value::Bool(false)));
-    }
-
-    #[test]
-    fn severity_order_matches_d1() {
-        use SupervisionVerdict::*;
-        assert!(BreakerOpen.severity() > RepairFailed.severity());
-        assert!(EscalatedChurn.severity() > RepairFailed.severity());
-        assert!(RepairFailed.severity() > Repaired.severity());
-        assert!(Repaired.severity() > Healthy.severity());
-        assert_eq!(Healthy.max_by_severity(Repaired), Repaired);
-        assert_eq!(Repaired.max_by_severity(BreakerOpen), BreakerOpen);
     }
 
     #[test]
