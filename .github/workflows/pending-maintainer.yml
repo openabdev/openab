@@ -244,7 +244,7 @@ jobs:
               });
               const ciRed = status.state === 'failure'
                 || checkRuns.some(c => c.conclusion === 'failure');
-              if (ciRed) {
+              if (ciRed && pr.user?.type !== 'Bot') {
                 if (labels.includes(MAINTAINER)) {
                   await github.rest.issues.removeLabel({
                     ...context.repo,
@@ -261,6 +261,8 @@ jobs:
                 }
                 console.log(`#${prNumber} — CI failing, flipped to ${CONTRIBUTOR}`);
                 continue;
+              } else if (ciRed) {
+                console.log(`#${prNumber} — CI failing on bot PR (${pr.user.login}), skipping ${CONTRIBUTOR} flip`);
               }
 
               // Check last human interaction across issue comments, formal PR reviews,
