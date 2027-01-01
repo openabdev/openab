@@ -109,7 +109,7 @@ jobs:
 
   build-darwin:
     needs: verify-tag
-    runs-on: [self-hosted, macOS, ARM64, ci-selfhosted]
+    runs-on: [self-hosted, macOS, ARM64, macmini, openab]
     timeout-minutes: 10
     defaults:
       run:
