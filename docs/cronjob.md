@@ -274,10 +274,12 @@ timezone = "Asia/Taipei"
 ```
 
 1. Every scheduler tick (~1 minute), the file's modification time is checked
-2. If the file changed → re-parse and replace the dynamic job list
+2. If the file changed and parses successfully → replace the dynamic job list. A valid but empty `cronjob.toml` intentionally clears all dynamic jobs.
 3. `config.toml` `[[cron.jobs]]` are the **immutable baseline**; `cronjob.toml` jobs are the **dynamic overlay**
-4. Invalid TOML or bad entries are logged and skipped — baseline jobs are never affected
-5. Deleting the file removes all dynamic jobs (baseline jobs continue)
+4. Individual bad entries in otherwise valid TOML are logged and skipped; valid entries in the same file still load. Baseline jobs are never affected.
+5. If the TOML is malformed or the file cannot be read, the scheduler keeps the last valid in-memory dynamic job list and logs a warning. At startup there is no last-known-good list yet, so no dynamic jobs are loaded until the file becomes valid.
+6. Failed loads are retried on later ticks even if the file does not change again, so a transient read error can recover automatically; the warning may repeat once per minute while the file remains unloadable.
+7. Deleting the file removes all dynamic jobs (baseline jobs continue)
 
 ### Agent-Managed Schedules
 
@@ -453,7 +455,7 @@ See [Kubernetes CronJob Reference Architecture](cronjob_k8s_refarch.md) for the 
 | Job skipped | Previous execution still running | Check logs for `skipping cronjob, previous execution still running` |
 | Channel not found | Bot not in channel | Invite the bot to the target channel |
 | Usercron not reloading | File not saved / wrong path | Check logs for `usercron file changed, reloading` |
-| Usercron parse error | Invalid TOML syntax | Check logs for `failed to parse usercron file` |
+| Usercron parse error | Invalid TOML syntax | Check logs for `failed to parse usercron file`; the last valid in-memory jobs are preserved until the file is fixed and reload succeeds |
 | Usercron job stopped running (e.g. after upgrade) | Another entry earlier in the file has the same `id` (compared after trimming), so this one is skipped | Check logs for `usercron: duplicate id (compared after trimming), skipping`; make the ids unique |
 | Goal job does not auto-disable | Command did not exit `0` or output did not include `disable_on_success_match` | Run the command manually and confirm both conditions |
 | Usercron job with `id` creates a new thread on every run | `thread_id` writeback failed (e.g. agent or OpenAB cannot write the file) | Check logs for `failed to persist usercron thread_id`; see [Thread Behavior](#thread-behavior) |
