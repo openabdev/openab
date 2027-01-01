@@ -22,7 +22,6 @@ jobs:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-issues: write
-          permission-metadata: read
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           github-token: ${{ steps.app-token.outputs.token }}
@@ -53,22 +52,10 @@ jobs:
               return;
             }
 
-            // Exempt repository maintainers (admin or maintain role only; fail-closed on errors/404)
-            const MAINTAINER_ROLES = new Set(['admin', 'maintain']);
-            let maintainerRole = null;
-            let isMaintainer = false;
-            try {
-              const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
-                ...context.repo,
-                username: pr.user.login
-              });
-              maintainerRole = perm?.role_name ?? perm?.permission ?? null;
-              isMaintainer = MAINTAINER_ROLES.has(maintainerRole);
-            } catch (e) {
-              console.log(`Could not resolve collaborator permission for ${pr.user.login} (status=${e.status ?? 'unknown'}); failing closed`);
-            }
-            if (isMaintainer) {
-              console.log(`Skipping discussion check for maintainer ${pr.user.login} (${maintainerRole})`);
+            // Exempt maintainers based on repository author_association (matching TRUSTED_APPROVER_ASSOCIATIONS)
+            const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            if (MAINTAINER_ASSOCIATIONS.has(pr.author_association)) {
+              console.log(`Skipping discussion check for maintainer ${pr.user.login} (${pr.author_association})`);
               if (old) {
                 await github.rest.issues.deleteComment({ ...context.repo, comment_id: old.id });
               }
