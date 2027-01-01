@@ -13,7 +13,8 @@ use oab_client::lock::{
     probe_lock_info, WaiterLock, WatermarkLock, DAEMON_LOCK_FILE, WAITER_LOCK_FILE,
 };
 use oab_client::supervision::{
-    evaluate_combined_hook_with_options, DEFAULT_DEGRADED_THRESHOLD_SECS, DEFAULT_TICK_CADENCE_SECS,
+    evaluate_combined_hook_with_waiter_option, DEFAULT_DEGRADED_THRESHOLD_SECS,
+    DEFAULT_TICK_CADENCE_SECS,
 };
 use oab_client::token::{load_token, load_token_async, read_secret_file, TokenSource};
 use oab_client::uds::NotifyListener;
@@ -357,6 +358,12 @@ struct HookCheckArgs {
     /// Sustained degradation duration in seconds before reporting `daemon_degraded`.
     #[arg(long, default_value_t = DEFAULT_DEGRADED_THRESHOLD_SECS)]
     degraded_threshold_secs: u64,
+
+    /// Opt-in: relaunch detached `oab-client wait` when `WakeRearm` fires and no waiter
+    /// or `oab-client-supervise-waiter.sh` owns the state dir. Writes wake JSON to
+    /// `<state_dir>/logs/waiter.log` (do not enable when using `forward`).
+    #[arg(long, default_value_t = false)]
+    relaunch_waiter: bool,
 }
 
 #[derive(Args, Debug)]
@@ -539,13 +546,14 @@ async fn main() -> Result<()> {
             }
         }
         Commands::HookCheck(args) => {
-            let verdict = evaluate_combined_hook_with_options(
+            let verdict = evaluate_combined_hook_with_waiter_option(
                 &args.state_dir,
                 args.grace_secs,
                 args.dry_run,
                 args.repair_wait_ms,
                 args.tick_cadence_secs,
                 args.degraded_threshold_secs,
+                args.relaunch_waiter,
             )?;
             println!("{}", serde_json::to_string(&verdict)?);
             if verdict.exit_code != 0 {
