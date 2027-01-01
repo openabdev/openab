@@ -304,12 +304,13 @@ Gateway connection honours `--proxy-url` or the standard
 (first non-empty wins), with `NO_PROXY` / `no_proxy` bypass for the
 target host. The vending fetch and the Discord REST sends honour the
 same resolution. The CONNECT tunnel is set up first; TLS then runs to
-the target inside it. One documented caveat: the hand-rolled HTTPS
-clients trust the host's native root store in addition to webpki roots
-(so TLS-intercepting egress proxies with a locally installed CA work) —
-in such an environment the proxy operator is inside the trust base for
-token-bearing traffic. No proxy configured = direct connection,
-unchanged.
+the target inside it. One documented caveat: both the proxied Gateway
+WebSocket and the hand-rolled HTTPS clients share the same trust store
+(WebPKI roots plus the host's native root store, so TLS-intercepting
+egress proxies with a locally installed CA work) — in such an
+environment the proxy operator is inside the trust base for
+token-bearing traffic. Direct (non-proxied) Gateway connections remain
+WebPKI-only (unchanged).
 
 ### Proxy credential rotation and recovery contract (`HTTP 407`)
 
