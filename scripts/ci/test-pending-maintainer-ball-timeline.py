@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Replay tests for pending-maintainer.yml humanEvents ball-ownership logic (issue #1841).
+"""Replay tests for pending-maintainer.yml humanEvents ball-ownership logic (issues #1841, #1882).
 
 Validates YAML syntax and triggers, verifies the live workflow script matches
-the mirrored constants, filtering, ordering, approval guards, and symmetric
-label transitions, and replays edge-case fixtures.
+the mirrored constants, filtering, ordering, approval guards, closing-soon
+approval handling, and symmetric label transitions, and replays edge-case fixtures.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ EXCLUDED_BOTS = {"shaun-agent"}
 TRUSTED_APPROVER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
 MAINTAINER = "pending-maintainer"
 CONTRIBUTOR = "pending-contributor"
+CLOSING = "closing-soon"
 HEAD_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 OLD_SHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -32,36 +33,15 @@ def parse_ts(iso: str) -> float:
     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
 
-def decide_labels(
+def evaluate_ball_ownership(
     author_login: str,
-    labels: list[str],
     comments: list[dict],
     reviews: list[dict],
     review_comments: list[dict],
     *,
     head_sha: str = HEAD_SHA,
     timeline_events: list[dict] | None = None,
-    ci_red: bool = False,
-) -> tuple[str, list[str], list[tuple[str, str]]]:
-    """Mirror pending-maintainer.yml CI-red + humanEvents + symmetric label-flip logic."""
-    labels = list(labels)
-    ops: list[tuple[str, str]] = []
-
-    def remove_label(name: str) -> None:
-        if name in labels:
-            labels.remove(name)
-            ops.append(("remove", name))
-
-    def add_label(name: str) -> None:
-        if name not in labels:
-            labels.append(name)
-            ops.append(("add", name))
-
-    if ci_red:
-        remove_label(MAINTAINER)
-        add_label(CONTRIBUTOR)
-        return "ci-red", labels, ops
-
+) -> tuple[list[dict], dict | None, bool]:
     dismissed_at_by_review_id: dict[int, str] = {}
     if any(r.get("state") == "DISMISSED" for r in reviews) and timeline_events:
         for e in timeline_events:
@@ -108,20 +88,91 @@ def decide_labels(
     # Python sort is stable, matching JS Array.prototype.sort.
     human_events.sort(key=lambda e: e["at"])
 
-    if human_events:
-        last_event = human_events[-1]
-        is_non_author_approval = (
-            last_event.get("kind") == "review"
-            and last_event.get("state") == "APPROVED"
-            and last_event["login"] != author_login
-            and last_event.get("author_association") in TRUSTED_APPROVER_ASSOCIATIONS
-            and bool(last_event.get("commit_id"))
-            and last_event.get("commit_id") == head_sha
-        )
-        if last_event["login"] != author_login and not is_non_author_approval:
-            remove_label(MAINTAINER)
-            add_label(CONTRIBUTOR)
-            return f"contributor-ball:{last_event['kind']}:{last_event.get('state', '')}", labels, ops
+    last_event = human_events[-1] if human_events else None
+    is_non_author_approval = bool(
+        last_event
+        and last_event.get("kind") == "review"
+        and last_event.get("state") == "APPROVED"
+        and last_event["login"] != author_login
+        and last_event.get("author_association") in TRUSTED_APPROVER_ASSOCIATIONS
+        and bool(last_event.get("commit_id"))
+        and last_event.get("commit_id") == head_sha
+    )
+    return human_events, last_event, is_non_author_approval
+
+
+def decide_labels(
+    author_login: str,
+    labels: list[str],
+    comments: list[dict],
+    reviews: list[dict],
+    review_comments: list[dict],
+    *,
+    head_sha: str = HEAD_SHA,
+    timeline_events: list[dict] | None = None,
+    ci_red: bool = False,
+    closing_event_found: bool = True,
+    author_activity_after_closing: bool = False,
+) -> tuple[str, list[str], list[tuple[str, str]]]:
+    """Mirror pending-maintainer.yml closing-soon + CI-red + humanEvents + symmetric label-flip logic."""
+    labels = list(labels)
+    ops: list[tuple[str, str]] = []
+
+    def remove_label(name: str) -> None:
+        if name in labels:
+            labels.remove(name)
+            ops.append(("remove", name))
+
+    def add_label(name: str) -> None:
+        if name not in labels:
+            labels.append(name)
+            ops.append(("add", name))
+
+    if CLOSING in labels:
+        cleared_by_author_activity = False
+        if closing_event_found and author_activity_after_closing:
+            remove_label(CLOSING)
+            if CONTRIBUTOR in labels:
+                remove_label(CONTRIBUTOR)
+                add_label(CONTRIBUTOR)
+            cleared_by_author_activity = True
+
+        if not cleared_by_author_activity:
+            _, _, is_non_author_approval = evaluate_ball_ownership(
+                author_login,
+                comments,
+                reviews,
+                review_comments,
+                head_sha=head_sha,
+                timeline_events=timeline_events,
+            )
+            if is_non_author_approval:
+                remove_label(CLOSING)
+                remove_label(CONTRIBUTOR)
+                add_label(MAINTAINER)
+                return f"closing-soon:approved:{MAINTAINER}", labels, ops
+            if closing_event_found:
+                return "closing-soon:skip-no-author-response", labels, ops
+            return "closing-soon:skip-no-label-event", labels, ops
+
+    if ci_red:
+        remove_label(MAINTAINER)
+        add_label(CONTRIBUTOR)
+        return "ci-red", labels, ops
+
+    human_events, last_event, is_non_author_approval = evaluate_ball_ownership(
+        author_login,
+        comments,
+        reviews,
+        review_comments,
+        head_sha=head_sha,
+        timeline_events=timeline_events,
+    )
+
+    if human_events and last_event and last_event["login"] != author_login and not is_non_author_approval:
+        remove_label(MAINTAINER)
+        add_label(CONTRIBUTOR)
+        return f"contributor-ball:{last_event['kind']}:{last_event.get('state', '')}", labels, ops
 
     add_label(MAINTAINER)
     remove_label(CONTRIBUTOR)
@@ -156,16 +207,29 @@ def verify_workflow_script() -> None:
         "authorAssociation: r.author_association || null,",
         "commitId: r.commit_id || null",
         ".sort((a, b) => a.at - b.at);",
+        # Shared ball-ownership helper (reused by closing-soon & normal paths)
+        "const evaluateBallOwnership = async () => {",
+        "if (ballOwnership) return ballOwnership;",
+        "ballOwnership = { humanEvents, lastEvent, isNonAuthorApproval };",
         # Approval guard (kind, state, non-author, trusted association, head SHA binding)
-        "const isNonAuthorApproval =",
+        "const isNonAuthorApproval = Boolean(",
+        "lastEvent &&",
         "lastEvent.kind === 'review' &&",
         "lastEvent.state === 'APPROVED' &&",
         "lastEvent.login !== pr.user.login &&",
         "TRUSTED_APPROVER_ASSOCIATIONS.includes(lastEvent.authorAssociation) &&",
         "Boolean(lastEvent.commitId) &&",
-        "lastEvent.commitId === pr.head.sha;",
+        "lastEvent.commitId === pr.head.sha",
+        # closing-soon non-author approval guard (issue #1882)
+        "let clearedByAuthorActivity = false;",
+        "if (!clearedByAuthorActivity) {",
+        "const ball = await evaluateBallOwnership();",
+        "if (ball.isNonAuthorApproval) {",
+        "name: CLOSING",
+        "cleared ${CLOSING} and set ${MAINTAINER}",
         # Symmetric contributor-ball label transition (no stale-clock reset when already labeled)
-        "if (lastEvent.login !== pr.user.login && !isNonAuthorApproval) {",
+        "const { humanEvents, lastEvent, isNonAuthorApproval } = await evaluateBallOwnership();",
+        "if (humanEvents.length > 0 && lastEvent.login !== pr.user.login && !isNonAuthorApproval) {",
         "if (labels.includes(MAINTAINER)) {",
         "name: MAINTAINER",
         "if (!labels.includes(CONTRIBUTOR)) {",
@@ -178,6 +242,17 @@ def verify_workflow_script() -> None:
     ]
     for snippet in required_snippets:
         assert snippet in script, f"Missing expected snippet in {WORKFLOW}: {snippet!r}"
+
+    # Verify ordering: shared helper defined before closing-soon block, and
+    # non-author approval check runs before closing-soon early-exit logs.
+    helper_pos = script.index("const evaluateBallOwnership = async () => {")
+    closing_pos = script.index("if (labels.includes(CLOSING)) {")
+    approval_check_pos = script.index("if (ball.isNonAuthorApproval) {")
+    early_exit_pos = script.index("with no author response yet, skipping")
+    assert helper_pos < closing_pos, "evaluateBallOwnership must be defined before closing-soon block"
+    assert closing_pos < approval_check_pos < early_exit_pos, (
+        "ball.isNonAuthorApproval must be checked before the closing-soon early-exit"
+    )
 
 
 def run_fixtures() -> None:
@@ -449,6 +524,149 @@ def run_fixtures() -> None:
             f"set:{MAINTAINER}",
             [MAINTAINER],
             [("add", MAINTAINER)],
+        ),
+        # Issue #1882: closing-soon + non-author APPROVED review replay fixtures
+        (
+            "closing-soon + trusted non-author APPROVED on current head clears closing-soon and flips to pending-maintainer",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+            ),
+            f"closing-soon:approved:{MAINTAINER}",
+            [MAINTAINER],
+            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", MAINTAINER)],
+        ),
+        (
+            "closing-soon (without pending-contributor) + trusted non-author APPROVED clears closing-soon and adds pending-maintainer",
+            dict(
+                author_login="alice",
+                labels=[CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z", assoc="COLLABORATOR")],
+                review_comments=[],
+            ),
+            f"closing-soon:approved:{MAINTAINER}",
+            [MAINTAINER],
+            [("remove", CLOSING), ("add", MAINTAINER)],
+        ),
+        (
+            "closing-soon (no label event found) + trusted non-author APPROVED clears closing-soon and flips to pending-maintainer",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z", assoc="OWNER")],
+                review_comments=[],
+                closing_event_found=False,
+            ),
+            f"closing-soon:approved:{MAINTAINER}",
+            [MAINTAINER],
+            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", MAINTAINER)],
+        ),
+        (
+            "closing-soon + author activity after closing-soon still clears closing-soon and restarts pending-contributor",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[{"user": author, "created_at": "2026-12-27T02:00:00Z"}],
+                reviews=[{"user": maintainer, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-27T01:00:00Z"}],
+                review_comments=[],
+                author_activity_after_closing=True,
+            ),
+            f"set:{MAINTAINER}",
+            [MAINTAINER],
+            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", CONTRIBUTOR), ("add", MAINTAINER), ("remove", CONTRIBUTOR)],
+        ),
+        (
+            "closing-soon + untrusted non-author APPROVED (NONE) does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(outsider, "2026-12-27T01:00:00Z", assoc="NONE")],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + stale APPROVED commit_id does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z", commit_id=OLD_SHA)],
+                review_comments=[],
+                head_sha=HEAD_SHA,
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + APPROVED -> DISMISSED (with review_dismissed timeline) does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[{"user": author, "created_at": "2026-12-27T02:00:00Z"}],
+                reviews=[
+                    {
+                        "id": 105,
+                        "user": maintainer,
+                        "state": "DISMISSED",
+                        "submitted_at": "2026-12-27T01:00:00Z",
+                        "author_association": "MEMBER",
+                        "commit_id": HEAD_SHA,
+                    }
+                ],
+                review_comments=[],
+                timeline_events=[
+                    {
+                        "event": "review_dismissed",
+                        "created_at": "2026-12-27T03:00:00Z",
+                        "dismissed_review": {"review_id": 105, "state": "approved"},
+                    }
+                ],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + APPROVED -> CHANGES_REQUESTED does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[
+                    approved(maintainer, "2026-12-27T01:00:00Z"),
+                    {"user": maintainer, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-27T02:00:00Z"},
+                ],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + bot and excluded-bot APPROVED reviews do not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[
+                    approved(bot, "2026-12-27T02:00:00Z"),
+                    approved(excluded_bot, "2026-12-27T03:00:00Z"),
+                ],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
         ),
     ]
 
