@@ -52,7 +52,7 @@ jobs:
               return;
             }
 
-            // Exempt maintainers based on repository author_association (matching TRUSTED_APPROVER_ASSOCIATIONS)
+            // Exempt maintainers based on repository author_association (matching pr-bot-review.yml)
             const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
             if (MAINTAINER_ASSOCIATIONS.has(pr.author_association)) {
               console.log(`Skipping discussion check for maintainer ${pr.user.login} (${pr.author_association})`);
