@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 pub const SPAWN_RING_LOG_FILE: &str = "daemon_spawn_log.jsonl";
 pub const BREAKER_STATE_FILE: &str = "supervision_breaker.json";
 pub const HOOK_CHECK_LOCK_FILE: &str = "hook_check.lock";
+pub const WAITER_LOG_DIR: &str = "logs";
+pub const WAITER_LOG_FILE: &str = "waiter.log";
+/// Lock held by `contrib/supervision/oab-client-supervise-waiter.sh`.
+pub const SUPERVISOR_WAITER_LOCK_FILE: &str = "supervisor-waiter.lock";
 
 pub const WINDOW_SECS: u64 = 600;
 pub const DEFAULT_TICK_CADENCE_SECS: u64 = 60;
@@ -172,6 +176,8 @@ pub struct CombinedHookVerdict {
     pub dry_run: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub concurrent_tick: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiter_relaunched: bool,
 }
 
 pub fn spawn_ring_log_path(state_dir: &Path) -> PathBuf {
@@ -372,6 +378,70 @@ pub fn spawn_daemon_detached(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn waiter_log_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(WAITER_LOG_DIR).join(WAITER_LOG_FILE)
+}
+
+fn open_waiter_log(state_dir: &Path) -> Result<File> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    ensure_state_dir(state_dir)?;
+    let log_dir = state_dir.join(WAITER_LOG_DIR);
+    if !log_dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&log_dir)
+            .with_context(|| format!("failed to create waiter log dir {}", log_dir.display()))?;
+    }
+    std::fs::set_permissions(&log_dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("failed to chmod 0700 on {}", log_dir.display()))?;
+    let path = log_dir.join(WAITER_LOG_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("failed to open waiter log {}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("failed to chmod 0600 on {}", path.display()))?;
+    Ok(file)
+}
+
+/// Spawn `oab-client wait --state-dir <state_dir>` detached in its own session
+/// (`setsid`) with stdout/stderr appended to `<state_dir>/logs/waiter.log`
+/// (`0600`) so wake notifications are recorded rather than discarded (#1866).
+/// `WaiterLock` inside `oab-client wait` guarantees single-instance safety.
+pub fn spawn_waiter_detached(state_dir: &Path) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to resolve current_exe")?;
+    let stdout_log = open_waiter_log(state_dir)?;
+    let stderr_log = stdout_log
+        .try_clone()
+        .context("failed to clone waiter log fd")?;
+
+    let mut cmd = Command::new(exe);
+    cmd.args(["wait", "--state-dir"])
+        .arg(state_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_log))
+        .stderr(Stdio::from(stderr_log));
+
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    cmd.spawn().context("failed to spawn detached waiter")?;
+    Ok(())
+}
+
+/// Default `hook-check` entry point. Does **not** auto-spawn raw `wait` so
+/// deployments using `forward` or `oab-client-supervise-waiter.sh` are never
+/// raced for `waiter.lock`. Use [`evaluate_combined_hook_with_waiter_option`]
+/// with `relaunch_waiter = true` (CLI: `--relaunch-waiter`) to opt in.
 pub fn evaluate_combined_hook_with_options(
     state_dir: &Path,
     grace_secs: u64,
@@ -380,8 +450,32 @@ pub fn evaluate_combined_hook_with_options(
     tick_cadence_secs: u64,
     degraded_threshold_secs: u64,
 ) -> Result<CombinedHookVerdict> {
+    evaluate_combined_hook_with_waiter_option(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        tick_cadence_secs,
+        degraded_threshold_secs,
+        false,
+    )
+}
+
+/// Same as [`evaluate_combined_hook_with_options`], with explicit opt-in
+/// control over detached waiter relaunch on `WakeRearm`.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_combined_hook_with_waiter_option(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    tick_cadence_secs: u64,
+    degraded_threshold_secs: u64,
+    relaunch_waiter: bool,
+) -> Result<CombinedHookVerdict> {
     let current_ms = now_ms();
-    evaluate_combined_hook_with_launcher_and_options(
+    let waiter_launcher = relaunch_waiter.then_some(spawn_waiter_detached);
+    evaluate_combined_hook_with_opt_waiter_launcher(
         state_dir,
         grace_secs,
         dry_run,
@@ -390,6 +484,7 @@ pub fn evaluate_combined_hook_with_options(
         tick_cadence_secs,
         degraded_threshold_secs,
         spawn_daemon_detached,
+        waiter_launcher,
     )
 }
 
@@ -498,6 +593,8 @@ fn evaluate_degraded_status(
     }
 }
 
+/// Backwards-compatible wrapper that **does not** relaunch the waiter.
+/// Use [`evaluate_combined_hook_with_launchers_and_options`] to opt in.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_combined_hook_with_launcher_and_options<F>(
     state_dir: &Path,
@@ -511,6 +608,64 @@ pub fn evaluate_combined_hook_with_launcher_and_options<F>(
 ) -> Result<CombinedHookVerdict>
 where
     F: FnOnce(&Path) -> Result<()>,
+{
+    evaluate_combined_hook_with_opt_waiter_launcher(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        current_ms,
+        tick_cadence_secs,
+        degraded_threshold_secs,
+        launcher,
+        None::<fn(&Path) -> Result<()>>,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_combined_hook_with_launchers_and_options<F, W>(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    current_ms: u64,
+    tick_cadence_secs: u64,
+    degraded_threshold_secs: u64,
+    launcher: F,
+    waiter_launcher: W,
+) -> Result<CombinedHookVerdict>
+where
+    F: FnOnce(&Path) -> Result<()>,
+    W: FnOnce(&Path) -> Result<()>,
+{
+    evaluate_combined_hook_with_opt_waiter_launcher(
+        state_dir,
+        grace_secs,
+        dry_run,
+        repair_wait_ms,
+        current_ms,
+        tick_cadence_secs,
+        degraded_threshold_secs,
+        launcher,
+        Some(waiter_launcher),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_combined_hook_with_opt_waiter_launcher<F, W>(
+    state_dir: &Path,
+    grace_secs: u64,
+    dry_run: bool,
+    repair_wait_ms: u64,
+    current_ms: u64,
+    tick_cadence_secs: u64,
+    degraded_threshold_secs: u64,
+    launcher: F,
+    waiter_launcher: Option<W>,
+) -> Result<CombinedHookVerdict>
+where
+    F: FnOnce(&Path) -> Result<()>,
+    W: FnOnce(&Path) -> Result<()>,
 {
     let now_secs = current_ms / 1000;
     let breaker_window_secs = effective_breaker_window_secs(WINDOW_SECS, tick_cadence_secs);
@@ -674,6 +829,26 @@ where
 
     // Phase 2: Wake-chain check (runs after supervision/repair so wake reflects post-repair state).
     let wake = evaluate_hook_at(state_dir, grace_secs, current_ms)?;
+    // Re-arm detached waiter when none is alive and the inbox is empty (#1866).
+    // Never spawn during in_flight_grace or WakeDelivery so grace windows and
+    // un-acked delivery notifications are never reset or swallowed.
+    let supervisor_waiter_active =
+        is_flock_held(&state_dir.join(SUPERVISOR_WAITER_LOCK_FILE), false);
+    let waiter_relaunched = if !read_only
+        && !supervisor_waiter_active
+        && matches!(wake, HookDecision::WakeRearm { .. })
+    {
+        match waiter_launcher.map(|launch| launch(state_dir)) {
+            Some(Ok(())) => true,
+            Some(Err(err)) => {
+                tracing::warn!(error = %err, "failed to relaunch detached waiter");
+                false
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
 
     let attempts_after = breaker.attempts.len();
     let exit_code = verdict.exit_code();
@@ -712,6 +887,7 @@ where
         wake,
         dry_run,
         concurrent_tick,
+        waiter_relaunched,
     })
 }
 
@@ -2651,6 +2827,333 @@ mod tests {
             pa.failure_count,
             MAX_RELAUNCHES_PER_WINDOW as u64 + 1,
             "each consecutive 407 exit must increment failure_count"
+        );
+    }
+
+    #[test]
+    fn waiter_relaunches_on_wake_rearm_and_sets_json_flag() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        write_ready_daemon(dir.path(), pid, start);
+
+        let waiter_launched = Cell::new(false);
+        let res = evaluate_combined_hook_with_launchers_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+            |_| {
+                waiter_launched.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(waiter_launched.get(), "WakeRearm must relaunch waiter");
+        assert!(res.waiter_relaunched);
+        assert_eq!(
+            res.wake,
+            HookDecision::WakeRearm {
+                reason: "waiter_gone_empty_inbox".to_string()
+            }
+        );
+        let json: serde_json::Value = serde_json::to_value(&res).unwrap();
+        assert_eq!(
+            json.get("waiter_relaunched"),
+            Some(&serde_json::Value::Bool(true))
+        );
+    }
+
+    #[test]
+    fn waiter_not_relaunched_when_alive_in_flight_grace_or_wake_delivery() {
+        let t0_ms = 1_700_000_000_000u64;
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+
+        // Case 1: waiter alive
+        {
+            let dir = TempDir::new().unwrap();
+            write_ready_daemon(dir.path(), pid, start);
+            let _lock = WaiterLock::acquire(dir.path()).unwrap();
+            let launched = Cell::new(false);
+            let res = evaluate_combined_hook_with_launchers_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                t0_ms,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| Ok(()),
+                |_| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!launched.get());
+            assert!(!res.waiter_relaunched);
+            let json: serde_json::Value = serde_json::to_value(&res).unwrap();
+            assert!(json.get("waiter_relaunched").is_none());
+        }
+
+        // Case 2: in_flight_grace
+        {
+            let dir = TempDir::new().unwrap();
+            write_ready_daemon(dir.path(), pid, start);
+            let mut writer = InboxWriter::open(dir.path()).unwrap();
+            writer.append_message(&sample_msg("m1")).unwrap();
+            crate::inbox::set_in_flight(dir.path(), 1, 1, t0_ms - 10_000).unwrap();
+            let launched = Cell::new(false);
+            let res = evaluate_combined_hook_with_launchers_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                t0_ms,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| Ok(()),
+                |_| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                res.wake,
+                HookDecision::Silent {
+                    reason: "in_flight_grace".to_string()
+                }
+            );
+            assert!(!launched.get());
+            assert!(!res.waiter_relaunched);
+        }
+
+        // Case 3: WakeDelivery (unread events, no waiter)
+        {
+            let dir = TempDir::new().unwrap();
+            write_ready_daemon(dir.path(), pid, start);
+            let mut writer = InboxWriter::open(dir.path()).unwrap();
+            writer.append_message(&sample_msg("m1")).unwrap();
+            let launched = Cell::new(false);
+            let res = evaluate_combined_hook_with_launchers_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                t0_ms,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| Ok(()),
+                |_| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(matches!(res.wake, HookDecision::WakeDelivery { .. }));
+            assert!(!launched.get());
+            assert!(!res.waiter_relaunched);
+        }
+    }
+
+    #[test]
+    fn waiter_not_relaunched_in_dry_run_or_concurrent_tick() {
+        let t0_ms = 1_700_000_000_000u64;
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+
+        // dry_run
+        {
+            let dir = TempDir::new().unwrap();
+            write_ready_daemon(dir.path(), pid, start);
+            let launched = Cell::new(false);
+            let res = evaluate_combined_hook_with_launchers_and_options(
+                dir.path(),
+                120,
+                true,
+                0,
+                t0_ms,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| Ok(()),
+                |_| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(res.dry_run);
+            assert!(!launched.get());
+            assert!(!res.waiter_relaunched);
+        }
+
+        // concurrent_tick
+        {
+            let dir = TempDir::new().unwrap();
+            write_ready_daemon(dir.path(), pid, start);
+            let _guard = TickLockGuard::try_acquire(dir.path()).unwrap().unwrap();
+            let launched = Cell::new(false);
+            let res = evaluate_combined_hook_with_launchers_and_options(
+                dir.path(),
+                120,
+                false,
+                0,
+                t0_ms,
+                DEFAULT_TICK_CADENCE_SECS,
+                DEFAULT_DEGRADED_THRESHOLD_SECS,
+                |_| Ok(()),
+                |_| {
+                    launched.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(res.concurrent_tick);
+            assert!(!launched.get());
+            assert!(!res.waiter_relaunched);
+        }
+    }
+
+    #[test]
+    fn waiter_relaunch_failure_is_non_fatal() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        write_ready_daemon(dir.path(), pid, start);
+
+        let res = evaluate_combined_hook_with_launchers_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+            |_| anyhow::bail!("simulated spawn error"),
+        )
+        .unwrap();
+
+        assert_eq!(res.verdict, SupervisionVerdict::Healthy);
+        assert!(!res.waiter_relaunched);
+    }
+
+    #[test]
+    fn open_waiter_log_creates_private_dir_and_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let _file = open_waiter_log(dir.path()).unwrap();
+        let log_dir_mode = std::fs::metadata(dir.path().join(WAITER_LOG_DIR))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let log_file_mode = std::fs::metadata(waiter_log_path(dir.path()))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(log_dir_mode, 0o700, "logs dir must have exact mode 0700");
+        assert_eq!(log_file_mode, 0o600, "waiter.log must have exact mode 0600");
+
+        // Existing overly-permissive dir/file are tightened to 0700/0600 on reopen.
+        std::fs::set_permissions(
+            dir.path().join(WAITER_LOG_DIR),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            waiter_log_path(dir.path()),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let _file2 = open_waiter_log(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::metadata(dir.path().join(WAITER_LOG_DIR))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(waiter_log_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn waiter_not_relaunched_when_supervisor_waiter_lock_held() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        write_ready_daemon(dir.path(), pid, start);
+        let _sup_lock = try_flock_exclusive(&dir.path().join(SUPERVISOR_WAITER_LOCK_FILE))
+            .unwrap()
+            .expect("should acquire supervisor waiter lock");
+
+        let launched = Cell::new(false);
+        let res = evaluate_combined_hook_with_launchers_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+            |_| {
+                launched.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!launched.get(), "must not steal lock from supervise-waiter");
+        assert!(!res.waiter_relaunched);
+    }
+
+    #[test]
+    fn legacy_wrapper_does_not_relaunch_waiter_or_set_flag() {
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let start = process_start_time(pid);
+        write_ready_daemon(dir.path(), pid, start);
+        let res = evaluate_combined_hook_with_launcher_and_options(
+            dir.path(),
+            120,
+            false,
+            0,
+            1_700_000_000_000,
+            DEFAULT_TICK_CADENCE_SECS,
+            DEFAULT_DEGRADED_THRESHOLD_SECS,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!res.waiter_relaunched);
+        let json: serde_json::Value = serde_json::to_value(&res).unwrap();
+        assert!(json.get("waiter_relaunched").is_none());
+    }
+
+    #[test]
+    fn combined_hook_verdict_waiter_relaunched_serde_backcompat() {
+        let legacy_json = r#"{"verdict":"healthy","exit_code":0,"escalate":false,"supervision":{"verdict":"healthy","daemon_healthy":true,"breaker_open":false,"attempts_in_window":0,"churn_detected":false,"reason":"daemon_ready"},"wake":{"action":"wake_rearm","reason":"waiter_gone_empty_inbox"}}"#;
+        let decoded: CombinedHookVerdict = serde_json::from_str(legacy_json).unwrap();
+        assert!(!decoded.waiter_relaunched);
+        let reencoded = serde_json::to_string(&decoded).unwrap();
+        assert_eq!(
+            reencoded, legacy_json,
+            "false waiter_relaunched must be omitted to keep JSON byte-compatible"
         );
     }
 }
