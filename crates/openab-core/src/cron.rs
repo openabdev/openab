@@ -307,24 +307,27 @@ struct UsercronFile {
     jobs: Vec<CronJobConfig>,
 }
 
-/// Load and validate cronjobs from an external TOML file.
-/// Returns an empty vec if the file doesn't exist.
-/// Logs and skips individual invalid entries rather than failing entirely.
-pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<CronJobConfig> {
+#[derive(Debug)]
+enum UsercronLoadOutcome {
+    Valid(Vec<CronJobConfig>),
+    Missing,
+    ReadError(String),
+    Invalid(String),
+}
+
+/// Load and validate cronjobs from an external TOML file, preserving whether
+/// an empty result means an intentional empty file or an unloadable file.
+fn load_usercron_file_outcome(path: &Path, configured_platforms: &[&str]) -> UsercronLoadOutcome {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to read usercron file");
-            return vec![];
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return UsercronLoadOutcome::Missing;
         }
+        Err(e) => return UsercronLoadOutcome::ReadError(e.to_string()),
     };
     let parsed: UsercronFile = match toml::from_str(&content) {
         Ok(f) => f,
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to parse usercron file, skipping all entries");
-            return vec![];
-        }
+        Err(e) => return UsercronLoadOutcome::Invalid(e.to_string()),
     };
     // Validate each entry individually — keep valid ones, skip bad ones.
     // Writeback (`update_usercron_job`) targets the first raw TOML entry whose
@@ -336,7 +339,7 @@ pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<Cro
     // entry — the cross-job write this guard exists to prevent. Do not move this
     // check below the validations.
     let mut seen_ids: HashSet<String> = HashSet::new();
-    parsed.jobs.into_iter().enumerate().filter(move |(i, job)| {
+    let validated = parsed.jobs.into_iter().enumerate().filter(move |(i, job)| {
         if let Some(id) = non_empty_opt(job.id.as_deref()) {
             if !seen_ids.insert(id.to_owned()) {
                 warn!(index = i, id, "usercron: duplicate id (compared after trimming), skipping");
@@ -374,12 +377,99 @@ pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<Cro
             }
         }
         true
-    }).map(|(_, job)| job).collect()
+    }).map(|(_, job)| job).collect();
+    UsercronLoadOutcome::Valid(validated)
+}
+
+/// Load and validate cronjobs from an external TOML file.
+/// Returns an empty vec if the file doesn't exist or cannot be loaded.
+/// Logs and skips individual invalid entries rather than failing entirely.
+pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<CronJobConfig> {
+    match load_usercron_file_outcome(path, configured_platforms) {
+        UsercronLoadOutcome::Valid(jobs) => jobs,
+        UsercronLoadOutcome::Missing => vec![],
+        UsercronLoadOutcome::ReadError(error) => {
+            warn!(path = %path.display(), error = %error, "failed to read usercron file");
+            vec![]
+        }
+        UsercronLoadOutcome::Invalid(error) => {
+            warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to parse usercron file, skipping all entries"
+            );
+            vec![]
+        }
+    }
 }
 
 /// Get file mtime, returns None if file doesn't exist or metadata fails.
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+#[derive(Debug)]
+enum UsercronApplyResult {
+    Replaced {
+        loaded_count: usize,
+        parsed_count: usize,
+    },
+    ClearedMissing,
+    PreservedInvalid {
+        error: String,
+        lkg_count: usize,
+    },
+    PreservedReadError {
+        error: String,
+        lkg_count: usize,
+    },
+}
+
+fn usercron_load_applied(result: &UsercronApplyResult) -> bool {
+    matches!(
+        result,
+        UsercronApplyResult::Replaced { .. } | UsercronApplyResult::ClearedMissing
+    )
+}
+
+fn apply_usercron_load_outcome(
+    outcome: UsercronLoadOutcome,
+    path: &Path,
+    current_jobs: &mut Vec<ParsedJob>,
+) -> UsercronApplyResult {
+    match outcome {
+        UsercronLoadOutcome::Valid(configs) => {
+            let loaded_count = configs.len();
+            let parsed = parse_job_list(&configs, "cronjob.toml", Some(path));
+            let parsed_count = parsed.len();
+            *current_jobs = parsed;
+            UsercronApplyResult::Replaced {
+                loaded_count,
+                parsed_count,
+            }
+        }
+        UsercronLoadOutcome::Missing => {
+            current_jobs.clear();
+            UsercronApplyResult::ClearedMissing
+        }
+        UsercronLoadOutcome::Invalid(error) => {
+            let lkg_count = current_jobs.len();
+            UsercronApplyResult::PreservedInvalid { error, lkg_count }
+        }
+        UsercronLoadOutcome::ReadError(error) => {
+            let lkg_count = current_jobs.len();
+            UsercronApplyResult::PreservedReadError { error, lkg_count }
+        }
+    }
+}
+
+fn reload_usercron_jobs(
+    path: &Path,
+    configured_platforms: &[&str],
+    current_jobs: &mut Vec<ParsedJob>,
+) -> UsercronApplyResult {
+    let outcome = load_usercron_file_outcome(path, configured_platforms);
+    apply_usercron_load_outcome(outcome, path, current_jobs)
 }
 
 /// A parsed, ready-to-evaluate cron job.
@@ -460,17 +550,44 @@ pub async fn run_scheduler(
     // Parse baseline jobs from config.toml
     let baseline_jobs = parse_job_list(&cronjobs, "config.toml", None);
 
-    // Load initial usercron jobs
-    let mut usercron_jobs = if let Some(ref path) = usercron_path {
-        let configs = load_usercron_file(path, &platform_refs);
-        if !configs.is_empty() {
-            info!(count = configs.len(), path = %path.display(), "loaded usercron jobs");
+    // Load initial usercron jobs. At startup there is no last-known-good set,
+    // so an unloadable file simply starts with no dynamic jobs.
+    let mut usercron_jobs = Vec::new();
+    let mut last_usercron_mtime: Option<SystemTime> = None;
+    if let Some(ref path) = usercron_path {
+        let result = reload_usercron_jobs(path, &platform_refs, &mut usercron_jobs);
+        if usercron_load_applied(&result) {
+            last_usercron_mtime = file_mtime(path);
         }
-        parse_job_list(&configs, "cronjob.toml", Some(path.as_path()))
-    } else {
-        vec![]
-    };
-    let mut last_usercron_mtime: Option<SystemTime> = usercron_path.as_deref().and_then(file_mtime);
+        match result {
+            UsercronApplyResult::Replaced {
+                loaded_count,
+                parsed_count,
+            } if loaded_count > 0 => {
+                info!(
+                    count = loaded_count,
+                    active = parsed_count,
+                    path = %path.display(),
+                    "loaded usercron jobs"
+                );
+            }
+            UsercronApplyResult::PreservedInvalid { error, .. } => {
+                error!(
+                    path = %path.display(),
+                    error = %error,
+                    "initial usercron file is invalid; no last-known-good jobs available"
+                );
+            }
+            UsercronApplyResult::PreservedReadError { error, .. } => {
+                error!(
+                    path = %path.display(),
+                    error = %error,
+                    "initial usercron file is unreadable; no last-known-good jobs available"
+                );
+            }
+            _ => {}
+        }
+    }
 
     if baseline_jobs.is_empty() && usercron_jobs.is_empty() {
         if usercron_path.is_some() {
@@ -520,15 +637,51 @@ pub async fn run_scheduler(
                 if let Some(ref path) = usercron_path {
                     let current_mtime = file_mtime(path);
                     if current_mtime != last_usercron_mtime {
-                        let configs = load_usercron_file(path, &platform_refs);
-                        info!(count = configs.len(), path = %path.display(), "usercron file changed, reloading");
                         // Keep in-flight indices across reload. A scheduler writeback
                         // (thread_id or enabled=false) changes mtime deterministically;
                         // clearing usercron indices here would allow the same job to
                         // overlap on the next tick while its previous run is still active.
-                        usercron_jobs =
-                            parse_job_list(&configs, "cronjob.toml", Some(path.as_path()));
-                        last_usercron_mtime = current_mtime;
+                        let result = reload_usercron_jobs(path, &platform_refs, &mut usercron_jobs);
+                        let advance_mtime = usercron_load_applied(&result);
+                        match result {
+                            UsercronApplyResult::Replaced {
+                                loaded_count,
+                                parsed_count,
+                            } => {
+                                info!(
+                                    count = loaded_count,
+                                    active = parsed_count,
+                                    path = %path.display(),
+                                    "usercron file changed, reloading"
+                                );
+                            }
+                            UsercronApplyResult::ClearedMissing => {
+                                info!(path = %path.display(), "usercron file missing, clearing dynamic jobs");
+                            }
+                            UsercronApplyResult::PreservedInvalid { error, lkg_count } => {
+                                warn!(
+                                    path = %path.display(),
+                                    error = %error,
+                                    lkg_count,
+                                    "usercron parse failed; preserving last-known-good jobs"
+                                );
+                            }
+                            UsercronApplyResult::PreservedReadError { error, lkg_count } => {
+                                warn!(
+                                    path = %path.display(),
+                                    error = %error,
+                                    lkg_count,
+                                    "usercron read failed; preserving last-known-good jobs"
+                                );
+                            }
+                        }
+                        // Treat the mtime marker as the last successfully applied file
+                        // state. Failed loads are retried on later ticks even if the
+                        // mtime does not change again; valid loads and deletion are
+                        // applied states and advance the marker.
+                        if advance_mtime {
+                            last_usercron_mtime = current_mtime;
+                        }
                     }
                 }
 
@@ -1426,6 +1579,242 @@ message = "ping"
         std::fs::write(&path, "not valid toml {{{").unwrap();
         let jobs = load_usercron_file(&path, &["discord"]);
         assert!(jobs.is_empty());
+    }
+
+    fn write_valid_usercron(path: &Path, id: &str, message: &str) {
+        std::fs::write(
+            path,
+            format!(
+                r#"[[jobs]]
+id = "{id}"
+schedule = "* * * * *"
+channel = "123"
+message = "{message}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn usercron_load_outcome_distinguishes_missing_empty_valid_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+
+        assert!(matches!(
+            load_usercron_file_outcome(&path, &["discord"]),
+            UsercronLoadOutcome::Missing
+        ));
+
+        std::fs::write(&path, "").unwrap();
+        match load_usercron_file_outcome(&path, &["discord"]) {
+            UsercronLoadOutcome::Valid(jobs) => assert!(jobs.is_empty()),
+            other => panic!("empty valid TOML must be Valid, got {other:?}"),
+        }
+
+        write_valid_usercron(&path, "valid-job", "hello");
+        match load_usercron_file_outcome(&path, &["discord"]) {
+            UsercronLoadOutcome::Valid(jobs) => {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].id.as_deref(), Some("valid-job"));
+            }
+            other => panic!("valid usercron must be Valid, got {other:?}"),
+        }
+
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        assert!(matches!(
+            load_usercron_file_outcome(&path, &["discord"]),
+            UsercronLoadOutcome::Invalid(_)
+        ));
+
+        std::fs::write(&path, "[[jobs]]\nschedule = 1\n").unwrap();
+        assert!(
+            matches!(
+                load_usercron_file_outcome(&path, &["discord"]),
+                UsercronLoadOutcome::Invalid(_)
+            ),
+            "schema/deserialization failure must be Invalid rather than an empty valid load"
+        );
+    }
+
+    #[test]
+    fn hot_reload_invalid_toml_preserves_last_known_good_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+
+        std::fs::write(
+            &path,
+            r#"[[jobs]]
+id = "lkg-job"
+schedule = "* * * * *"
+channel = "123"
+message = "before incident"
+
+[[jobs]]
+id = "lkg-job-2"
+schedule = "* * * * *"
+channel = "123"
+message = "second before incident"
+"#,
+        )
+        .unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                loaded_count: 2,
+                parsed_count: 2,
+            }
+        ));
+        let lkg_ids: Vec<_> = current.iter().map(|job| job.config.id.clone()).collect();
+        assert_eq!(lkg_ids.len(), 2);
+
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::PreservedInvalid { lkg_count: 2, .. }
+        ));
+        assert!(!usercron_load_applied(&result));
+        assert_eq!(current.len(), 2);
+        assert_eq!(
+            current
+                .iter()
+                .map(|job| job.config.id.clone())
+                .collect::<Vec<_>>(),
+            lkg_ids
+        );
+        assert_eq!(current[0].config.id.as_deref(), Some("lkg-job"));
+        assert_eq!(current[1].config.id.as_deref(), Some("lkg-job-2"));
+    }
+
+    #[test]
+    fn hot_reload_valid_empty_toml_still_clears_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "temporary", "temporary");
+        reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert_eq!(current.len(), 1);
+
+        std::fs::write(&path, "").unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                loaded_count: 0,
+                parsed_count: 0,
+            }
+        ));
+        assert!(usercron_load_applied(&result));
+        assert!(current.is_empty());
+    }
+
+    #[test]
+    fn missing_usercron_keeps_documented_delete_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "delete-me", "delete me");
+        reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert_eq!(current.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(result, UsercronApplyResult::ClearedMissing));
+        assert!(usercron_load_applied(&result));
+        assert!(current.is_empty());
+    }
+
+    #[test]
+    fn hot_reload_bad_then_good_replaces_with_new_good_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "old-lkg", "old");
+        reload_usercron_jobs(&path, &["discord"], &mut current);
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert_eq!(current[0].config.id.as_deref(), Some("old-lkg"));
+
+        write_valid_usercron(&path, "new-good", "new");
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                loaded_count: 1,
+                parsed_count: 1,
+            }
+        ));
+        assert!(usercron_load_applied(&result));
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].config.id.as_deref(), Some("new-good"));
+    }
+
+    #[test]
+    fn initial_invalid_usercron_has_no_last_known_good_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::PreservedInvalid { lkg_count: 0, .. }
+        ));
+        assert!(!usercron_load_applied(&result));
+        assert!(current.is_empty());
+    }
+
+    #[test]
+    fn hot_reload_non_notfound_read_error_preserves_last_known_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "read-error-lkg", "keep me");
+        reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert_eq!(current.len(), 1);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current);
+        assert!(
+            matches!(
+                result,
+                UsercronApplyResult::PreservedReadError { lkg_count: 1, .. }
+            ),
+            "directory-shaped usercron path must surface as a read error, got {result:?}"
+        );
+        assert!(!usercron_load_applied(&result));
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].config.id.as_deref(), Some("read-error-lkg"));
+    }
+
+    #[test]
+    fn usercron_mtime_advances_only_after_applied_loads() {
+        assert!(usercron_load_applied(&UsercronApplyResult::Replaced {
+            loaded_count: 0,
+            parsed_count: 0,
+        }));
+        assert!(usercron_load_applied(&UsercronApplyResult::ClearedMissing));
+        assert!(!usercron_load_applied(
+            &UsercronApplyResult::PreservedInvalid {
+                error: "invalid".into(),
+                lkg_count: 1,
+            }
+        ));
+        assert!(!usercron_load_applied(
+            &UsercronApplyResult::PreservedReadError {
+                error: "read".into(),
+                lkg_count: 1,
+            }
+        ));
     }
 
     #[test]
