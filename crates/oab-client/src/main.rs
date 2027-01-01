@@ -360,8 +360,12 @@ struct HookCheckArgs {
     degraded_threshold_secs: u64,
 
     /// Opt-in: relaunch detached `oab-client wait` when `WakeRearm` fires and no waiter
-    /// or `oab-client-supervise-waiter.sh` owns the state dir. Writes wake JSON to
-    /// `<state_dir>/logs/waiter.log` (do not enable when using `forward`).
+    /// or `oab-client-supervise-waiter.sh` owns the state dir.
+    ///
+    /// Mutually exclusive with `oab-client-supervise-waiter.sh` / `oab-client-guard.sh`
+    /// deployments and `forward` — do not combine them. The relaunched waiter's wake
+    /// output is currently written only to `<state_dir>/logs/waiter.log` with no
+    /// consumer or callback, so this opt-in path does not deliver notifications.
     #[arg(long, default_value_t = false)]
     relaunch_waiter: bool,
 }
