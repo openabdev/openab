@@ -6,9 +6,12 @@
 //! does not read those variables, so without this module the daemon cannot
 //! connect at all in such environments.
 //!
-//! The proxy is used purely as a TCP tunnel: after a successful CONNECT the
-//! TLS session is established end-to-end with the Discord gateway host, so
-//! the proxy never sees plaintext and never becomes a trust anchor. Proxy
+//! The proxy is used as a TCP tunnel: after a successful CONNECT, TLS is
+//! established to the Discord gateway host inside it using WebPKI roots plus
+//! the host's native root store (see `crate::tls`). When a TLS-intercepting
+//! proxy presents a CA installed in the host's native store, that proxy is
+//! inside the trust base and can inspect traffic; otherwise it never sees
+//! plaintext. Proxy
 //! credentials (if the proxy URL carries userinfo) are sent only to the
 //! proxy itself in the CONNECT request and are never logged.
 

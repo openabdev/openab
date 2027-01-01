@@ -239,7 +239,10 @@ struct DaemonArgs {
     /// HTTP CONNECT egress proxy for the Gateway connection
     /// (e.g. http://proxy.example.com:3128). Overrides the HTTPS_PROXY /
     /// https_proxy / HTTP_PROXY / http_proxy environment variables, which
-    /// are used when this flag is absent. TLS stays end-to-end to Discord.
+    /// are used when this flag is absent. TLS runs to Discord inside the
+    /// tunnel using WebPKI plus the host's native root store (so an
+    /// intercepting proxy with a locally installed CA can inspect traffic;
+    /// otherwise it never sees plaintext).
     /// For env-derived proxies, NO_PROXY / no_proxy bypasses the proxy for
     /// the Gateway host (and the bypass is logged; CIDR entries are not
     /// supported); an explicit --proxy-url is never bypassed. Warning:

@@ -1347,7 +1347,9 @@ pub(crate) async fn run_daemon_inner(
 /// Connect to the gateway, tunneling through an HTTP CONNECT egress proxy
 /// when one is configured (explicit flag or proxy environment variables).
 /// Without a proxy this is bounded-timeout direct connect. With a proxy,
-/// TLS still runs end-to-end to the gateway host over the tunnel.
+/// TLS runs to the gateway host inside the tunnel using WebPKI plus the
+/// host's native root store (so an intercepting proxy with a locally
+/// installed CA can inspect traffic; otherwise it never sees plaintext).
 async fn connect_gateway(
     url: &str,
     proxy_url: Option<&str>,
