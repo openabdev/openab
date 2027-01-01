@@ -282,11 +282,18 @@ jobs:
               ].sort((a, b) => a.at - b.at);
               // If there are human events, check who acted last.
               // Last event by someone other than author = ball is with contributor, skip
-              // (covers formal CHANGES_REQUESTED reviews without an issue comment).
+              // (covers formal CHANGES_REQUESTED reviews, comments, and review-thread replies),
+              // EXCEPT a non-author APPROVED review, which moves the ball to the
+              // maintainer/merger side so an approved-but-unmerged PR is not treated as
+              // contributor-stale.
               // No human events = new PR awaiting first review, fall through.
               if (humanEvents.length > 0) {
-                const lastActor = humanEvents[humanEvents.length - 1].login;
-                if (lastActor !== pr.user.login) continue;
+                const lastEvent = humanEvents[humanEvents.length - 1];
+                const isNonAuthorApproval =
+                  lastEvent.kind === 'review' &&
+                  lastEvent.state === 'APPROVED' &&
+                  lastEvent.login !== pr.user.login;
+                if (lastEvent.login !== pr.user.login && !isNonAuthorApproval) continue;
               }
 
               // All conditions met: not draft, no conflicts, CI green, awaiting maintainer
