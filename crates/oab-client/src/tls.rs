@@ -328,6 +328,8 @@ mod tests {
         let pem_path = dir.path().join("test-ca.pem");
         std::fs::write(&pem_path, der_to_pem_cert(TEST_CA_CERT_DER)).unwrap();
 
+        // Declared before _guard so _guard restores SSL_CERT_FILE before the lock drops.
+        let _env_lock = crate::reply::tests::ENV_LOCK.blocking_lock();
         let _guard = EnvGuard {
             key: "SSL_CERT_FILE",
             prev: std::env::var_os("SSL_CERT_FILE"),
