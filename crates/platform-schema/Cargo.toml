@@ -13,4 +13,4 @@ description = "Authoritative types + conformance tests for docs/platforms/schema
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+toml = "1.2"
