@@ -110,11 +110,13 @@ def decide_labels(
     *,
     head_sha: str = HEAD_SHA,
     timeline_events: list[dict] | None = None,
+    draft: bool = False,
+    mergeable: bool | None = True,
     ci_red: bool = False,
     closing_event_found: bool = True,
     author_activity_after_closing: bool = False,
 ) -> tuple[str, list[str], list[tuple[str, str]]]:
-    """Mirror pending-maintainer.yml closing-soon + CI-red + humanEvents + symmetric label-flip logic."""
+    """Mirror pending-maintainer.yml closing-soon + readiness gates + humanEvents + shared transition."""
     labels = list(labels)
     ops: list[tuple[str, str]] = []
 
@@ -127,6 +129,13 @@ def decide_labels(
         if name not in labels:
             labels.append(name)
             ops.append(("add", name))
+
+    def transition_to_maintainer() -> None:
+        # Add MAINTAINER first so a partial API failure cannot strand the PR
+        # with neither ownership label.
+        add_label(MAINTAINER)
+        remove_label(CLOSING)
+        remove_label(CONTRIBUTOR)
 
     if CLOSING in labels:
         cleared_by_author_activity = False
@@ -146,14 +155,16 @@ def decide_labels(
                 head_sha=head_sha,
                 timeline_events=timeline_events,
             )
-            if is_non_author_approval:
-                remove_label(CLOSING)
-                remove_label(CONTRIBUTOR)
-                add_label(MAINTAINER)
-                return f"closing-soon:approved:{MAINTAINER}", labels, ops
-            if closing_event_found:
-                return "closing-soon:skip-no-author-response", labels, ops
-            return "closing-soon:skip-no-label-event", labels, ops
+            if not is_non_author_approval:
+                if closing_event_found:
+                    return "closing-soon:skip-no-author-response", labels, ops
+                return "closing-soon:skip-no-label-event", labels, ops
+
+    if draft:
+        return "draft:skip", labels, ops
+
+    if mergeable is False or "needs-rebase" in labels:
+        return "conflict:skip", labels, ops
 
     if ci_red:
         remove_label(MAINTAINER)
@@ -174,9 +185,24 @@ def decide_labels(
         add_label(CONTRIBUTOR)
         return f"contributor-ball:{last_event['kind']}:{last_event.get('state', '')}", labels, ops
 
-    add_label(MAINTAINER)
-    remove_label(CONTRIBUTOR)
+    transition_to_maintainer()
     return f"set:{MAINTAINER}", labels, ops
+
+
+def extract_block(source: str, header: str) -> str:
+    """Extract the brace-balanced block starting at `header`."""
+    start = source.index(header)
+    brace_open = source.index("{", start)
+    depth = 0
+    for idx in range(brace_open, len(source)):
+        ch = source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : idx + 1]
+    raise AssertionError(f"Unclosed block for {header!r}")
 
 
 def verify_workflow_script() -> None:
@@ -222,11 +248,9 @@ def verify_workflow_script() -> None:
         "lastEvent.commitId === pr.head.sha",
         # closing-soon non-author approval guard (issue #1882)
         "let clearedByAuthorActivity = false;",
-        "if (!clearedByAuthorActivity) {",
-        "const ball = await evaluateBallOwnership();",
-        "if (ball.isNonAuthorApproval) {",
-        "name: CLOSING",
-        "cleared ${CLOSING} and set ${MAINTAINER}",
+        # Shared maintainer transition helper
+        "const transitionToMaintainer = async () => {",
+        "await transitionToMaintainer();",
         # Symmetric contributor-ball label transition (no stale-clock reset when already labeled)
         "const { humanEvents, lastEvent, isNonAuthorApproval } = await evaluateBallOwnership();",
         "if (humanEvents.length > 0 && lastEvent.login !== pr.user.login && !isNonAuthorApproval) {",
@@ -234,24 +258,40 @@ def verify_workflow_script() -> None:
         "name: MAINTAINER",
         "if (!labels.includes(CONTRIBUTOR)) {",
         "labels: [CONTRIBUTOR]",
-        # Maintainer-ball label transition
-        "if (!labels.includes(MAINTAINER)) {",
-        "labels: [MAINTAINER]",
-        "if (labels.includes(CONTRIBUTOR)) {",
-        "name: CONTRIBUTOR",
     ]
     for snippet in required_snippets:
         assert snippet in script, f"Missing expected snippet in {WORKFLOW}: {snippet!r}"
 
-    # Verify ordering: shared helper defined before closing-soon block, and
-    # non-author approval check runs before closing-soon early-exit logs.
+    # Block-scoped assertions for transitionToMaintainer (F2: add MAINTAINER before removals)
+    transition_block = extract_block(script, "const transitionToMaintainer = async () => {")
+    add_maint_pos = transition_block.index("labels: [MAINTAINER]")
+    rm_closing_pos = transition_block.index("name: CLOSING")
+    rm_contrib_pos = transition_block.index("name: CONTRIBUTOR")
+    assert add_maint_pos < rm_closing_pos < rm_contrib_pos, (
+        "transitionToMaintainer must add MAINTAINER before removing CLOSING and CONTRIBUTOR"
+    )
+
+    # Block-scoped assertions for closing-soon non-author approval fall-through (F1 + F3)
+    rescue_block = extract_block(script, "if (!clearedByAuthorActivity) {")
+    assert "const ball = await evaluateBallOwnership();" in rescue_block
+    assert "if (!ball.isNonAuthorApproval) {" in rescue_block
+    assert "with no author response yet, skipping" in rescue_block
+    assert "(no label event found), skipping" in rescue_block
+    assert "falling through to readiness gates" in rescue_block
+    assert "removeLabel" not in rescue_block, "rescue block must not bypass readiness gates by mutating labels directly"
+    assert "addLabels" not in rescue_block, "rescue block must not bypass readiness gates by mutating labels directly"
+
+    # Verify overall ordering: helpers before closing-soon; closing-soon before
+    # readiness gates; readiness gates before await transitionToMaintainer().
     helper_pos = script.index("const evaluateBallOwnership = async () => {")
+    transition_pos = script.index("const transitionToMaintainer = async () => {")
     closing_pos = script.index("if (labels.includes(CLOSING)) {")
-    approval_check_pos = script.index("if (ball.isNonAuthorApproval) {")
-    early_exit_pos = script.index("with no author response yet, skipping")
-    assert helper_pos < closing_pos, "evaluateBallOwnership must be defined before closing-soon block"
-    assert closing_pos < approval_check_pos < early_exit_pos, (
-        "ball.isNonAuthorApproval must be checked before the closing-soon early-exit"
+    draft_pos = script.index("if (pr.draft) {")
+    conflict_pos = script.index("if (pr.mergeable === false || labels.includes('needs-rebase')) {")
+    ci_pos = script.index("if (ciRed && pr.user?.type !== 'Bot') {")
+    call_transition_pos = script.index("await transitionToMaintainer();")
+    assert helper_pos < transition_pos < closing_pos < draft_pos < conflict_pos < ci_pos < call_transition_pos, (
+        "workflow ordering must be: helpers -> closing-soon -> draft -> conflict -> ciRed -> transitionToMaintainer"
     )
 
 
@@ -527,7 +567,7 @@ def run_fixtures() -> None:
         ),
         # Issue #1882: closing-soon + non-author APPROVED review replay fixtures
         (
-            "closing-soon + trusted non-author APPROVED on current head clears closing-soon and flips to pending-maintainer",
+            "closing-soon + trusted non-author APPROVED on current head clears closing-soon and flips to pending-maintainer (add MAINTAINER first)",
             dict(
                 author_login="alice",
                 labels=[CONTRIBUTOR, CLOSING],
@@ -535,12 +575,12 @@ def run_fixtures() -> None:
                 reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
                 review_comments=[],
             ),
-            f"closing-soon:approved:{MAINTAINER}",
+            f"set:{MAINTAINER}",
             [MAINTAINER],
-            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", MAINTAINER)],
+            [("add", MAINTAINER), ("remove", CLOSING), ("remove", CONTRIBUTOR)],
         ),
         (
-            "closing-soon (without pending-contributor) + trusted non-author APPROVED clears closing-soon and adds pending-maintainer",
+            "closing-soon (without pending-contributor) + trusted non-author APPROVED adds pending-maintainer first then clears closing-soon",
             dict(
                 author_login="alice",
                 labels=[CLOSING],
@@ -548,9 +588,9 @@ def run_fixtures() -> None:
                 reviews=[approved(maintainer, "2026-12-27T01:00:00Z", assoc="COLLABORATOR")],
                 review_comments=[],
             ),
-            f"closing-soon:approved:{MAINTAINER}",
+            f"set:{MAINTAINER}",
             [MAINTAINER],
-            [("remove", CLOSING), ("add", MAINTAINER)],
+            [("add", MAINTAINER), ("remove", CLOSING)],
         ),
         (
             "closing-soon (no label event found) + trusted non-author APPROVED clears closing-soon and flips to pending-maintainer",
@@ -562,9 +602,144 @@ def run_fixtures() -> None:
                 review_comments=[],
                 closing_event_found=False,
             ),
-            f"closing-soon:approved:{MAINTAINER}",
+            f"set:{MAINTAINER}",
             [MAINTAINER],
-            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", MAINTAINER)],
+            [("add", MAINTAINER), ("remove", CLOSING), ("remove", CONTRIBUTOR)],
+        ),
+        (
+            "closing-soon (no label event found) without valid approval skips",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[],
+                review_comments=[],
+                closing_event_found=False,
+            ),
+            "closing-soon:skip-no-label-event",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + trusted non-author APPROVED + draft does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+                draft=True,
+            ),
+            "draft:skip",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + trusted non-author APPROVED + merge conflict does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+                mergeable=False,
+            ),
+            "conflict:skip",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + trusted non-author APPROVED + needs-rebase does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING, "needs-rebase"],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+            ),
+            "conflict:skip",
+            [CONTRIBUTOR, CLOSING, "needs-rebase"],
+            [],
+        ),
+        (
+            "closing-soon + trusted non-author APPROVED + CI red does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+                ci_red=True,
+            ),
+            "ci-red",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + trusted self-approval does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(author, "2026-12-27T01:00:00Z", assoc="OWNER")],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + APPROVED with missing commit_id (None) does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z", commit_id=None)],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + author activity after closing-soon takes precedence over approval and restarts pending-contributor",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[{"user": author, "created_at": "2026-12-27T02:00:00Z"}],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+                author_activity_after_closing=True,
+            ),
+            f"set:{MAINTAINER}",
+            [MAINTAINER],
+            [("remove", CLOSING), ("remove", CONTRIBUTOR), ("add", CONTRIBUTOR), ("add", MAINTAINER), ("remove", CONTRIBUTOR)],
+        ),
+        (
+            "closing-soon + APPROVED followed by non-author comment does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[{"user": maintainer, "created_at": "2026-12-27T02:00:00Z"}],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
+        ),
+        (
+            "closing-soon + APPROVED followed by non-author review-thread reply does not clear closing-soon",
+            dict(
+                author_login="alice",
+                labels=[CONTRIBUTOR, CLOSING],
+                comments=[],
+                reviews=[approved(maintainer, "2026-12-27T01:00:00Z")],
+                review_comments=[{"user": maintainer, "created_at": "2026-12-27T02:00:00Z"}],
+            ),
+            "closing-soon:skip-no-author-response",
+            [CONTRIBUTOR, CLOSING],
+            [],
         ),
         (
             "closing-soon + author activity after closing-soon still clears closing-soon and restarts pending-contributor",

@@ -178,6 +178,36 @@ jobs:
                 return ballOwnership;
               };
 
+              // Shared maintainer transition: add MAINTAINER FIRST so a partial API
+              // failure can never strand the PR with neither ownership label, then
+              // remove CLOSING (if present) and CONTRIBUTOR (if present).
+              const transitionToMaintainer = async () => {
+                if (!labels.includes(MAINTAINER)) {
+                  await github.rest.issues.addLabels({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    labels: [MAINTAINER]
+                  });
+                  labels.push(MAINTAINER);
+                }
+                if (labels.includes(CLOSING)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: CLOSING
+                  }).catch(() => {});
+                  labels = labels.filter(l => l !== CLOSING);
+                }
+                if (labels.includes(CONTRIBUTOR)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: CONTRIBUTOR
+                  }).catch(() => {});
+                  labels = labels.filter(l => l !== CONTRIBUTOR);
+                }
+              };
+
               // If closing-soon, check whether the PR author responded (issue comment, PR review,
               // review-thread reply, head SHA change / force-push, or synchronize event) since the label
               // was applied. Any author response clears closing-soon AND restarts the pending-contributor
@@ -186,8 +216,11 @@ jobs:
               // Decision (issue #1882): before taking the closing-soon early-exit path (no author
               // response, or no closing-soon label event found), check whether the latest human event
               // is a current, trusted (OWNER/MEMBER/COLLABORATOR), non-author APPROVED review matching
-              // pr.head.sha. If so, clear closing-soon, remove pending-contributor (if present), and
-              // add pending-maintainer (if absent) so an approved PR is not closed as contributor-stale.
+              // pr.head.sha. If so, fall through to the shared readiness gates (draft, conflict, CI)
+              // and shared transitionToMaintainer() helper so closing-soon is only cleared when the PR
+              // is actually ready for maintainer/merger action.
+              // Note: close-stale-prs.yml does not currently check for non-author approvals directly
+              // (tracked as a follow-up outside this workflow).
               if (labels.includes(CLOSING)) {
                 const events = await github.paginate(github.rest.issues.listEvents, {
                   ...context.repo,
@@ -290,40 +323,17 @@ jobs:
 
                 if (!clearedByAuthorActivity) {
                   const ball = await evaluateBallOwnership();
-                  if (ball.isNonAuthorApproval) {
-                    await github.rest.issues.removeLabel({
-                      ...context.repo,
-                      issue_number: prNumber,
-                      name: CLOSING
-                    }).catch(() => {});
-                    labels = labels.filter(l => l !== CLOSING);
-                    if (labels.includes(CONTRIBUTOR)) {
-                      await github.rest.issues.removeLabel({
-                        ...context.repo,
-                        issue_number: prNumber,
-                        name: CONTRIBUTOR
-                      }).catch(() => {});
-                      labels = labels.filter(l => l !== CONTRIBUTOR);
+                  if (!ball.isNonAuthorApproval) {
+                    if (closingEvent) {
+                      console.log(`#${prNumber} — ${CLOSING} with no author response yet, skipping`);
+                    } else {
+                      console.log(`#${prNumber} — ${CLOSING} (no label event found), skipping`);
                     }
-                    if (!labels.includes(MAINTAINER)) {
-                      await github.rest.issues.addLabels({
-                        ...context.repo,
-                        issue_number: prNumber,
-                        labels: [MAINTAINER]
-                      });
-                      labels.push(MAINTAINER);
-                    }
-                    console.log(
-                      `#${prNumber} — trusted non-author APPROVED review (${ball.lastEvent.login}) on head ${pr.head.sha.slice(0, 7)}, cleared ${CLOSING} and set ${MAINTAINER}`
-                    );
                     continue;
                   }
-                  if (closingEvent) {
-                    console.log(`#${prNumber} — ${CLOSING} with no author response yet, skipping`);
-                  } else {
-                    console.log(`#${prNumber} — ${CLOSING} (no label event found), skipping`);
-                  }
-                  continue;
+                  console.log(
+                    `#${prNumber} — trusted non-author APPROVED review (${ball.lastEvent.login}) on head ${pr.head.sha.slice(0, 7)}, falling through to readiness gates before clearing ${CLOSING}`
+                  );
                 }
               }
 
@@ -405,19 +415,6 @@ jobs:
               }
 
               // All conditions met: not draft, no conflicts, CI green, awaiting maintainer
-              if (!labels.includes(MAINTAINER)) {
-                await github.rest.issues.addLabels({
-                  ...context.repo,
-                  issue_number: prNumber,
-                  labels: [MAINTAINER]
-                });
-              }
-              if (labels.includes(CONTRIBUTOR)) {
-                await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: prNumber,
-                  name: CONTRIBUTOR
-                }).catch(() => {});
-              }
+              await transitionToMaintainer();
               console.log(`#${prNumber} — all clear, set ${MAINTAINER}`);
             }
