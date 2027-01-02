@@ -22,7 +22,6 @@ jobs:
           client-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-issues: write
-          permission-members: read
       - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           github-token: ${{ steps.app-token.outputs.token }}
@@ -53,15 +52,10 @@ jobs:
               return;
             }
 
-            // Exempt maintainers (openabdev/openab-maintainers — team must be associated with repo)
-            const { data: maintainerMembers } = await github.rest.teams.listMembersInOrg({
-              org: 'openabdev',
-              team_slug: 'openab-maintainers',
-              per_page: 100
-            });
-            const maintainerLogins = new Set(maintainerMembers.map(m => m.login));
-            if (maintainerLogins.has(pr.user.login)) {
-              console.log(`Skipping discussion check for maintainer ${pr.user.login}`);
+            // Exempt maintainers based on repository author_association (matching pr-bot-review.yml)
+            const MAINTAINER_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+            if (MAINTAINER_ASSOCIATIONS.has(pr.author_association)) {
+              console.log(`Skipping discussion check for maintainer ${pr.user.login} (${pr.author_association})`);
               if (old) {
                 await github.rest.issues.deleteComment({ ...context.repo, comment_id: old.id });
               }
