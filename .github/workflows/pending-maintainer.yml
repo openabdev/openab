@@ -117,10 +117,110 @@ jobs:
                 per_page: 100
               }));
 
+              // Shared ball-ownership evaluation used by both the closing-soon early-exit
+              // guard (issue #1882) and the normal post-CI check (issue #1841) so there is
+              // zero drift between the two paths.
+              const TRUSTED_APPROVER_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+              const EXCLUDED_BOTS = ['shaun-agent'];
+              const isHuman = u => Boolean(u && u.type !== 'Bot' && !EXCLUDED_BOTS.includes(u.login));
+              let ballOwnership = null;
+              const evaluateBallOwnership = async () => {
+                if (ballOwnership) return ballOwnership;
+                const reviews = await getReviews();
+                const reviewComments = await getReviewComments();
+                // GitHub keeps a dismissed review's original submitted_at timestamp unchanged.
+                // Fold real review_dismissed timeline timestamps so approve(T1) -> author
+                // comment(T2) -> dismiss(T3) resolves to DISMISSED at T3 instead of T2.
+                const dismissedAtByReviewId = new Map();
+                if (reviews.some(r => r.state === 'DISMISSED')) {
+                  const timelineEvents = await getTimelineEvents();
+                  for (const e of timelineEvents) {
+                    if (e.event === 'review_dismissed' && e.dismissed_review?.review_id && e.created_at) {
+                      const prev = dismissedAtByReviewId.get(e.dismissed_review.review_id);
+                      if (!prev || new Date(e.created_at).getTime() > new Date(prev).getTime()) {
+                        dismissedAtByReviewId.set(e.dismissed_review.review_id, e.created_at);
+                      }
+                    }
+                  }
+                }
+                const humanEvents = [
+                  ...allComments
+                    .filter(c => isHuman(c.user))
+                    .map(c => ({ at: new Date(c.created_at).getTime(), login: c.user.login, kind: 'comment' })),
+                  ...reviews
+                    .filter(r => isHuman(r.user) && r.state !== 'PENDING' && r.submitted_at)
+                    .map(r => {
+                      const effectiveAt = (r.state === 'DISMISSED' && dismissedAtByReviewId.get(r.id)) || r.submitted_at;
+                      return {
+                        at: new Date(effectiveAt).getTime(),
+                        login: r.user.login,
+                        kind: 'review',
+                        state: r.state,
+                        authorAssociation: r.author_association || null,
+                        commitId: r.commit_id || null
+                      };
+                    }),
+                  ...reviewComments
+                    .filter(rc => isHuman(rc.user))
+                    .map(rc => ({ at: new Date(rc.created_at).getTime(), login: rc.user.login, kind: 'review-comment' }))
+                ].sort((a, b) => a.at - b.at);
+                const lastEvent = humanEvents.length > 0 ? humanEvents[humanEvents.length - 1] : null;
+                const isNonAuthorApproval = Boolean(
+                  lastEvent &&
+                  lastEvent.kind === 'review' &&
+                  lastEvent.state === 'APPROVED' &&
+                  lastEvent.login !== pr.user.login &&
+                  TRUSTED_APPROVER_ASSOCIATIONS.includes(lastEvent.authorAssociation) &&
+                  Boolean(lastEvent.commitId) &&
+                  lastEvent.commitId === pr.head.sha
+                );
+                ballOwnership = { humanEvents, lastEvent, isNonAuthorApproval };
+                return ballOwnership;
+              };
+
+              // Shared maintainer transition: add MAINTAINER FIRST so a partial API
+              // failure can never strand the PR with neither ownership label, then
+              // remove CLOSING (if present) and CONTRIBUTOR (if present).
+              const transitionToMaintainer = async () => {
+                if (!labels.includes(MAINTAINER)) {
+                  await github.rest.issues.addLabels({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    labels: [MAINTAINER]
+                  });
+                  labels.push(MAINTAINER);
+                }
+                if (labels.includes(CLOSING)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: CLOSING
+                  }).catch(() => {});
+                  labels = labels.filter(l => l !== CLOSING);
+                }
+                if (labels.includes(CONTRIBUTOR)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: CONTRIBUTOR
+                  }).catch(() => {});
+                  labels = labels.filter(l => l !== CONTRIBUTOR);
+                }
+              };
+
               // If closing-soon, check whether the PR author responded (issue comment, PR review,
               // review-thread reply, head SHA change / force-push, or synchronize event) since the label
               // was applied. Any author response clears closing-soon AND restarts the pending-contributor
               // clock so all exit paths (draft, conflicts, CI red, maintainer-last) get a fresh 24h window.
+              //
+              // Decision (issue #1882): before taking the closing-soon early-exit path (no author
+              // response, or no closing-soon label event found), check whether the latest human event
+              // is a current, trusted (OWNER/MEMBER/COLLABORATOR), non-author APPROVED review matching
+              // pr.head.sha. If so, fall through to the shared readiness gates (draft, conflict, CI)
+              // and shared transitionToMaintainer() helper so closing-soon is only cleared when the PR
+              // is actually ready for maintainer/merger action.
+              // Note: close-stale-prs.yml does not currently check for non-author approvals directly
+              // (tracked as a follow-up outside this workflow).
               if (labels.includes(CLOSING)) {
                 const events = await github.paginate(github.rest.issues.listEvents, {
                   ...context.repo,
@@ -131,6 +231,7 @@ jobs:
                   .filter(e => e.event === 'labeled' && e.label?.name === CLOSING)
                   .pop();
 
+                let clearedByAuthorActivity = false;
                 if (closingEvent) {
                   const closingAt = new Date(closingEvent.created_at);
                   const authorLogin = pr.user.login;
@@ -216,13 +317,23 @@ jobs:
                     console.log(
                       `#${prNumber} — author activity (${activityReason}) after ${closingAt.toISOString()}, removed ${CLOSING}${labels.includes(CONTRIBUTOR) ? ` and restarted ${CONTRIBUTOR} clock` : ''}`
                     );
-                  } else {
-                    console.log(`#${prNumber} — ${CLOSING} with no author response yet, skipping`);
+                    clearedByAuthorActivity = true;
+                  }
+                }
+
+                if (!clearedByAuthorActivity) {
+                  const ball = await evaluateBallOwnership();
+                  if (!ball.isNonAuthorApproval) {
+                    if (closingEvent) {
+                      console.log(`#${prNumber} — ${CLOSING} with no author response yet, skipping`);
+                    } else {
+                      console.log(`#${prNumber} — ${CLOSING} (no label event found), skipping`);
+                    }
                     continue;
                   }
-                } else {
-                  console.log(`#${prNumber} — ${CLOSING} (no label event found), skipping`);
-                  continue;
+                  console.log(
+                    `#${prNumber} — trusted non-author APPROVED review (${ball.lastEvent.login}) on head ${pr.head.sha.slice(0, 7)}, falling through to readiness gates before clearing ${CLOSING}`
+                  );
                 }
               }
 
@@ -273,48 +384,6 @@ jobs:
 
               // Check last human interaction across issue comments, formal PR reviews,
               // and inline review-thread comments (skip bot actors).
-              const TRUSTED_APPROVER_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
-              const EXCLUDED_BOTS = ['shaun-agent'];
-              const isHuman = u => Boolean(u && u.type !== 'Bot' && !EXCLUDED_BOTS.includes(u.login));
-              const reviews = await getReviews();
-              const reviewComments = await getReviewComments();
-              // GitHub keeps a dismissed review's original submitted_at timestamp unchanged.
-              // Fold real review_dismissed timeline timestamps so approve(T1) -> author
-              // comment(T2) -> dismiss(T3) resolves to DISMISSED at T3 instead of T2.
-              const dismissedAtByReviewId = new Map();
-              if (reviews.some(r => r.state === 'DISMISSED')) {
-                const timelineEvents = await getTimelineEvents();
-                for (const e of timelineEvents) {
-                  if (e.event === 'review_dismissed' && e.dismissed_review?.review_id && e.created_at) {
-                    const prev = dismissedAtByReviewId.get(e.dismissed_review.review_id);
-                    if (!prev || new Date(e.created_at).getTime() > new Date(prev).getTime()) {
-                      dismissedAtByReviewId.set(e.dismissed_review.review_id, e.created_at);
-                    }
-                  }
-                }
-              }
-              const humanEvents = [
-                ...allComments
-                  .filter(c => isHuman(c.user))
-                  .map(c => ({ at: new Date(c.created_at).getTime(), login: c.user.login, kind: 'comment' })),
-                ...reviews
-                  .filter(r => isHuman(r.user) && r.state !== 'PENDING' && r.submitted_at)
-                  .map(r => {
-                    const effectiveAt = (r.state === 'DISMISSED' && dismissedAtByReviewId.get(r.id)) || r.submitted_at;
-                    return {
-                      at: new Date(effectiveAt).getTime(),
-                      login: r.user.login,
-                      kind: 'review',
-                      state: r.state,
-                      authorAssociation: r.author_association || null,
-                      commitId: r.commit_id || null
-                    };
-                  }),
-                ...reviewComments
-                  .filter(rc => isHuman(rc.user))
-                  .map(rc => ({ at: new Date(rc.created_at).getTime(), login: rc.user.login, kind: 'review-comment' }))
-              ].sort((a, b) => a.at - b.at);
-              // If there are human events, check who acted last.
               // Last event by someone other than author = ball is with contributor
               // (covers formal CHANGES_REQUESTED, COMMENTED, and DISMISSED reviews, issue
               // comments, and review-thread replies), EXCEPT a current, trusted, non-author
@@ -325,49 +394,27 @@ jobs:
               // remove pending-maintainer if present and add pending-contributor only if absent
               // (so hourly reconciliation runs do not reset the stale clock).
               // No human events = new PR awaiting first review, fall through.
-              if (humanEvents.length > 0) {
-                const lastEvent = humanEvents[humanEvents.length - 1];
-                const isNonAuthorApproval =
-                  lastEvent.kind === 'review' &&
-                  lastEvent.state === 'APPROVED' &&
-                  lastEvent.login !== pr.user.login &&
-                  TRUSTED_APPROVER_ASSOCIATIONS.includes(lastEvent.authorAssociation) &&
-                  Boolean(lastEvent.commitId) &&
-                  lastEvent.commitId === pr.head.sha;
-                if (lastEvent.login !== pr.user.login && !isNonAuthorApproval) {
-                  if (labels.includes(MAINTAINER)) {
-                    await github.rest.issues.removeLabel({
-                      ...context.repo,
-                      issue_number: prNumber,
-                      name: MAINTAINER
-                    }).catch(() => {});
-                  }
-                  if (!labels.includes(CONTRIBUTOR)) {
-                    await github.rest.issues.addLabels({
-                      ...context.repo,
-                      issue_number: prNumber,
-                      labels: [CONTRIBUTOR]
-                    });
-                  }
-                  console.log(`#${prNumber} — last human event by ${lastEvent.login} (${lastEvent.kind}${lastEvent.state ? `:${lastEvent.state}` : ''}), ball with ${CONTRIBUTOR}`);
-                  continue;
+              const { humanEvents, lastEvent, isNonAuthorApproval } = await evaluateBallOwnership();
+              if (humanEvents.length > 0 && lastEvent.login !== pr.user.login && !isNonAuthorApproval) {
+                if (labels.includes(MAINTAINER)) {
+                  await github.rest.issues.removeLabel({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    name: MAINTAINER
+                  }).catch(() => {});
                 }
+                if (!labels.includes(CONTRIBUTOR)) {
+                  await github.rest.issues.addLabels({
+                    ...context.repo,
+                    issue_number: prNumber,
+                    labels: [CONTRIBUTOR]
+                  });
+                }
+                console.log(`#${prNumber} — last human event by ${lastEvent.login} (${lastEvent.kind}${lastEvent.state ? `:${lastEvent.state}` : ''}), ball with ${CONTRIBUTOR}`);
+                continue;
               }
 
               // All conditions met: not draft, no conflicts, CI green, awaiting maintainer
-              if (!labels.includes(MAINTAINER)) {
-                await github.rest.issues.addLabels({
-                  ...context.repo,
-                  issue_number: prNumber,
-                  labels: [MAINTAINER]
-                });
-              }
-              if (labels.includes(CONTRIBUTOR)) {
-                await github.rest.issues.removeLabel({
-                  ...context.repo,
-                  issue_number: prNumber,
-                  name: CONTRIBUTOR
-                }).catch(() => {});
-              }
+              await transitionToMaintainer();
               console.log(`#${prNumber} — all clear, set ${MAINTAINER}`);
             }
